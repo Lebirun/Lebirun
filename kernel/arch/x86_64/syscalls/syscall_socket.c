@@ -613,6 +613,28 @@ static socket_t *get_socket(int fd) {
     return &sockets[idx];
 }
 
+#define SOCKET_KEY(i) (0x534F434B00000000ULL | (uint64_t)(i))
+
+static uint64_t socket_read_key(socket_t *sock) {
+    int idx;
+
+    idx = sock->peer_socket;
+    if (idx < 0 || idx >= socket_capacity || !sockets[idx].in_use ||
+        sockets[idx].peer_socket != (int)(sock - sockets)) return 0;
+    return SOCKET_KEY(idx);
+}
+
+uint64_t socket_poll_key(int fd) {
+    socket_t *sock;
+    uint64_t key;
+
+    spin_lock(&socket_table_lock);
+    sock = get_socket(fd);
+    key = sock && sock->domain == AF_UNIX ? SOCKET_KEY(sock - sockets) : 0;
+    spin_unlock(&socket_table_lock);
+    return key;
+}
+
 void socket_retain_task_fd(task_fd_t *descriptor) {
     int idx;
 
@@ -2295,6 +2317,7 @@ static int socket_send_buffer(int sockfd, const char *buf_ptr, int len,
     int domain;
     int type;
     int state;
+    int peer_idx;
     uint32_t remote_addr;
     uint16_t remote_port;
     tcp_socket_t *tcp;
@@ -2328,8 +2351,9 @@ static int socket_send_buffer(int sockfd, const char *buf_ptr, int len,
             peer = &sockets[sock->peer_socket];
             if (peer->in_use) {
                 ret = recv_buf_write(peer, buf, len);
+                peer_idx = sock->peer_socket;
                 spin_unlock(&socket_table_lock);
-                if (ret >= 0) descriptor_ready_notify();
+                if (ret >= 0) descriptor_ready_notify_key(SOCKET_KEY(peer_idx));
                 return ret;
             }
         }
@@ -2498,6 +2522,7 @@ static int socket_receive_buffer(int sockfd, const char *buf_ptr, int len,
     long timeout_usec;
     tcp_socket_t *tcp;
     udp_socket_t *udp;
+    uint64_t key;
 
     (void)src_addr_ptr;
     (void)addrlen_ptr;
@@ -2619,17 +2644,21 @@ static int socket_receive_buffer(int sockfd, const char *buf_ptr, int len,
             } else if (total > 0) {
                 break;
             }
+            key = socket_read_key(sock);
             spin_unlock(&socket_table_lock);
+            if (total > 0) descriptor_ready_notify_key(key);
             wait_result = socket_wait_for_data(&sock, sockfd, flags);
             if (wait_result <= 0) return total > 0 ? total : wait_result;
         }
+        key = socket_read_key(sock);
         spin_unlock(&socket_table_lock);
-        if (total > 0) descriptor_ready_notify();
+        if (total > 0) descriptor_ready_notify_key(key);
         return total;
     }
     ret = (int)recv_buf_read(sock, buf, len, flags);
+    key = socket_read_key(sock);
     spin_unlock(&socket_table_lock);
-    if (ret > 0 && !(flags & MSG_PEEK)) descriptor_ready_notify();
+    if (ret > 0 && !(flags & MSG_PEEK)) descriptor_ready_notify_key(key);
     return ret;
 }
 
@@ -3169,7 +3198,7 @@ retry:
                 if (ret < 0) return total > 0 ? total : ret;
                 if (ret > 0) {
                     total += ret;
-                    descriptor_ready_notify();
+                    descriptor_ready_notify_key(SOCKET_KEY(peer_idx));
                     if (total == len || nonblocking) return total;
                     goto retry;
                 }
@@ -3231,6 +3260,7 @@ int socket_read(int fd, void *buf, int len) {
     uint64_t timeout_ms;
     ipv4_addr_t source_ip;
     uint16_t source_port;
+    uint64_t key;
 
     spin_lock(&socket_table_lock);
     sock = get_socket(fd);
@@ -3287,8 +3317,9 @@ int socket_read(int fd, void *buf, int len) {
     wait_result = socket_wait_for_data(&sock, fd, 0);
     if (wait_result <= 0) return wait_result;
     ret = (int)recv_buf_read(sock, buf, len, 0);
+    key = socket_read_key(sock);
     spin_unlock(&socket_table_lock);
-    if (ret > 0) descriptor_ready_notify();
+    if (ret > 0) descriptor_ready_notify_key(key);
     return ret;
 }
 

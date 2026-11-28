@@ -336,6 +336,7 @@ static epoll_instance_t *get_epoll(int fd) {
 }
 
 extern int socket_poll_events(int fd);
+extern uint64_t socket_poll_key(int fd);
 extern int is_socket_fd(int fd);
 int event_descriptor_poll(int fd);
 
@@ -507,6 +508,7 @@ static int sys_epoll_ctl(int epfd, const char *op_ptr, int fd) {
 uint64_t epoll_target_key(int fd) {
     task_fd_t *descriptor;
 
+    if (is_socket_fd(fd)) return socket_poll_key(fd);
     descriptor = task_fd_get(current_task, fd);
     if (descriptor && FD_TYPE_IS_PIPE(descriptor->type))
         return (uint64_t)(uintptr_t)descriptor->private_data;
@@ -586,7 +588,6 @@ static int sys_epoll_wait(int epfd, const char *events_ptr, int maxevents) {
     uint64_t wanted;
     int sock_events;
     int descriptor_events;
-    epoll_event_t result_event;
     int timeout;
     uint64_t timeout_ticks;
     uint64_t start_tick;
@@ -599,6 +600,8 @@ static int sys_epoll_wait(int epfd, const char *events_ptr, int maxevents) {
     uint64_t output_sequence;
     uint32_t ready;
     uint32_t edges;
+    epoll_event_t *out;
+    int cap;
 
     events = (epoll_event_t *)(uintptr_t)events_ptr;
     if (!events || maxevents <= 0) return -EINVAL;
@@ -620,7 +623,9 @@ static int sys_epoll_wait(int epfd, const char *events_ptr, int maxevents) {
         }
         mutex_lock(&ep->lock);
         count = 0;
-        for (i = 0; i < ep->fd_count && count < maxevents; i++) {
+        cap = maxevents < ep->fd_count ? maxevents : ep->fd_count;
+        out = NULL;
+        for (i = 0; i < ep->fd_count && count < cap; i++) {
         if (!ep->fds[i].active) continue;
         
         revents = 0;
@@ -656,15 +661,15 @@ static int sys_epoll_wait(int epfd, const char *events_ptr, int maxevents) {
                 ep->fds[i].last_output = output_sequence;
                 revents = edges;
             }
+            if (revents && !out &&
+                !(out = (epoll_event_t *)kmalloc((size_t)cap * sizeof(*out)))) {
+                mutex_unlock(&ep->lock);
+                mutex_unlock(&epoll_lock);
+                return -ENOMEM;
+            }
             if (revents) {
-                result_event.events = revents;
-                result_event.data = ep->fds[i].event.data;
-                if (copy_to_user(&events[count], &result_event,
-                                 sizeof(result_event)) < 0) {
-                    mutex_unlock(&ep->lock);
-                    mutex_unlock(&epoll_lock);
-                    return -EFAULT;
-                }
+                out[count].events = revents;
+                out[count].data = ep->fds[i].event.data;
                 count++;
                 if (ep->fds[i].events & EPOLLONESHOT) {
                     ep->fds[i].active = 0;
@@ -693,6 +698,9 @@ static int sys_epoll_wait(int epfd, const char *events_ptr, int maxevents) {
         }
         mutex_unlock(&ep->lock);
         mutex_unlock(&epoll_lock);
+        if (count && copy_to_user(events, out, (size_t)count * sizeof(*out)) < 0)
+            count = -EFAULT;
+        kfree(out);
         if (count || timeout == 0) return count;
         if (timeout > 0 && tick_count - start_tick >= timeout_ticks) {
             kfree(keys);
