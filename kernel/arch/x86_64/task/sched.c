@@ -859,6 +859,12 @@ registers_t* schedule_from_irq(registers_t* regs) {
     candidate = pick.task;
     return_frame = pick.frame;
     best_rank = pick.rank;
+    if (candidate && prev_task && !must_switch && !forced_reschedule &&
+        prev_task->sched_policy == TASK_SCHED_FIFO &&
+        task_scheduler_rank(prev_task) >= best_rank) {
+        if (spare) task_kick_stopped_cpu_locked(NULL);
+        goto out_restore_cr3;
+    }
     if (candidate) task_rq_move_locked(candidate, cpu_id);
     next = candidate;
     if (spare > (next ? 1 : 0)) task_kick_stopped_cpu_locked(NULL);
@@ -866,12 +872,6 @@ registers_t* schedule_from_irq(registers_t* regs) {
         task_charge_vruntime(next);
         if (next->vruntime > this_cpu->vruntime_min)
             this_cpu->vruntime_min = next->vruntime;
-    }
-    if (next && prev_task && !must_switch &&
-        !forced_reschedule &&
-        prev_task->sched_policy == TASK_SCHED_FIFO &&
-        task_scheduler_rank(prev_task) >= best_rank) {
-        goto out_restore_cr3;
     }
 
     if (!next && must_switch) {

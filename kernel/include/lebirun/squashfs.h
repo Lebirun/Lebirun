@@ -202,6 +202,7 @@ typedef struct squashfs_vfs_node {
 
 void squashfs_init(uint64_t mod_start, uint64_t mod_end);
 void squashfs_vfs_register(void);
+int squashfs_file_identity(vfs_node_t *node, uint64_t *inode);
 squashfs_context_t *squashfs_get_context(void);
 int squashfs_decompress(uint8_t *src, uint64_t src_len, uint8_t *dst, uint64_t dst_len, uint16_t comp_id);
 void squashfs_flush_cache(void);

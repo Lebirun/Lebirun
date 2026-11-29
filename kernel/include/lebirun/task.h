@@ -158,6 +158,7 @@ typedef struct task {
     char *root;
     char **envp;
     int envc;
+    uint32_t zero_reclaim_area;
     task_fd_t *fds;
     int fds_capacity;
 
@@ -392,8 +393,6 @@ int task_map_stack_fault(task_t *task, uint64_t fault_addr,
 int task_user_fault_from_interrupt(task_t *task, uint64_t fault_addr,
                                    uint64_t saved_rflags, int write,
                                    int present);
-uint64_t task_reclaim_zero_anon(task_t *task, uint64_t max_pages);
-uint64_t task_reclaim_inactive_zero_anon(uint64_t max_pages);
 uint64_t task_reclaim_blocked_file_exec(uint64_t max_pages);
 uint64_t task_reclaim_current_file_exec(uint64_t max_pages);
 int task_track_user_page(task_t *task, uint64_t physical);

@@ -410,7 +410,7 @@ static const char *vfs_detect_fs(const char *device) {
     uint16_t ext_magic;
     extern uint64_t devfs_get_partition_start(vfs_node_t *node);
     vfs_node_t *dev_node;
-    blkdev_t *dev;
+    blkdev_t *dev BLKDEV_REF = NULL;
 
 
     if (!device || device[0] == '\0')

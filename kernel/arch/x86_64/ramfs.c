@@ -9,6 +9,9 @@
 #include <stdio.h>
 
 extern task_t *current_task;
+extern void *pt_direct_ptr(uint64_t phys_addr);
+extern void temp_map_raw(uint64_t temp_virt, uint64_t phys_addr);
+extern void temp_unmap_raw(uint64_t temp_virt);
 
 #define RAMFS_NODE_FILE    0
 #define RAMFS_NODE_DIR     1
@@ -22,6 +25,17 @@ extern task_t *current_task;
 #define RAMFS_SEAL_WRITE 0x0008u
 #define RAMFS_SEAL_FUTURE_WRITE 0x0010u
 #define RAMFS_SEAL_ALL 0x001Fu
+
+typedef struct {
+    uint64_t index;
+    uint64_t phys;
+} ramfs_page_t;
+
+typedef struct ramfs_pages {
+    size_t count;
+    size_t capacity;
+    ramfs_page_t entries[];
+} ramfs_pages_t;
 
 static ramfs_node_t *ramfs_root = NULL;
 static vfs_node_t *ramfs_vfs_root = NULL;
@@ -53,6 +67,7 @@ static void ramfs_limits_add(ramfs_limits_t *lim, uint64_t bytes,
                              uint64_t inodes);
 static void ramfs_limits_sub(ramfs_limits_t *lim, uint64_t bytes,
                              uint64_t inodes);
+static void ramfs_drop_pages(ramfs_node_t *node, size_t first, size_t end);
 
 static const vfs_node_ops_t ramfs_file_ops = {
     .truncate = ramfs_vfs_truncate,
@@ -184,11 +199,12 @@ static void ramfs_destroy_entry_locked(ramfs_node_t *entry) {
         if (*link) *link = entry->hardlinks;
     } else {
         if (entry->hardlinks) return;
+        if (entry->pages) ramfs_drop_pages(entry, 0, entry->pages->count);
         if (entry->data_capacity) {
             ramfs_stats.used_size -= entry->data_capacity;
             ramfs_limits_sub(entry->limits, entry->data_capacity, 0);
         }
-        if (entry->data) kfree(entry->data);
+        kfree(entry->data);
     }
     vn = entry->vfs_node;
     if (vn) {
@@ -539,19 +555,116 @@ static ramfs_limits_t *ramfs_limits_for_mount(const char *device) {
     return lim;
 }
 
-static void ramfs_shrink_node_data(ramfs_node_t *node) {
+static size_t ramfs_page_slot(const ramfs_pages_t *pages, uint64_t index) {
+    size_t lo;
+    size_t hi;
+    size_t mid;
+
+    lo = 0;
+    hi = pages ? pages->count : 0;
+    while (lo < hi) {
+        mid = lo + (hi - lo) / 2;
+        if (pages->entries[mid].index < index) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+static uint8_t *ramfs_map_page(uint64_t phys, uint64_t *flags) {
+    uint8_t *page;
+    uint64_t address;
+
+    page = pt_direct_ptr(phys);
+    *flags = 0;
+    if (page) return page;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(*flags) :: "memory");
+    address = TEMP_SLOT(5);
+    temp_map_raw(address, phys);
+    return (uint8_t *)address;
+}
+
+static void ramfs_unmap_page(uint8_t *page, uint64_t flags) {
+    if (!flags) return;
+    temp_unmap_raw((uint64_t)page);
+    if (flags & (1ULL << 9)) __asm__ volatile("sti" ::: "memory");
+}
+
+static void ramfs_zero_page_range(uint64_t phys, uint64_t offset, uint64_t size) {
+    uint8_t *page;
+    uint64_t flags;
+
+    page = ramfs_map_page(phys, &flags);
+    memset(page + offset, 0, size);
+    ramfs_unmap_page(page, flags);
+}
+
+static void ramfs_drop_pages(ramfs_node_t *node, size_t first, size_t end) {
+    ramfs_pages_t *pages;
+    ramfs_pages_t *smaller;
+    uint64_t bytes;
+    size_t i;
+
+    if (first == end) return;
+    pages = node->pages;
+    for (i = first; i < end; i++)
+        pfa_free(pages->entries[i].phys);
+    bytes = (end - first) * PAGE_SIZE;
+    ramfs_stats.used_size -= bytes;
+    ramfs_limits_sub(node->limits, bytes, 0);
+    memmove(pages->entries + first, pages->entries + end,
+            (pages->count - end) * sizeof(*pages->entries));
+    pages->count -= end - first;
+    if (!pages->count) {
+        kfree(pages);
+        node->pages = NULL;
+    } else if (pages->count <= pages->capacity / 4) {
+        smaller = krealloc(pages, sizeof(*pages) +
+                           pages->count * sizeof(*pages->entries));
+        if (smaller) {
+            smaller->capacity = smaller->count;
+            node->pages = smaller;
+        }
+    }
+}
+
+static void ramfs_trim_dense(ramfs_node_t *node, uint64_t length) {
+    uint64_t released;
     uint8_t *new_data;
 
-    if (!node || !node->data || node->length == 0 ||
-        node->length >= node->data_capacity) return;
-    new_data = (uint8_t *)krealloc(node->data, node->length);
-    if (!new_data) {
-        memset(node->data + node->length, 0,
-               node->data_capacity - node->length);
-        return;
-    }
+    if (length >= node->data_capacity) return;
+    released = node->data_capacity - length;
+    if (length) memset(node->data + length, 0, released);
+    new_data = krealloc(node->data, length);
+    if (!new_data && length) return;
     node->data = new_data;
-    node->data_capacity = node->length;
+    node->data_capacity = length;
+    ramfs_stats.used_size -= released;
+    ramfs_limits_sub(node->limits, released, 0);
+}
+
+static void ramfs_resize_locked(ramfs_node_t *node, uint64_t length) {
+    ramfs_pages_t *pages;
+    uint64_t offset;
+    size_t slot;
+
+    if (!length || length < node->length) {
+        if (node->backing_length > length) node->backing_length = length;
+        if (!node->backing_length) node->backing_data = NULL;
+        ramfs_trim_dense(node, length);
+        pages = node->pages;
+        if (pages) {
+            offset = length % PAGE_SIZE;
+            slot = ramfs_page_slot(pages, length / PAGE_SIZE);
+            if (offset && slot < pages->count &&
+                pages->entries[slot].index == length / PAGE_SIZE) {
+                ramfs_zero_page_range(pages->entries[slot].phys, offset,
+                                      PAGE_SIZE - offset);
+                slot++;
+            }
+            ramfs_drop_pages(node, slot, pages->count);
+        }
+    }
+    node->length = length;
 }
 
 int ramfs_get_stats(ramfs_stats_t *stats) {
@@ -950,7 +1063,6 @@ int ramfs_unlink(const char *path) {
 }
 
 int ramfs_truncate(const char *path, uint64_t length) {
-    uint64_t old_capacity;
     ramfs_node_t *node;
 
     if (!path) return RAMFS_ERR_INVAL;
@@ -968,29 +1080,8 @@ int ramfs_truncate(const char *path, uint64_t length) {
     }
     
     ramfs_node_lock(node);
-    old_capacity = node->data_capacity;
-    
-    if (length == 0) {
-        if (node->data) {
-            ramfs_stats.used_size -= node->data_capacity;
-            ramfs_limits_sub(node->limits, node->data_capacity, 0);
-            kfree(node->data);
-            node->data = NULL;
-            node->data_capacity = 0;
-        }
-        node->backing_data = NULL;
-        node->backing_length = 0;
-        node->length = 0;
-    } else if (length < node->length) {
-        node->length = length;
-        if (node->backing_length > length) node->backing_length = length;
-        ramfs_shrink_node_data(node);
-        ramfs_stats.used_size -= old_capacity - node->data_capacity;
-        ramfs_limits_sub(node->limits, old_capacity - node->data_capacity, 0);
-    } else if (length > node->length) {
-        node->length = length;
-    }
-    
+    ramfs_resize_locked(node, length);
+
     node->mtime = ramfs_get_time();
     node->ctime = node->mtime;
     
@@ -1207,51 +1298,246 @@ int KERNEL_INIT ramfs_set_backing(const char *path, const uint8_t *data,
     return RAMFS_ERR_OK;
 }
 
+static void ramfs_read_backing(const ramfs_node_t *node, uint64_t offset,
+                               uint8_t *buffer, uint64_t size) {
+    uint64_t stored;
+
+    stored = 0;
+    if (node->backing_data && offset < node->backing_length) {
+        stored = node->backing_length - offset;
+        if (stored > size) stored = size;
+        memcpy(buffer, node->backing_data + offset, stored);
+    }
+    if (size > stored) memset(buffer + stored, 0, size - stored);
+}
+
+static int ramfs_prepare_pages(ramfs_node_t *node, uint64_t offset,
+                               uint64_t end, uint64_t extra_bytes) {
+    ramfs_pages_t *pages;
+    ramfs_pages_t *grown;
+    uint64_t pending;
+    uint64_t phys;
+    uint64_t flags;
+    uint8_t *data;
+    uint64_t missing;
+    uint64_t index;
+    uint64_t bytes;
+    uint64_t first;
+    uint64_t last;
+    uint64_t prefix;
+    uint64_t suffix;
+    size_t count;
+    size_t capacity;
+    size_t limit;
+    size_t start;
+    size_t src;
+    size_t dst;
+
+    pages = node->pages;
+    first = offset / PAGE_SIZE;
+    last = (end - 1) / PAGE_SIZE;
+    prefix = offset % PAGE_SIZE;
+    suffix = end % PAGE_SIZE;
+    start = ramfs_page_slot(pages, first);
+    src = ramfs_page_slot(pages, last + 1);
+    missing = last - first + 1 - (src - start);
+    if (missing > (UINT64_MAX - extra_bytes) / PAGE_SIZE)
+        return RAMFS_ERR_NOSPC;
+    bytes = missing * PAGE_SIZE;
+    if (!ramfs_check_space(bytes + extra_bytes) ||
+        !ramfs_limits_fits(node->limits, bytes + extra_bytes, 0))
+        return RAMFS_ERR_NOSPC;
+    if (!missing) return RAMFS_ERR_OK;
+
+    count = pages ? pages->count : 0;
+    limit = (SIZE_MAX - sizeof(*pages)) / sizeof(*pages->entries);
+    if (missing > limit - count) return RAMFS_ERR_NOMEM;
+    pending = 0;
+    for (index = 0; index < missing; index++) {
+        phys = pfa_alloc();
+        if (!phys) goto failed;
+        data = ramfs_map_page(phys, &flags);
+        *(uint64_t *)data = pending;
+        ramfs_unmap_page(data, flags);
+        pending = phys;
+    }
+
+    capacity = pages ? pages->capacity : 0;
+    if (count + missing > capacity) {
+        capacity += capacity / 2;
+        if (capacity > limit || capacity < count + missing)
+            capacity = count + missing;
+        grown = krealloc(pages, sizeof(*pages) +
+                         capacity * sizeof(*pages->entries));
+        if (!grown) goto failed;
+        pages = grown;
+        pages->capacity = capacity;
+        node->pages = pages;
+    }
+    dst = src + missing;
+    memmove(pages->entries + dst, pages->entries + src,
+            (count - src) * sizeof(*pages->entries));
+    for (index = last;; index--) {
+        dst--;
+        if (src > start && pages->entries[src - 1].index == index) {
+            pages->entries[dst] = pages->entries[--src];
+        } else {
+            phys = pending;
+            data = ramfs_map_page(phys, &flags);
+            pending = *(uint64_t *)data;
+            if (index == first && prefix)
+                ramfs_read_backing(node, offset - prefix, data, prefix);
+            if (index == last && suffix)
+                ramfs_read_backing(node, end, data + suffix, PAGE_SIZE - suffix);
+            ramfs_unmap_page(data, flags);
+            pages->entries[dst].index = index;
+            pages->entries[dst].phys = phys;
+        }
+        if (index == first) break;
+    }
+    pages->count = count + missing;
+    ramfs_stats.used_size += bytes;
+    ramfs_limits_add(node->limits, bytes, 0);
+    return RAMFS_ERR_OK;
+
+failed:
+    while (pending) {
+        phys = pending;
+        data = ramfs_map_page(phys, &flags);
+        pending = *(uint64_t *)data;
+        ramfs_unmap_page(data, flags);
+        pfa_free(phys);
+    }
+    return RAMFS_ERR_NOMEM;
+}
+
+static void ramfs_read_data_locked(const ramfs_node_t *node, uint64_t offset,
+                                   uint8_t *buffer, uint64_t size) {
+    const ramfs_pages_t *pages;
+    const ramfs_page_t *page;
+    uint8_t *mapped;
+    uint64_t flags;
+    uint64_t chunk;
+    uint64_t in_page;
+    uint64_t distance;
+    size_t slot;
+
+    if (offset < node->data_capacity) {
+        chunk = node->data_capacity - offset;
+        if (chunk > size) chunk = size;
+        memcpy(buffer, node->data + offset, chunk);
+        offset += chunk;
+        buffer += chunk;
+        size -= chunk;
+    }
+    pages = node->pages;
+    slot = ramfs_page_slot(pages, offset / PAGE_SIZE);
+    while (size && pages && slot < pages->count) {
+        page = &pages->entries[slot];
+        if (page->index == offset / PAGE_SIZE) {
+            in_page = offset % PAGE_SIZE;
+            chunk = PAGE_SIZE - in_page;
+            if (chunk > size) chunk = size;
+            mapped = ramfs_map_page(page->phys, &flags);
+            memcpy(buffer, mapped + in_page, chunk);
+            ramfs_unmap_page(mapped, flags);
+            slot++;
+        } else {
+            distance = page->index * PAGE_SIZE - offset;
+            chunk = distance < size ? distance : size;
+            ramfs_read_backing(node, offset, buffer, chunk);
+        }
+        offset += chunk;
+        buffer += chunk;
+        size -= chunk;
+    }
+    if (size) ramfs_read_backing(node, offset, buffer, size);
+}
+
 static int ramfs_write_data_locked(ramfs_node_t *node, uint64_t offset,
                                     const uint8_t *data, uint64_t size) {
     uint64_t needed;
+    uint64_t dense_end;
     uint64_t new_cap;
-    uint64_t old_capacity;
-    uint64_t backing;
-    uint64_t initialized;
-    uint8_t *new_data;
+    uint64_t extra;
+    uint64_t in_page;
+    uint64_t chunk;
+    uint64_t flags;
+    uint8_t *grown;
+    uint8_t *mapped;
+    size_t slot;
+    int result;
 
     needed = offset + size;
     if (node->is_memfd &&
         ((node->seals & RAMFS_SEAL_WRITE) ||
          (needed > node->length && (node->seals & RAMFS_SEAL_GROW))))
         return RAMFS_ERR_PERM;
-    old_capacity = node->data_capacity;
-    backing = 0;
-    if (!node->data && node->backing_data) {
-        backing = node->backing_length;
-        if (backing > node->length) backing = node->length;
+
+    dense_end = offset;
+    if (offset < PAGE_SIZE && (node->data ||
+        (needed < PAGE_SIZE && !node->backing_data &&
+         (!node->pages || node->pages->entries[0].index != 0)))) {
+        dense_end = needed < PAGE_SIZE ? needed : PAGE_SIZE;
     }
-    new_cap = needed;
-    if (new_cap < backing) new_cap = backing;
-    if (new_cap > old_capacity && needed > node->length &&
-        old_capacity / 2 > new_cap - old_capacity &&
-        ramfs_check_space(old_capacity / 2) &&
-        ramfs_limits_fits(node->limits, old_capacity / 2, 0))
-        new_cap = old_capacity + old_capacity / 2;
-    if (new_cap > old_capacity) {
-        if (!ramfs_check_space(new_cap - old_capacity) ||
-            !ramfs_limits_fits(node->limits, new_cap - old_capacity, 0))
+    grown = NULL;
+    extra = 0;
+    new_cap = node->data_capacity;
+    if (dense_end > offset && dense_end > new_cap) {
+        new_cap = dense_end;
+        if (dense_end == needed &&
+            node->data_capacity / 2 > new_cap - node->data_capacity) {
+            new_cap = node->data_capacity + node->data_capacity / 2;
+            if (new_cap > PAGE_SIZE) new_cap = PAGE_SIZE;
+            extra = new_cap - node->data_capacity;
+            if (!ramfs_check_space(extra) ||
+                !ramfs_limits_fits(node->limits, extra, 0))
+                new_cap = dense_end;
+        }
+        extra = new_cap - node->data_capacity;
+        if (!ramfs_check_space(extra) || !ramfs_limits_fits(node->limits, extra, 0))
             return RAMFS_ERR_NOSPC;
-        new_data = (uint8_t *)krealloc(node->data, new_cap);
-        if (!new_data) return RAMFS_ERR_NOMEM;
-        if (backing) memcpy(new_data, node->backing_data, backing);
-        initialized = old_capacity;
-        if (initialized < backing) initialized = backing;
-        memset(new_data + initialized, 0, new_cap - initialized);
-        node->data = new_data;
-        node->data_capacity = new_cap;
-        ramfs_stats.used_size += new_cap - old_capacity;
-        ramfs_limits_add(node->limits, new_cap - old_capacity, 0);
-        node->backing_data = NULL;
-        node->backing_length = 0;
+        if (dense_end == needed) {
+            grown = krealloc(node->data, new_cap);
+        } else {
+            grown = kmalloc(new_cap);
+            if (grown && node->data_capacity)
+                memcpy(grown, node->data, node->data_capacity);
+        }
+        if (!grown) return RAMFS_ERR_NOMEM;
+        ramfs_read_backing(node, node->data_capacity,
+                           grown + node->data_capacity, extra);
     }
-    memcpy(node->data + offset, data, size);
+    if (dense_end < needed) {
+        result = ramfs_prepare_pages(node, dense_end, needed, extra);
+        if (result != RAMFS_ERR_OK) {
+            kfree(grown);
+            return result;
+        }
+    }
+    if (grown) {
+        if (dense_end < needed) kfree(node->data);
+        node->data = grown;
+        node->data_capacity = new_cap;
+        ramfs_stats.used_size += extra;
+        ramfs_limits_add(node->limits, extra, 0);
+    }
+    if (dense_end > offset) {
+        memcpy(node->data + offset, data, dense_end - offset);
+        data += dense_end - offset;
+        offset = dense_end;
+    }
+    slot = ramfs_page_slot(node->pages, offset / PAGE_SIZE);
+    while (offset < needed) {
+        in_page = offset % PAGE_SIZE;
+        chunk = PAGE_SIZE - in_page;
+        if (chunk > needed - offset) chunk = needed - offset;
+        mapped = ramfs_map_page(node->pages->entries[slot++].phys, &flags);
+        memcpy(mapped + in_page, data, chunk);
+        ramfs_unmap_page(mapped, flags);
+        data += chunk;
+        offset += chunk;
+    }
     if (needed > node->length) node->length = needed;
     node->mtime = ramfs_get_time();
     return RAMFS_ERR_OK;
@@ -1280,7 +1566,6 @@ int ramfs_write(const char *path, uint64_t offset, const uint8_t *data, uint64_t
 int ramfs_read(const char *path, uint64_t offset, uint8_t *buffer, uint64_t size) {
     uint64_t avail;
     uint64_t to_read;
-    uint64_t stored;
     ramfs_node_t *node;
 
     if (!path || !buffer || size == 0) return RAMFS_ERR_INVAL;
@@ -1304,17 +1589,7 @@ int ramfs_read(const char *path, uint64_t offset, uint8_t *buffer, uint64_t size
     avail = node->length - offset;
     to_read = (size < avail) ? size : avail;
     
-    stored = 0;
-    if (node->data && offset < node->data_capacity) {
-        stored = node->data_capacity - offset;
-        if (stored > to_read) stored = to_read;
-        memcpy(buffer, node->data + offset, stored);
-    } else if (node->backing_data && offset < node->backing_length) {
-        stored = node->backing_length - offset;
-        if (stored > to_read) stored = to_read;
-        memcpy(buffer, node->backing_data + offset, stored);
-    }
-    memset(buffer + stored, 0, to_read - stored);
+    ramfs_read_data_locked(node, offset, buffer, to_read);
     
     node->atime = ramfs_get_time();
     if (node->vfs_node) {
@@ -1356,7 +1631,6 @@ static uint64_t ramfs_vfs_read(vfs_node_t *node, uint64_t offset, uint64_t size,
     uint64_t actual_len;
     uint64_t avail;
     uint64_t to_read;
-    uint64_t stored;
     
     if (!node || !buffer) return 0;
     
@@ -1378,17 +1652,7 @@ static uint64_t ramfs_vfs_read(vfs_node_t *node, uint64_t offset, uint64_t size,
     avail = actual_len - offset;
     to_read = (size < avail) ? size : avail;
     
-    stored = 0;
-    if (rn->data && offset < rn->data_capacity) {
-        stored = rn->data_capacity - offset;
-        if (stored > to_read) stored = to_read;
-        memcpy(buffer, rn->data + offset, stored);
-    } else if (rn->backing_data && offset < rn->backing_length) {
-        stored = rn->backing_length - offset;
-        if (stored > to_read) stored = to_read;
-        memcpy(buffer, rn->backing_data + offset, stored);
-    }
-    memset(buffer + stored, 0, to_read - stored);
+    ramfs_read_data_locked(rn, offset, buffer, to_read);
     
     rn->atime = ramfs_get_time();
     node->atime = rn->atime;
@@ -1428,16 +1692,7 @@ static void ramfs_vfs_open(vfs_node_t *node, uint64_t flags) {
         ramfs_lock();
         ramfs_node_lock(rn);
         
-        if (rn->data) {
-            ramfs_stats.used_size -= rn->data_capacity;
-            ramfs_limits_sub(rn->limits, rn->data_capacity, 0);
-            kfree(rn->data);
-            rn->data = NULL;
-            rn->data_capacity = 0;
-        }
-        rn->backing_data = NULL;
-        rn->backing_length = 0;
-        rn->length = 0;
+        ramfs_resize_locked(rn, 0);
         node->length = 0;
         
         rn->mtime = ramfs_get_time();
@@ -1452,7 +1707,6 @@ static void ramfs_vfs_open(vfs_node_t *node, uint64_t flags) {
 static void ramfs_vfs_close(vfs_node_t *node) {
     ramfs_node_t *entry;
     ramfs_node_t *rn;
-    uint64_t old_capacity;
 
     if (!node) return;
     ramfs_lock();
@@ -1460,21 +1714,19 @@ static void ramfs_vfs_close(vfs_node_t *node) {
     if (entry && (node->flags & VFS_EMBEDDED) &&
         __atomic_load_n(&node->ref_count, __ATOMIC_ACQUIRE) == 0) {
         ramfs_destroy_entry_locked(entry);
-    } else if ((rn = ramfs_inode(entry)) && rn->type == RAMFS_NODE_FILE &&
-               rn->data && rn->length < rn->data_capacity) {
-        ramfs_node_lock(rn);
-        old_capacity = rn->data_capacity;
-        ramfs_shrink_node_data(rn);
-        ramfs_stats.used_size -= old_capacity - rn->data_capacity;
-        ramfs_limits_sub(rn->limits, old_capacity - rn->data_capacity, 0);
-        ramfs_node_unlock(rn);
+    } else {
+        rn = ramfs_inode(entry);
+        if (rn && rn->type == RAMFS_NODE_FILE && rn->length < rn->data_capacity) {
+            ramfs_node_lock(rn);
+            ramfs_trim_dense(rn, rn->length);
+            ramfs_node_unlock(rn);
+        }
     }
     ramfs_unlock();
 }
 
 static int ramfs_vfs_truncate(vfs_node_t *node, uint64_t length) {
     ramfs_node_t *rn;
-    uint64_t old_capacity;
 
     if (!node) return RAMFS_ERR_INVAL;
     
@@ -1483,7 +1735,6 @@ static int ramfs_vfs_truncate(vfs_node_t *node, uint64_t length) {
     
     ramfs_lock();
     ramfs_node_lock(rn);
-    old_capacity = rn->data_capacity;
 
     if (rn->is_memfd) {
         if (length < rn->length && (rn->seals & RAMFS_SEAL_SHRINK)) {
@@ -1500,27 +1751,8 @@ static int ramfs_vfs_truncate(vfs_node_t *node, uint64_t length) {
         }
     }
 
-    if (length == 0) {
-        if (rn->data) {
-            ramfs_stats.used_size -= rn->data_capacity;
-            ramfs_limits_sub(rn->limits, rn->data_capacity, 0);
-            kfree(rn->data);
-            rn->data = NULL;
-            rn->data_capacity = 0;
-        }
-        rn->backing_data = NULL;
-        rn->backing_length = 0;
-        rn->length = 0;
-    } else if (length < rn->length) {
-        rn->length = length;
-        if (rn->backing_length > length) rn->backing_length = length;
-        ramfs_shrink_node_data(rn);
-        ramfs_stats.used_size -= old_capacity - rn->data_capacity;
-        ramfs_limits_sub(rn->limits, old_capacity - rn->data_capacity, 0);
-    } else if (length > rn->length) {
-        rn->length = length;
-    }
-    
+    ramfs_resize_locked(rn, length);
+
     rn->mtime = ramfs_get_time();
     rn->ctime = rn->mtime;
     node->length = rn->length;
@@ -2013,10 +2245,15 @@ int ramfs_node_add_seals(vfs_node_t *node, uint32_t seals) {
 
 int ramfs_zero_range(vfs_node_t *node, uint64_t offset, uint64_t length) {
     ramfs_node_t *rn;
+    ramfs_pages_t *pages;
     uint64_t end;
-    uint8_t zeros[256];
-    uint64_t chunk;
-    uint64_t done;
+    uint64_t backed_end;
+    uint64_t hole_start;
+    uint64_t start;
+    uint64_t from;
+    uint64_t to;
+    size_t slot;
+    int result;
 
     if (!node || length == 0) return RAMFS_ERR_INVAL;
     if (offset > UINT64_MAX - length) return RAMFS_ERR_INVAL;
@@ -2039,23 +2276,37 @@ int ramfs_zero_range(vfs_node_t *node, uint64_t offset, uint64_t length) {
     }
     end = offset + length;
     if (end > rn->length) end = rn->length;
-    if (rn->data) {
-        if (end > rn->data_capacity) end = rn->data_capacity;
-        if (offset < end) memset(rn->data + offset, 0, end - offset);
-    } else if (rn->backing_data && rn->backing_length > offset) {
-        memset(zeros, 0, sizeof(zeros));
-        ramfs_sync_inode(rn);
-        ramfs_node_unlock(rn);
-        ramfs_unlock();
-        done = 0;
-        while (done < end - offset) {
-            chunk = end - offset - done;
-            if (chunk > sizeof(zeros)) chunk = sizeof(zeros);
-            if (ramfs_vfs_write(node, offset + done, chunk, zeros) !=
-                chunk) return RAMFS_ERR_NOSPC;
-            done += chunk;
+    backed_end = end < rn->backing_length ? end : rn->backing_length;
+    if (offset < backed_end) {
+        result = ramfs_prepare_pages(rn, offset, backed_end, 0);
+        if (result != RAMFS_ERR_OK) {
+            ramfs_node_unlock(rn);
+            ramfs_unlock();
+            return RAMFS_ERR_NOSPC;
         }
-        return RAMFS_ERR_OK;
+    }
+    if (offset < rn->data_capacity) {
+        to = end < rn->data_capacity ? end : rn->data_capacity;
+        if (!offset && to == rn->data_capacity && !rn->backing_data) {
+            ramfs_trim_dense(rn, 0);
+        } else {
+            memset(rn->data + offset, 0, to - offset);
+        }
+    }
+    hole_start = offset > rn->backing_length ? offset : rn->backing_length;
+    start = hole_start / PAGE_SIZE + (hole_start % PAGE_SIZE != 0);
+    if (rn->pages && start < end / PAGE_SIZE)
+        ramfs_drop_pages(rn, ramfs_page_slot(rn->pages, start),
+                         ramfs_page_slot(rn->pages, end / PAGE_SIZE));
+    pages = rn->pages;
+    slot = ramfs_page_slot(pages, offset / PAGE_SIZE);
+    for (; pages && slot < pages->count; slot++) {
+        start = pages->entries[slot].index * PAGE_SIZE;
+        if (start >= end) break;
+        from = offset > start ? offset - start : 0;
+        to = end - start;
+        if (to > PAGE_SIZE) to = PAGE_SIZE;
+        ramfs_zero_page_range(pages->entries[slot].phys, from, to - from);
     }
     rn->mtime = ramfs_get_time();
     node->mtime = rn->mtime;

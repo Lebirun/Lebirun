@@ -5,7 +5,7 @@
 #include <string.h>
 
 int ext4_read_superblock(ext4_fs_t *fs) {
-    blkdev_t *dev;
+    blkdev_t *dev BLKDEV_REF = NULL;
     uint8_t *buffer;
 
     dev = blkdev_get(fs->port_index);
@@ -79,7 +79,7 @@ int ext4_read_superblock(ext4_fs_t *fs) {
 }
 
 int ext4_write_superblock(ext4_fs_t *fs) {
-    blkdev_t *dev;
+    blkdev_t *dev BLKDEV_REF = NULL;
     uint8_t *buffer;
 
     dev = blkdev_get(fs->port_index);

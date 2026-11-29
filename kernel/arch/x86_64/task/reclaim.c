@@ -2,6 +2,7 @@
 
 static volatile int memory_pressure_pending;
 static uint64_t memory_pressure_last_tick;
+task_t *task_zero_reclaim_next;
 
 int task_oom_kill_one(void) {
     task_t *t;
@@ -248,7 +249,8 @@ static void task_zero_reclaim_cursor_set(task_t *task, uint64_t cursor) {
            sizeof(task->zero_reclaim_cursor));
 }
 
-uint64_t task_reclaim_zero_anon(task_t *task, uint64_t max_pages) {
+static uint64_t task_reclaim_zero_anon(task_t *task, uint64_t max_pages,
+                                      uint64_t *scan_budget) {
     task_file_map_t *area;
     uint64_t address;
     uint64_t area_end;
@@ -257,10 +259,6 @@ uint64_t task_reclaim_zero_anon(task_t *task, uint64_t max_pages) {
     uint64_t *words;
     uint64_t word;
     uint64_t reclaimed;
-    uint64_t scanned;
-    uint64_t scan_budget;
-    uint64_t cursor;
-    uint64_t position;
     uint64_t area_pages;
     uint64_t page_index;
     uint64_t shared_zero;
@@ -271,16 +269,12 @@ uint64_t task_reclaim_zero_anon(task_t *task, uint64_t max_pages) {
 
     if (!task || !task->is_user || max_pages == 0) return 0;
     reclaimed = 0;
-    scanned = 0;
-    if (max_pages > UINT64_MAX / 4)
-        scan_budget = UINT64_MAX;
-    else
-        scan_budget = max_pages * 4;
     shared_zero = 0;
-    cursor = task_zero_reclaim_cursor_get(task);
-    position = 0;
-    for (i = 0; i < task->vm->file_map_count && reclaimed < max_pages &&
-         scanned < scan_budget; i++) {
+    i = task->zero_reclaim_area;
+    page_index = task_zero_reclaim_cursor_get(task);
+    for (; i < task->vm->file_map_count && reclaimed < max_pages &&
+           *scan_budget; i++, page_index = 0) {
+        (*scan_budget)--;
         area = &task->vm->file_maps[i];
         area_end = area->vaddr + area->memsz;
         file_backed = area->node != NULL &&
@@ -292,23 +286,14 @@ uint64_t task_reclaim_zero_anon(task_t *task, uint64_t max_pages) {
             (file_backed && !(area->flags & VMM_PTE_WRITE))) continue;
         area_pages = area->memsz / PAGE_SIZE;
         if (area->memsz % PAGE_SIZE) area_pages++;
-        if (area_pages > UINT64_MAX - position) {
-            task_zero_reclaim_cursor_set(task, 0);
-            return reclaimed;
-        }
-        if (cursor >= position + area_pages) {
-            position += area_pages;
-            continue;
-        }
-        page_index = cursor > position ? cursor - position : 0;
+        if (page_index >= area_pages) continue;
         address = area->vaddr + page_index * PAGE_SIZE;
         for (;
              page_index < area_pages && address < area_end &&
              reclaimed < max_pages &&
-             scanned < scan_budget;
+             *scan_budget;
              address += PAGE_SIZE, page_index++) {
-            scanned++;
-            task_zero_reclaim_cursor_set(task, position + page_index + 1);
+            (*scan_budget)--;
             physical = vmm_get_phys_in_pml4(task->pml4_phys, address);
             flags = vmm_get_flags_in_pml4(task->pml4_phys, address);
             if (!physical || !(flags & VMM_PTE_PRESENT) ||
@@ -342,34 +327,39 @@ uint64_t task_reclaim_zero_anon(task_t *task, uint64_t max_pages) {
             pfa_cow_release64(physical);
             reclaimed++;
         }
-        if (page_index < area_pages && address < area_end)
-            return reclaimed;
-        position += area_pages;
+        if (page_index < area_pages) break;
     }
-    if (i >= task->vm->file_map_count) task_zero_reclaim_cursor_set(task, 0);
+    if (i >= task->vm->file_map_count) {
+        i = 0;
+        page_index = 0;
+    }
+    task->zero_reclaim_area = i;
+    task_zero_reclaim_cursor_set(task, page_index);
     return reclaimed;
 }
 
-uint64_t task_reclaim_inactive_zero_anon(uint64_t max_pages) {
+static uint64_t task_reclaim_inactive_zero_anon(uint64_t max_pages,
+                                                uint64_t *scan_budget) {
     task_t *task;
     uint64_t reclaimed;
-    uint64_t remaining;
 
     if (max_pages == 0) return 0;
     reclaimed = 0;
     lock_scheduler();
-    task = all_tasks_head;
-    while (task && task_ptr_valid(task) && reclaimed < max_pages) {
+    task = task_zero_reclaim_next ? task_zero_reclaim_next : all_tasks_head;
+    while (task && task_ptr_valid(task) && reclaimed < max_pages && *scan_budget) {
+        (*scan_budget)--;
         if (task->is_user && task->state != TASK_DEAD &&
             !task->resources_released && task->pml4_phys &&
             !task_pml4_is_current_on_any_cpu(task->pml4_phys) &&
             task_vm_trylock(task)) {
-            remaining = max_pages - reclaimed;
-            reclaimed += task_reclaim_zero_anon(task, remaining);
+            reclaimed += task_reclaim_zero_anon(task, max_pages - reclaimed,
+                                                scan_budget);
             task_vm_unlock(task);
         }
         task = task->all_next;
     }
+    task_zero_reclaim_next = task_ptr_valid(task) ? task : NULL;
     unlock_scheduler();
     return reclaimed;
 }
@@ -379,7 +369,10 @@ void task_memory_pressure_request(void) {
 }
 
 static void task_memory_pressure_reclaim(void) {
+    const uint64_t target = 128;
     uint64_t reclaimed;
+    uint64_t scan_budget;
+    uint64_t current_budget;
 
     task_reclaim_exited_now();
     ext4_reclaim_mounted_caches(64);
@@ -394,13 +387,18 @@ static void task_memory_pressure_reclaim(void) {
     pfa_ref_gc();
     task_reclaim_blocked_file_exec(64);
     task_reclaim_current_file_exec(64);
-    reclaimed = task_reclaim_inactive_zero_anon(128);
+    scan_budget = target * 3;
+    reclaimed = task_reclaim_inactive_zero_anon(target, &scan_budget);
     task_ksm_merge(256);
-    if (reclaimed < 128) {
+    if (reclaimed < target) {
         lock_scheduler();
         if (current_task && !task_pml4_has_multiple_users(current_task) &&
             task_vm_trylock(current_task)) {
-            task_reclaim_zero_anon(current_task, 128 - reclaimed);
+            current_budget = (target - reclaimed) * 4;
+            if (current_budget > scan_budget + target)
+                current_budget = scan_budget + target;
+            task_reclaim_zero_anon(current_task, target - reclaimed,
+                                   &current_budget);
             task_vm_unlock(current_task);
         }
         unlock_scheduler();

@@ -1,4 +1,5 @@
 #include "task_priv.h"
+#include <lebirun/squashfs.h>
 
 static spinlock_t user_zero_page_lock = {0};
 static spinlock_t task_anon_fault_commit_lock = {0};
@@ -30,45 +31,11 @@ uint64_t user_zero_page_get(void) {
     return existing;
 }
 
-static uint64_t exec_page_find_active(vfs_node_t *node, uint64_t offset) {
-    task_t *task;
-    task_file_map_t *map;
-    uint64_t vaddr;
-    uint64_t phys;
-    int i;
-
-    if (!node) return 0;
-    phys = 0;
-    lock_scheduler();
-    for (task = all_tasks_head; task && task_ptr_valid(task) && !phys;
-         task = task->all_next) {
-        if (task == current_task || !task->is_user ||
-            task->state == TASK_DEAD || task->resources_released ||
-            task->exec_completed != 0 || !task->pml4_phys ||
-            !task->vm->file_maps || task->vm->file_map_count <= 0 ||
-            task->vm->file_map_count > task->vm->file_map_capacity)
-            continue;
-        for (i = 0; i < task->vm->file_map_count; i++) {
-            map = &task->vm->file_maps[i];
-            if (!(map->map_flags & TASK_VMA_CLEAN) ||
-                (map->map_flags & TASK_VMA_SHARED)) continue;
-            if (offset < map->offset ||
-                offset >= map->offset + map->filesz ||
-                map->offset + map->filesz - offset < PAGE_SIZE)
-                continue;
-            if (!overlay_same_file(map->node, node)) continue;
-            if (task_is_current_on_any_cpu(task)) break;
-            vaddr = map->vaddr + (offset - map->offset);
-            phys = vmm_get_phys_in_pml4(task->pml4_phys, vaddr);
-            if (phys) break;
-        }
-    }
-    if (phys && pfa_ref_share(phys) != 0) phys = 0;
-    unlock_scheduler();
-    return phys;
-}
-
 int task_handle_file_page_fault(task_t *task, uint64_t fault_addr) {
+    vfs_node_t *node;
+    vfs_node_t *backing;
+    uint64_t inode;
+    uint64_t published;
     uint64_t page;
     uint64_t phys;
     uint64_t read_start;
@@ -117,6 +84,7 @@ int task_handle_file_page_fault(task_t *task, uint64_t fault_addr) {
     }
 
     phys = 0;
+    inode = 0;
     cached_page = 0;
     map_flags = task->vm->file_maps[match].flags;
     read_start = page;
@@ -128,13 +96,23 @@ int task_handle_file_page_fault(task_t *task, uint64_t fault_addr) {
     if (read_end > read_start) {
         read_off = task->vm->file_maps[match].offset + (read_start - task->vm->file_maps[match].vaddr);
         read_len = read_end - read_start;
+        node = task->vm->file_maps[match].node;
         share_page = read_start == page && read_len == PAGE_SIZE &&
+                     !(read_off & (PAGE_SIZE - 1)) &&
+                     !(map_flags & VMM_PTE_WRITE) &&
                      (task->vm->file_maps[match].map_flags & TASK_VMA_CLEAN) &&
                      !(task->vm->file_maps[match].map_flags & TASK_VMA_SHARED);
         if (share_page) {
-            phys = exec_page_find_active(task->vm->file_maps[match].node,
-                                         read_off & ~(PAGE_SIZE - 1));
-            if (phys) cached_page = 1;
+            backing = overlay_get_backing_node(node);
+            if (!backing) backing = node;
+            share_page = read_off < backing->length &&
+                         PAGE_SIZE <= backing->length - read_off &&
+                         squashfs_file_identity(backing, &inode);
+            if (share_page) {
+                node = backing;
+                phys = pfa_file_page(inode, read_off, 0);
+                if (phys) cached_page = 1;
+            }
         }
         if (!phys) {
             phys = pfa_alloc();
@@ -144,17 +122,23 @@ int task_handle_file_page_fault(task_t *task, uint64_t fault_addr) {
             }
             stage = task->kernel_stage;
             task->kernel_stage = TASK_KERNEL_STAGE_FILE_FAULT;
-            read_actual = vfs_read_phys_page(task->vm->file_maps[match].node,
-                                             read_off, read_len, phys,
+            read_actual = vfs_read_phys_page(node, read_off, read_len, phys,
                                              read_start - page);
             task->kernel_stage = stage;
             if (read_actual != read_len &&
                 (read_actual > read_len ||
                  read_off + read_actual <
-                 task->vm->file_maps[match].node->length)) {
+                 node->length)) {
                 pfa_free(phys);
                 task->kernel_cpu_pinned = pinned;
                 return 0;
+            }
+            if (share_page && read_actual == PAGE_SIZE) {
+                published = pfa_file_page(inode, read_off, phys);
+                if (published && published != phys) {
+                    pfa_free(phys);
+                    phys = published;
+                }
             }
         }
     } else {
@@ -170,20 +154,13 @@ int task_handle_file_page_fault(task_t *task, uint64_t fault_addr) {
     mapped_phys = vmm_get_phys_in_pml4(task->pml4_phys, page);
     if (mapped_phys) {
         mutex_unlock(&task_file_fault_commit_lock);
-        if (cached_page == 1)
-            pfa_ref_dec(phys);
-        else if (!cached_page)
-            pfa_free(phys);
+        if (cached_page != 2) pfa_cow_release64(phys);
         task->kernel_cpu_pinned = pinned;
         return 1;
     }
     if (vmm_map_page_in_pml4(task->pml4_phys, page, phys, map_flags) < 0) {
         mutex_unlock(&task_file_fault_commit_lock);
-        if (cached_page == 1) {
-            pfa_ref_dec(phys);
-        } else if (!cached_page) {
-            pfa_free(phys);
-        }
+        if (cached_page != 2) pfa_cow_release64(phys);
         task->kernel_cpu_pinned = pinned;
         return 0;
     }
@@ -191,22 +168,14 @@ int task_handle_file_page_fault(task_t *task, uint64_t fault_addr) {
     if (mapped_phys != phys) {
         vmm_unmap_page_in_pml4(task->pml4_phys, page);
         mutex_unlock(&task_file_fault_commit_lock);
-        if (cached_page == 1) {
-            pfa_ref_dec(phys);
-        } else if (!cached_page) {
-            pfa_free(phys);
-        }
+        if (cached_page != 2) pfa_cow_release64(phys);
         task->kernel_cpu_pinned = pinned;
         return 0;
     }
     if (task_track_user_page(task, phys) != 0) {
         vmm_unmap_page_in_pml4(task->pml4_phys, page);
         mutex_unlock(&task_file_fault_commit_lock);
-        if (cached_page == 1) {
-            pfa_ref_dec(phys);
-        } else if (!cached_page) {
-            pfa_free(phys);
-        }
+        if (cached_page != 2) pfa_cow_release64(phys);
         task->kernel_cpu_pinned = pinned;
         return 0;
     }

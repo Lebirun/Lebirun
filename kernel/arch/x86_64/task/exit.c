@@ -432,6 +432,7 @@ void reap_dead_tasks(void) {
             unlock_scheduler();
             continue;
         }
+        if (task_zero_reclaim_next == t) task_zero_reclaim_next = t->all_next;
         if (t->all_prev) t->all_prev->all_next = t->all_next;
         else if (all_tasks_head == t) all_tasks_head = t->all_next;
         if (t->all_next) t->all_next->all_prev = t->all_prev;

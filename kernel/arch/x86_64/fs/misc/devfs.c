@@ -369,7 +369,7 @@ static int dev_fb0_ioctl(vfs_node_t *node, unsigned long request, void *arg) {
 
 static uint64_t dev_blockdev_read(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buffer) {
     devfs_blockdev_t *bdev;
-    blkdev_t *dev;
+    blkdev_t *dev BLKDEV_REF = NULL;
     uint64_t lba;
     uint64_t abs_lba;
     uint64_t sector_count;
@@ -419,13 +419,11 @@ static uint64_t dev_blockdev_read(vfs_node_t *node, uint64_t offset, uint64_t si
 
 static uint64_t dev_blockdev_write(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buffer) {
     devfs_blockdev_t *bdev;
-    blkdev_t *dev;
+    blkdev_t *dev BLKDEV_REF = NULL;
     uint64_t lba;
     uint64_t abs_lba;
     uint64_t sector_count;
-    uint8_t *tmp;
     uint64_t skip;
-    int wr_ret;
 
     bdev = (devfs_blockdev_t *)node->private_data;
     if (!bdev)
@@ -452,39 +450,12 @@ static uint64_t dev_blockdev_write(vfs_node_t *node, uint64_t offset, uint64_t s
         abs_lba = lba;
     }
 
-    if (skip == 0 && (size % 512) == 0 && sector_count <= 128) {
-        wr_ret = blkdev_write(dev, abs_lba, sector_count, buffer);
-        if (wr_ret != 0)
-            return 0;
-        return size;
-    }
-
-    tmp = (uint8_t *)kmalloc(sector_count * 512);
-    if (!tmp)
-        return 0;
-
-    if (skip != 0 || (size % 512) != 0) {
-        if (blkdev_read(dev, abs_lba, sector_count, tmp) != 0) {
-            kfree(tmp);
-            return 0;
-        }
-    }
-
-    memcpy(tmp + skip, buffer, size);
-
-    wr_ret = blkdev_write(dev, abs_lba, sector_count, tmp);
-    if (wr_ret != 0) {
-        kfree(tmp);
-        return 0;
-    }
-
-    kfree(tmp);
-    return size;
+    return blkdev_write_bytes(dev, abs_lba, skip, size, buffer) == 0 ? size : 0;
 }
 
 static uint64_t dev_cdrom_read(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buffer) {
     devfs_blockdev_t *bdev;
-    blkdev_t *dev;
+    blkdev_t *dev BLKDEV_REF = NULL;
     uint64_t lba;
     uint64_t sector_count;
     uint8_t *tmp;
@@ -850,13 +821,17 @@ static vfs_node_t *devfs_finddir(vfs_node_t *node, const char *name) {
     }
     
     mutex_lock(&devfs_blk_lock);
+    root = NULL;
     for (i = 0; i < devfs_blockdev_capacity; i++) {
         if (devfs_blockdevs[i]->in_use &&
-            strcmp(vfs_node_name(&devfs_blockdevs[i]->node), name) == 0)
+            strcmp(vfs_node_name(&devfs_blockdevs[i]->node), name) == 0) {
+            root = &devfs_blockdevs[i]->node;
+            vfs_lookup_hazard_set(root);
             break;
+        }
     }
     mutex_unlock(&devfs_blk_lock);
-    if (i < devfs_blockdev_capacity) return &devfs_blockdevs[i]->node;
+    if (root) return root;
 
     if (dev_initrd_registered && strcmp(name, "initrd") == 0) {
         root = initrd_get_vfs_root();
@@ -964,9 +939,15 @@ static devfs_blockdev_t *devfs_blockdev_add(const char *name, uint64_t index,
 
     b = NULL;
     mutex_lock(&devfs_blk_lock);
+    if (!blkdev_exists(index)) {
+        mutex_unlock(&devfs_blk_lock);
+        return NULL;
+    }
     for (i = 0; i < devfs_blockdev_capacity && !b; i++) {
         if (!devfs_blockdevs[i]->in_use &&
-            devfs_blockdevs[i]->node.ref_count <= 1)
+            __atomic_load_n(&devfs_blockdevs[i]->node.ref_count,
+                            __ATOMIC_ACQUIRE) <= 1 &&
+            !vfs_lookup_hazard_contains(&devfs_blockdevs[i]->node))
             b = devfs_blockdevs[i];
     }
     if (!b) {
@@ -1008,7 +989,7 @@ static devfs_blockdev_t *devfs_blockdev_add(const char *name, uint64_t index,
 
 int BLKDEV_HOTPLUG devfs_register_blockdev(const char *name,
                                            uint64_t port_index) {
-    blkdev_t *dev = blkdev_get(port_index);
+    blkdev_t *dev BLKDEV_REF = blkdev_get(port_index);
 
     return devfs_blockdev_add(name, port_index, 0, dev ? dev->sectors : 0,
                               0) ? 0 : -1;
@@ -1075,14 +1056,14 @@ static void devfs_part_name(char *out, size_t size, const char *disk,
 
 void BLKDEV_HOTPLUG devfs_add_blkdevs(void) {
     static uint64_t next;
+    static mutex_t scan_lock;
     partition_table_t ptable;
     char partname[24];
-    blkdev_t *dev;
+    blkdev_t *dev BLKDEV_REF = NULL;
     int pk;
 
-    for (; next < blkdev_count(); next++) {
-        dev = blkdev_get(next);
-        if (!dev) continue;
+    mutex_lock(&scan_lock);
+    for (; (dev = blkdev_next(&next)); blkdev_put(dev), dev = NULL, next++) {
         if (dev->type == BLKDEV_CDROM) {
             if (devfs_register_cdrom(dev->name, next) == 0)
                 BLKDEV_LOG("BLK: Registered /dev/%s\n", dev->name);
@@ -1108,6 +1089,7 @@ void BLKDEV_HOTPLUG devfs_add_blkdevs(void) {
         }
         partition_table_free(&ptable);
     }
+    mutex_unlock(&scan_lock);
 }
 
 int devfs_rescan_partitions(const char *devname) {

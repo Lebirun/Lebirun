@@ -91,6 +91,7 @@ typedef struct {
     int fd_count;
     int fd_capacity;
     int flags;
+    int next_ready;
     mutex_t lock;
 } epoll_instance_t;
 
@@ -466,6 +467,8 @@ static int sys_epoll_ctl(int epfd, const char *op_ptr, int fd) {
                         (ep->fd_count - found - 1) * sizeof(epoll_fd_entry_t));
             }
             ep->fd_count--;
+            if (found < ep->next_ready) ep->next_ready--;
+            if (ep->next_ready == ep->fd_count) ep->next_ready = 0;
             if (ep->fd_count == 0) {
                 kfree(ep->fds);
                 ep->fds = NULL;
@@ -583,6 +586,7 @@ static int sys_epoll_wait(int epfd, const char *events_ptr, int maxevents) {
     epoll_event_t *events;
     int count;
     int i;
+    int examined;
     uint64_t revents;
     int fd;
     uint64_t wanted;
@@ -625,29 +629,31 @@ static int sys_epoll_wait(int epfd, const char *events_ptr, int maxevents) {
         count = 0;
         cap = maxevents < ep->fd_count ? maxevents : ep->fd_count;
         out = NULL;
-        for (i = 0; i < ep->fd_count && count < cap; i++) {
-        if (!ep->fds[i].active) continue;
-        
-        revents = 0;
-        fd = ep->fds[i].fd;
-        wanted = ep->fds[i].events;
-        
-        if (is_socket_fd(fd)) {
-            sock_events = socket_poll_events(fd);
-            if ((wanted & EPOLLIN) && (sock_events & 0x01)) revents |= EPOLLIN;
-            if ((wanted & EPOLLOUT) && (sock_events & 0x04)) revents |= EPOLLOUT;
-            if (sock_events & 0x08) revents |= EPOLLERR;
-            if (sock_events & 0x10) revents |= EPOLLHUP;
-        } else if ((descriptor_events = event_descriptor_poll(fd)) >= 0) {
-            revents = (uint64_t)descriptor_events &
-                      (wanted | EPOLLERR | EPOLLHUP);
-        } else if (epoll_target_valid(fd)) {
-            if (wanted & EPOLLIN) revents |= EPOLLIN;
-            if (wanted & EPOLLOUT) revents |= EPOLLOUT;
-        } else {
-            revents = EPOLLERR | EPOLLHUP;
-        }
-        
+        i = ep->next_ready;
+        for (examined = 0; examined < ep->fd_count && count < cap;
+             examined++, i = i + 1 == ep->fd_count ? 0 : i + 1) {
+            if (!ep->fds[i].active) continue;
+
+            revents = 0;
+            fd = ep->fds[i].fd;
+            wanted = ep->fds[i].events;
+
+            if (is_socket_fd(fd)) {
+                sock_events = socket_poll_events(fd);
+                if ((wanted & EPOLLIN) && (sock_events & 0x01)) revents |= EPOLLIN;
+                if ((wanted & EPOLLOUT) && (sock_events & 0x04)) revents |= EPOLLOUT;
+                if (sock_events & 0x08) revents |= EPOLLERR;
+                if (sock_events & 0x10) revents |= EPOLLHUP;
+            } else if ((descriptor_events = event_descriptor_poll(fd)) >= 0) {
+                revents = (uint64_t)descriptor_events &
+                          (wanted | EPOLLERR | EPOLLHUP);
+            } else if (epoll_target_valid(fd)) {
+                if (wanted & EPOLLIN) revents |= EPOLLIN;
+                if (wanted & EPOLLOUT) revents |= EPOLLOUT;
+            } else {
+                revents = EPOLLERR | EPOLLHUP;
+            }
+
             ready = (uint32_t)revents;
             if (wanted & EPOLLET) {
                 epoll_poll_sequence(fd, &input_sequence, &output_sequence);
@@ -676,6 +682,7 @@ static int sys_epoll_wait(int epfd, const char *events_ptr, int maxevents) {
                 }
             }
         }
+        ep->next_ready = i;
         keys = NULL;
         key_count = 0;
         if (!count && timeout != 0) {
@@ -1484,6 +1491,7 @@ static void epoll_remove_closed_target(pid_t pid, int fd) {
         target = 0;
         for (source = 0; source < ep->fd_count; source++) {
             if (ep->fds[source].fd == fd) {
+                if (target < ep->next_ready) ep->next_ready--;
                 removed = 1;
                 continue;
             }
@@ -1491,6 +1499,7 @@ static void epoll_remove_closed_target(pid_t pid, int fd) {
             target++;
         }
         ep->fd_count = target;
+        if (ep->next_ready == target) ep->next_ready = 0;
         if (target == 0) {
             kfree(ep->fds);
             ep->fds = NULL;

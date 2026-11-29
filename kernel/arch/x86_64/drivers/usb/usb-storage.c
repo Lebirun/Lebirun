@@ -23,6 +23,7 @@ typedef struct {
     uint8_t *page;
     ms_lun_t *luns;
     mutex_t lock;
+    uint32_t refs;
     uint32_t tag;
     uint8_t iface;
     uint8_t uas;
@@ -201,6 +202,17 @@ static int ms_flush(blkdev_t *dev) {
 static const blkdev_ops_t ms_disk_ops = { ms_read, ms_write, NULL, ms_flush };
 static const blkdev_ops_t ms_cdrom_ops = { ms_read, NULL, NULL, NULL };
 
+static void ms_lun_release(blkdev_t *dev) {
+    ms_lun_t *lun;
+    ms_dev_t *m;
+
+    lun = dev->priv;
+    m = lun->ms;
+    kfree(lun);
+    if (__atomic_sub_fetch(&m->refs, 1, __ATOMIC_ACQ_REL) == 0)
+        kfree(m);
+}
+
 static int USB_HOTPLUG_TEXT ms_probe(ms_dev_t *m, uint8_t lun) {
     uint8_t cdb[16];
     uint8_t *d = m->page + MS_DATA;
@@ -245,6 +257,7 @@ static int USB_HOTPLUG_TEXT ms_probe(ms_dev_t *m, uint8_t lun) {
     l->ms = m;
     l->lun = lun;
     l->blk.ops = type == 5 ? &ms_cdrom_ops : &ms_disk_ops;
+    l->blk.release = ms_lun_release;
     l->blk.priv = l;
     l->blk.sectors = (last + 1) * (bs / 512);
     l->blk.block_size = bs;
@@ -254,6 +267,7 @@ static int USB_HOTPLUG_TEXT ms_probe(ms_dev_t *m, uint8_t lun) {
         kfree(l);
         return -1;
     }
+    __atomic_add_fetch(&m->refs, 1, __ATOMIC_RELAXED);
     l->next = m->luns;
     m->luns = l;
     USB_LOG("USB: %s: %llu MB, %u-byte blocks\n", l->blk.name,
@@ -279,6 +293,7 @@ void *USB_HOTPLUG_TEXT usb_storage_attach(usb_dev_t *usb, uint8_t iface,
     m->usb = usb;
     m->iface = iface;
     m->uas = (uint8_t)uas;
+    m->refs = 1;
     mutex_init(&m->lock);
     for (lun = 0; lun <= maxlun; lun++)
         ms_probe(m, (uint8_t)lun);
@@ -289,18 +304,28 @@ void *USB_HOTPLUG_TEXT usb_storage_attach(usb_dev_t *usb, uint8_t iface,
 }
 
 void usb_storage_detach(void *storage) {
-    ms_dev_t *m = (ms_dev_t *)storage;
+    ms_dev_t *m;
     ms_lun_t *l;
+    ms_lun_t *next;
+    uint64_t id;
 
+    m = storage;
     mutex_lock(&m->lock);
     m->dead = 1;
-    for (l = m->luns; l; l = l->next) {
-        blkdev_unregister((uint64_t)l->index);
-        devfs_remove_blkdevs((uint64_t)l->index);
-        printf("USB: %s removed\n", l->blk.name);
-    }
     pfa_free((uint64_t)(uintptr_t)m->page - KERNEL_VMA);
     m->page = NULL;
     m->usb = NULL;
+    l = m->luns;
+    m->luns = NULL;
     mutex_unlock(&m->lock);
+    while (l) {
+        next = l->next;
+        id = (uint64_t)l->index;
+        printf("USB: %s removed\n", l->blk.name);
+        blkdev_unregister(id);
+        devfs_remove_blkdevs(id);
+        l = next;
+    }
+    if (__atomic_sub_fetch(&m->refs, 1, __ATOMIC_ACQ_REL) == 0)
+        kfree(m);
 }

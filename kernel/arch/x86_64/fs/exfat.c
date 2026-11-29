@@ -92,7 +92,7 @@ static uint64_t ex_lba(ex_fs_t *fs, uint32_t c) {
 }
 
 static int ex_flag(ex_fs_t *fs, int on) {
-    blkdev_t *d = blkdev_get(fs->dev);
+    blkdev_t *d BLKDEV_REF = blkdev_get(fs->dev);
     uint8_t *b = (uint8_t *)kmalloc(BLKDEV_SECTOR_SIZE);
     int r = -1;
 
@@ -108,7 +108,7 @@ static int ex_flag(ex_fs_t *fs, int on) {
 }
 
 static int ex_dev(ex_fs_t *fs, uint64_t lba, uint64_t n, void *b, int w) {
-    blkdev_t *d = blkdev_get(fs->dev);
+    blkdev_t *d BLKDEV_REF = blkdev_get(fs->dev);
     uint64_t k = fs->bps / BLKDEV_SECTOR_SIZE;
 
     if (w && !fs->vdirty) {
@@ -1018,7 +1018,7 @@ static vfs_node_t *ex_do_mount(const char *device, const char *mountpoint) {
 }
 
 static int ex_do_sync(vfs_node_t *node, int data_only) {
-    blkdev_t *d;
+    blkdev_t *d BLKDEV_REF = NULL;
 
     (void)data_only;
     if (!node || !(d = blkdev_get(((ex_node_t *)node)->fs->dev))) return -1;

@@ -214,6 +214,7 @@ static uint64_t vmm_clone_pml4_impl(uint64_t src_pml4_phys, uint64_t *out_user_p
     uint64_t active_cr3;
     uint64_t undo;
     uint64_t saved_flags;
+    const char *failure;
     int shared_ref_failed;
     int error;
 
@@ -222,17 +223,18 @@ static uint64_t vmm_clone_pml4_impl(uint64_t src_pml4_phys, uint64_t *out_user_p
     shared_n = 0;
     shared_j = NULL;
     src_pt_copy = NULL;
-    new_pt_copy = NULL;
     new_pml4_phys = 0;
     error = -CLONE_ENOMEM;
 
+    failure = "reference journal";
     shared_j = (uint64_t *)kmalloc(shared_cap * sizeof(uint64_t));
     if (!shared_j) goto cleanup_fail;
-    src_pt_copy = (uint64_t *)slab_page_alloc(PAGE_SIZE);
+    failure = "page-table scratch buffers";
+    src_pt_copy = kmalloc(2 * PAGE_SIZE);
     if (!src_pt_copy) goto cleanup_fail;
-    new_pt_copy = (uint64_t *)slab_page_alloc(PAGE_SIZE);
-    if (!new_pt_copy) goto cleanup_fail;
+    new_pt_copy = src_pt_copy + PAGE_SIZE / sizeof(*src_pt_copy);
 
+    failure = "PML4 frame";
     alloc_page = pmm_alloc_page();
     if (!alloc_page) goto cleanup_fail;
     new_pml4_phys = (uint64_t)alloc_page;
@@ -248,6 +250,7 @@ static uint64_t vmm_clone_pml4_impl(uint64_t src_pml4_phys, uint64_t *out_user_p
         if (!(pml4e & 1)) continue;
         src_pdpt_phys = pml4e & VMM_PHYS_MASK;
 
+        failure = "PDPT frame";
         alloc_page = pmm_alloc_page();
         if (!alloc_page) goto cleanup_fail;
         new_pdpt_phys = (uint64_t)alloc_page;
@@ -262,6 +265,7 @@ static uint64_t vmm_clone_pml4_impl(uint64_t src_pml4_phys, uint64_t *out_user_p
             if (!(pdpte & 1)) continue;
             src_pd_phys = pdpte & VMM_PHYS_MASK;
 
+            failure = "page-directory frame";
             alloc_page = pmm_alloc_page();
             if (!alloc_page) goto cleanup_fail;
             new_pd_phys = (uint64_t)alloc_page;
@@ -277,6 +281,7 @@ static uint64_t vmm_clone_pml4_impl(uint64_t src_pml4_phys, uint64_t *out_user_p
                 src_pt_phys = pde & VMM_PHYS_MASK;
                 pde_flags = pde & 0x8000000000000FFFULL;
 
+                failure = "page-table frame";
                 alloc_page = pmm_alloc_page();
                 if (!alloc_page) goto cleanup_fail;
                 new_pt_phys = (uint64_t)alloc_page;
@@ -300,6 +305,7 @@ static uint64_t vmm_clone_pml4_impl(uint64_t src_pml4_phys, uint64_t *out_user_p
 
                     if (!(pte_flags & VMM_PTE_NOFREE)) {
                         if (shared_n >= shared_cap) {
+                            failure = "reference journal growth";
                             new_cap = shared_cap * 2;
                             new_arr = (uint64_t *)krealloc(
                                 shared_j, new_cap * sizeof(uint64_t));
@@ -310,6 +316,7 @@ static uint64_t vmm_clone_pml4_impl(uint64_t src_pml4_phys, uint64_t *out_user_p
                             shared_j = new_arr;
                             shared_cap = new_cap;
                         }
+                        failure = "shared page reference";
                         if (pfa_ref_share(src_page_phys) != 0) {
                             shared_ref_failed = 1;
                             break;
@@ -350,20 +357,21 @@ static uint64_t vmm_clone_pml4_impl(uint64_t src_pml4_phys, uint64_t *out_user_p
     }
 
     if (out_user_pages_count) *out_user_pages_count = user_page_count;
-    slab_page_free(new_pt_copy, PAGE_SIZE);
-    slab_page_free(src_pt_copy, PAGE_SIZE);
+    kfree(src_pt_copy);
     if (shared_j) kfree(shared_j);
 
     return new_pml4_phys;
 
 cleanup_fail:
     if (out_error) *out_error = error;
+    if (error == -CLONE_ENOMEM)
+        printf("vmm_clone_pml4: %s failed (%llu free physical pages)\n",
+               failure, (unsigned long long)pfa_count_free());
     for (undo = 0; undo < shared_n; undo++)
         pfa_cow_release64(shared_j[undo]);
     if (new_pml4_phys) vmm_free_pml4_entries(new_pml4_phys, 511, 0);
 
-    if (new_pt_copy) slab_page_free(new_pt_copy, PAGE_SIZE);
-    if (src_pt_copy) slab_page_free(src_pt_copy, PAGE_SIZE);
+    kfree(src_pt_copy);
     if (shared_j) kfree(shared_j);
 
     return 0;

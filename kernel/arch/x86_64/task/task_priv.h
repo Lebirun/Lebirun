@@ -95,6 +95,7 @@ extern int scheduler_initialized;
 extern task_t* bootstrap_task;
 extern int idle_wake_pending;
 extern task_t* dead_queue_head;
+extern task_t *task_zero_reclaim_next;
 void task_free_cwd(task_t *task);
 extern volatile uint32_t task_deferred_pending;
 extern task_vm_t task_vm_none;

@@ -37,6 +37,7 @@ typedef struct ramfs_node {
     uint64_t length;
     uint8_t *data;
     uint64_t data_capacity;
+    struct ramfs_pages *pages;
     const uint8_t *backing_data;
     uint64_t backing_length;
     uint64_t atime;

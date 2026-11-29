@@ -302,6 +302,17 @@ static int sqfs_cache_insert(uint64_t inode_ref, vfs_node_t *node) {
 }
 
 static uint64_t squashfs_vfs_read(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buffer);
+
+int squashfs_file_identity(vfs_node_t *node, uint64_t *inode) {
+    squashfs_vfs_node_t *snode;
+
+    if (!node || node->read != squashfs_vfs_read ||
+        VFS_GET_TYPE(node->flags) != VFS_FILE) return 0;
+    snode = node->private_data;
+    if (!snode || &snode->vfs != node) return 0;
+    *inode = snode->inode_ref;
+    return 1;
+}
 static void squashfs_vfs_open(vfs_node_t *node, uint64_t flags);
 static void squashfs_vfs_close(vfs_node_t *node);
 static dirent_t *squashfs_vfs_readdir(vfs_node_t *node, uint64_t index);
@@ -1639,74 +1650,134 @@ static dirent_t *squashfs_vfs_readdir(vfs_node_t *node, uint64_t index) {
     return result;
 }
 
+typedef struct {
+    uint64_t block;
+    uint64_t offset;
+    uint64_t size;
+    uint64_t remaining;
+    uint8_t *data;
+    uint8_t *scratch;
+    uint64_t scratch_phys;
+    uint64_t scratch_pages;
+} squashfs_dir_stream_t;
+
+static int squashfs_dir_read(squashfs_dir_stream_t *stream, void *out,
+                              uint64_t length) {
+    uint8_t *dst;
+    uint8_t *src;
+    uint64_t stored;
+    uint64_t chunk;
+    uint64_t scratch_size;
+    uint16_t header;
+    int decoded;
+
+    if (length > stream->remaining) return -1;
+    dst = out;
+    while (length) {
+        if (!stream->data || stream->offset == stream->size) {
+            if (stream->data) stream->offset = 0;
+            if (squashfs_ctx.size < 2 ||
+                stream->block > squashfs_ctx.size - 2) return -1;
+            src = squashfs_ctx.base + stream->block;
+            header = read_u16(src);
+            stored = header & 0x7FFF;
+            if (!stored || stored > squashfs_ctx.size - stream->block - 2)
+                return -1;
+            stream->block += stored + 2;
+            if (header & 0x8000) {
+                stream->data = src + 2;
+                stream->size = stored;
+            } else {
+                scratch_size = 8192 + SQFS_DECOMP_PAD;
+                if (!stream->scratch)
+                    stream->scratch = sqfs_temp_alloc(scratch_size,
+                        &stream->scratch_phys, &stream->scratch_pages);
+                if (!stream->scratch) return -1;
+                decoded = squashfs_decompress(src + 2, stored, stream->scratch,
+                                              scratch_size, squashfs_ctx.compression_id);
+                if (decoded <= 0) {
+                    sqfs_decomp_failures++;
+                    return -1;
+                }
+                if (decoded > 8192) {
+                    sqfs_decomp_oversize++;
+                    return -1;
+                }
+                if (decoded > 8192 - (int)SQFS_DECOMP_PAD) sqfs_decomp_padded++;
+                stream->data = stream->scratch;
+                stream->size = decoded;
+            }
+            if (stream->offset > stream->size) return -1;
+            if (stream->offset == stream->size) continue;
+        }
+        chunk = stream->size - stream->offset;
+        if (chunk > length) chunk = length;
+        if (dst) {
+            memcpy(dst, stream->data + stream->offset, chunk);
+            dst += chunk;
+        }
+        stream->offset += chunk;
+        stream->remaining -= chunk;
+        length -= chunk;
+    }
+    return 0;
+}
+
 static vfs_node_t *squashfs_vfs_finddir_unlocked(vfs_node_t *node, const char *name) {
     squashfs_vfs_node_t *snode;
-    uint8_t *dir_data;
-    uint64_t dir_size;
-    uint64_t pos;
-    squashfs_dir_header_t *hdr;
-    uint64_t i;
-    squashfs_dir_entry_t *entry;
-    uint16_t actual_name_len;
-    size_t requested_name_len;
+    squashfs_dir_stream_t stream;
+    squashfs_dir_header_t header;
+    squashfs_dir_entry_t entry;
+    char entry_name[256];
+    size_t name_len;
+    uint64_t entry_len;
     uint64_t inode_ref;
+    uint64_t i;
     vfs_node_t *result;
-    uint64_t dir_data_len;
-    uint64_t end_pos;
-    int need_free;
 
     if (!node || !name || VFS_GET_TYPE(node->flags) != VFS_DIRECTORY) return NULL;
-    requested_name_len = strlen(name);
-    
-    snode = (squashfs_vfs_node_t *)node->private_data;
-    if (!snode) return NULL;
+    name_len = strlen(name);
+    if (!name_len || name_len > sizeof(entry_name)) return NULL;
+    snode = node->private_data;
+    if (!snode || snode->vfs.length <= 3 ||
+        squashfs_ctx.directory_table_start > squashfs_ctx.size ||
+        snode->start_block > squashfs_ctx.size - squashfs_ctx.directory_table_start)
+        return NULL;
 
-    if (snode->vfs.length <= 3) return NULL;
-    dir_data_len = snode->vfs.length - 3;
-
-    need_free = 0;
-    dir_data = __atomic_load_n(&snode->rd_cached_data, __ATOMIC_ACQUIRE);
-    if (dir_data) {
-        dir_size = __atomic_load_n(&snode->rd_cached_size, __ATOMIC_ACQUIRE);
-    } else {
-        dir_data = squashfs_read_directory_data(snode, &dir_size);
-        if (!dir_data) return NULL;
-        need_free = 1;
+    memset(&stream, 0, sizeof(stream));
+    stream.block = squashfs_ctx.directory_table_start + snode->start_block;
+    stream.offset = snode->dir_block_offset;
+    stream.remaining = snode->vfs.length - 3;
+    stream.data = snode->rd_cached_data;
+    if (stream.data) {
+        stream.size = snode->rd_cached_size;
+        if (stream.offset > stream.size ||
+            stream.remaining > stream.size - stream.offset) return NULL;
     }
 
-    end_pos = snode->dir_block_offset + dir_data_len;
-    if (end_pos > dir_size) end_pos = dir_size;
-    
-    pos = snode->dir_block_offset;
-
-    while (pos + sizeof(squashfs_dir_header_t) <= end_pos) {
-        hdr = (squashfs_dir_header_t *)(dir_data + pos);
-        pos += sizeof(squashfs_dir_header_t);
-        
-        for (i = 0; i <= hdr->count && pos + sizeof(squashfs_dir_entry_t) <= end_pos; i++) {
-            entry = (squashfs_dir_entry_t *)(dir_data + pos);
-            actual_name_len = entry->name_size + 1;
-            if (pos + sizeof(squashfs_dir_entry_t) + actual_name_len > end_pos) {
-                break;
-            }
-            if ((size_t)actual_name_len == requested_name_len &&
-                memcmp(dir_data + pos + sizeof(squashfs_dir_entry_t),
-                       name, requested_name_len) == 0) {
-                inode_ref = ((uint64_t)hdr->start_block << 16) | entry->offset;
-                result = squashfs_create_vfs_node(inode_ref, name);
-                if (result) {
-                    result->parent = node;
-                }
-                if (need_free) kfree(dir_data);
-                return result;
-            }
-            
-            pos += sizeof(squashfs_dir_entry_t) + actual_name_len;
+    result = NULL;
+    while (stream.remaining) {
+        if (squashfs_dir_read(&stream, &header, sizeof(header)) != 0) break;
+        for (i = 0; i <= header.count; i++) {
+            if (squashfs_dir_read(&stream, &entry, sizeof(entry)) != 0)
+                goto out;
+            entry_len = (uint64_t)entry.name_size + 1;
+            if (entry_len > sizeof(entry_name) ||
+                squashfs_dir_read(&stream, entry_len == name_len ? entry_name : NULL,
+                                  entry_len) != 0)
+                goto out;
+            if (entry_len != name_len || memcmp(entry_name, name, name_len))
+                continue;
+            inode_ref = ((uint64_t)header.start_block << 16) | entry.offset;
+            result = squashfs_create_vfs_node(inode_ref, name);
+            if (result) result->parent = node;
+            goto out;
         }
     }
-    
-    if (need_free) kfree(dir_data);
-    return NULL;
+out:
+    if (stream.scratch)
+        sqfs_temp_free(stream.scratch, stream.scratch_phys, stream.scratch_pages);
+    return result;
 }
 
 static vfs_node_t *squashfs_vfs_finddir(vfs_node_t *node, const char *name) {

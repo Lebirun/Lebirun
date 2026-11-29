@@ -17,12 +17,14 @@ static void fat_inval(fat_fs_t *fs, uint64_t lba, uint64_t n) {
 }
 
 int fat_read_lba(fat_fs_t *fs, uint64_t lba, uint8_t *buf) {
+    blkdev_t *device BLKDEV_REF = NULL;
     uint64_t sectors;
     uint64_t i;
 
+    device = blkdev_get(fs->dev);
     sectors = (fs->bps + 511) / 512;
     for (i = 0; i < sectors; i++) {
-        if (blkdev_read(blkdev_get(fs->dev), fs->part_lba + lba * sectors + i,
+        if (blkdev_read(device, fs->part_lba + lba * sectors + i,
                         1, buf + i * 512) != 0) return -1;
     }
     return 0;
@@ -30,22 +32,26 @@ int fat_read_lba(fat_fs_t *fs, uint64_t lba, uint8_t *buf) {
 
 int fat_read_lba_range(fat_fs_t *fs, uint64_t lba, uint64_t count,
                        uint8_t *buf) {
+    blkdev_t *device BLKDEV_REF = NULL;
     uint64_t sectors;
 
     if (!count) return 0;
+    device = blkdev_get(fs->dev);
     sectors = (fs->bps + 511) / 512;
-    return blkdev_read(blkdev_get(fs->dev), fs->part_lba + lba * sectors,
+    return blkdev_read(device, fs->part_lba + lba * sectors,
                        count * sectors, buf);
 }
 
 int fat_write_lba(fat_fs_t *fs, uint64_t lba, const uint8_t *buf) {
+    blkdev_t *device BLKDEV_REF = NULL;
     uint64_t sectors;
     uint64_t i;
 
     fat_inval(fs, lba, 1);
+    device = blkdev_get(fs->dev);
     sectors = (fs->bps + 511) / 512;
     for (i = 0; i < sectors; i++) {
-        if (blkdev_write(blkdev_get(fs->dev), fs->part_lba + lba * sectors + i,
+        if (blkdev_write(device, fs->part_lba + lba * sectors + i,
                          1, buf + i * 512) != 0) return -1;
     }
     return 0;
@@ -53,12 +59,14 @@ int fat_write_lba(fat_fs_t *fs, uint64_t lba, const uint8_t *buf) {
 
 int fat_write_lba_range(fat_fs_t *fs, uint64_t lba, uint64_t count,
                         const uint8_t *buf) {
+    blkdev_t *device BLKDEV_REF = NULL;
     uint64_t sectors;
 
     if (!count) return 0;
     fat_inval(fs, lba, count);
+    device = blkdev_get(fs->dev);
     sectors = (fs->bps + 511) / 512;
-    return blkdev_write(blkdev_get(fs->dev), fs->part_lba + lba * sectors,
+    return blkdev_write(device, fs->part_lba + lba * sectors,
                         count * sectors, buf);
 }
 
@@ -756,18 +764,20 @@ int fat_dir_remove(fat_fs_t *fs, uint32_t dir_cluster, int is_root,
 }
 
 int fat_mount_fs(fat_fs_t *fs, uint64_t dev, uint64_t part_lba) {
+    blkdev_t *device BLKDEV_REF = NULL;
     uint8_t *boot;
     uint32_t bps;
     uint32_t fat_sz;
     uint32_t total;
     uint32_t root_entries;
 
+    device = blkdev_get(dev);
     memset(fs, 0, sizeof(*fs));
     fs->dev = dev;
     fs->part_lba = part_lba;
     boot = (uint8_t *)kmalloc(4096);
     if (!boot) return -1;
-    if (blkdev_read(blkdev_get(dev), part_lba, 1, boot) != 0) {
+    if (blkdev_read(device, part_lba, 1, boot) != 0) {
         kfree(boot);
         return -1;
     }

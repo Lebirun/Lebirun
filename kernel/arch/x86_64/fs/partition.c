@@ -128,7 +128,7 @@ const char *partition_type_name(uint8_t mbr_type) {
 }
 
 int partition_scan_mbr(uint64_t port_index, partition_table_t *table) {
-    blkdev_t *dev;
+    blkdev_t *dev BLKDEV_REF = NULL;
     uint8_t *buf;
     mbr_t *mbr;
     mbr_partition_entry_t primary[MBR_PARTITION_COUNT];
@@ -260,7 +260,7 @@ int partition_scan_mbr(uint64_t port_index, partition_table_t *table) {
 }
 
 int partition_scan_gpt(uint64_t port_index, partition_table_t *table) {
-    blkdev_t *dev;
+    blkdev_t *dev BLKDEV_REF = NULL;
     uint8_t *buf;
     gpt_header_t *hdr;
     uint64_t entry_lba;
@@ -372,7 +372,7 @@ int partition_scan_gpt(uint64_t port_index, partition_table_t *table) {
 }
 
 int partition_scan(uint64_t port_index, partition_table_t *table) {
-    blkdev_t *dev;
+    blkdev_t *dev BLKDEV_REF = NULL;
     uint8_t *buf;
     mbr_t *mbr;
 

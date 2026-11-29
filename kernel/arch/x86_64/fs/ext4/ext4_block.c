@@ -141,7 +141,7 @@ retry:
 }
 
 int ext4_read_block(ext4_fs_t *fs, uint64_t block, void *buffer) {
-    blkdev_t *dev;
+    blkdev_t *dev BLKDEV_REF = NULL;
     uint64_t lba;
 
     dev = blkdev_get(fs->port_index);
@@ -160,7 +160,7 @@ int ext4_read_block(ext4_fs_t *fs, uint64_t block, void *buffer) {
 
 int ext4_read_blocks(ext4_fs_t *fs, uint64_t block, uint32_t count,
                      void *buffer) {
-    blkdev_t *dev;
+    blkdev_t *dev BLKDEV_REF = NULL;
     uint64_t lba;
     uint64_t sectors;
     int idx;
@@ -220,7 +220,7 @@ int ext4_read_blocks(ext4_fs_t *fs, uint64_t block, uint32_t count,
 
 int ext4_read_blocks_unlocked(ext4_fs_t *fs, uint64_t block, uint32_t count,
                               void *buffer) {
-    blkdev_t *dev;
+    blkdev_t *dev BLKDEV_REF = NULL;
     uint64_t gen;
     uint32_t i;
     int idx;
@@ -253,7 +253,7 @@ int ext4_read_blocks_unlocked(ext4_fs_t *fs, uint64_t block, uint32_t count,
 
 int ext4_write_blocks_unlocked(ext4_fs_t *fs, uint64_t block, uint32_t count,
                                const void *buffer) {
-    blkdev_t *dev;
+    blkdev_t *dev BLKDEV_REF = NULL;
     ext4_io_t io;
     ext4_io_t **link;
     uint32_t i;
@@ -284,7 +284,7 @@ int ext4_write_blocks_unlocked(ext4_fs_t *fs, uint64_t block, uint32_t count,
 }
 
 int ext4_write_block(ext4_fs_t *fs, uint64_t block, const void *buffer) {
-    blkdev_t *dev;
+    blkdev_t *dev BLKDEV_REF = NULL;
     uint64_t lba;
     int idx;
 
@@ -311,7 +311,7 @@ int ext4_write_block(ext4_fs_t *fs, uint64_t block, const void *buffer) {
 }
 
 int ext4_write_blocks(ext4_fs_t *fs, uint64_t block, uint32_t count, const void *buffer) {
-    blkdev_t *dev;
+    blkdev_t *dev BLKDEV_REF = NULL;
     uint64_t lba;
     uint64_t sectors;
     int idx;
@@ -577,7 +577,7 @@ int ext4_sync_blocks(ext4_fs_t *fs) {
     int max_run;
     int run_len;
     uint32_t *dirty_idx;
-    blkdev_t *dev;
+    blkdev_t *dev BLKDEV_REF = NULL;
     const void *vectors[8];
     uint64_t base_lba;
     uint64_t total_sectors;

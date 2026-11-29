@@ -20,7 +20,7 @@ static ext4_fs_t *ext4_mounts_head = NULL;
 static mutex_t ext4_mounts_lock;
 
 static int ext4_flush_device(ext4_fs_t *fs) {
-    blkdev_t *dev;
+    blkdev_t *dev BLKDEV_REF = NULL;
 
     dev = blkdev_get(fs->port_index);
     if (!dev) return -1;
@@ -1234,7 +1234,7 @@ static vfs_node_t *ext4_do_mount(const char *device, const char *mountpoint) {
     vfs_node_t *dev_node;
     uint32_t port_idx;
     uint64_t part_start;
-    blkdev_t *dev;
+    blkdev_t *dev BLKDEV_REF = NULL;
     ext4_fs_t *fs;
     vfs_node_t *root;
 
@@ -1354,7 +1354,7 @@ static int ext4_do_unmount(vfs_node_t *mountpoint) {
     ext4_mount_list_remove_locked(fs);
     mutex_lock(&fs->lock);
 
-    if (ext4_sync(fs) != 0 && blkdev_get(fs->port_index)) {
+    if (ext4_sync(fs) != 0 && blkdev_exists(fs->port_index)) {
         ext4_mount_list_add_locked(fs);
         mutex_unlock(&fs->lock);
         mutex_unlock(&ext4_mounts_lock);
@@ -1362,7 +1362,7 @@ static int ext4_do_unmount(vfs_node_t *mountpoint) {
     }
     ext4_flush_cache(fs);
 
-    if (ext4_mark_clean(fs) != 0 && blkdev_get(fs->port_index)) {
+    if (ext4_mark_clean(fs) != 0 && blkdev_exists(fs->port_index)) {
         ext4_mount_list_add_locked(fs);
         mutex_unlock(&fs->lock);
         mutex_unlock(&ext4_mounts_lock);
@@ -1428,7 +1428,7 @@ static uint64_t ext4_vfs_mount_flags(vfs_node_t *root) {
 }
 
 ext4_fs_t *ext4_mount_disk(uint32_t port_index, const char *mountpoint) {
-    blkdev_t *dev;
+    blkdev_t *dev BLKDEV_REF = NULL;
     ext4_fs_t *fs;
     vfs_node_t *root;
 
@@ -1498,7 +1498,7 @@ int ext4_unmount(ext4_fs_t *fs) {
     ext4_mount_list_remove_locked(fs);
     mutex_lock(&fs->lock);
 
-    if (ext4_sync(fs) != 0 && blkdev_get(fs->port_index)) {
+    if (ext4_sync(fs) != 0 && blkdev_exists(fs->port_index)) {
         ext4_mount_list_add_locked(fs);
         mutex_unlock(&fs->lock);
         mutex_unlock(&ext4_mounts_lock);
@@ -1506,7 +1506,7 @@ int ext4_unmount(ext4_fs_t *fs) {
     }
     ext4_flush_cache(fs);
 
-    if (ext4_mark_clean(fs) != 0 && blkdev_get(fs->port_index)) {
+    if (ext4_mark_clean(fs) != 0 && blkdev_exists(fs->port_index)) {
         ext4_mount_list_add_locked(fs);
         mutex_unlock(&fs->lock);
         mutex_unlock(&ext4_mounts_lock);

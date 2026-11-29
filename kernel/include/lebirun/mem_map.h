@@ -134,9 +134,9 @@ void pfa_free_contiguous(uint64_t phys_addr, uint64_t num_frames);
 uint64_t pfa_count_free(void);
 uint64_t pfa_get_total_ram_kb(void);
 
-void pfa_ref_init(void);
 void pfa_ref_inc(uint64_t phys_addr);
 int pfa_ref_share(uint64_t phys_addr);
+uint64_t pfa_file_page(uint64_t inode, uint64_t offset, uint64_t new_phys);
 uint64_t pfa_ref_dec(uint64_t phys_addr);
 uint64_t pfa_ref_get(uint64_t phys_addr);
 void pfa_cow_release64(uint64_t phys_addr);
