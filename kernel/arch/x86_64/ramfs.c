@@ -1098,93 +1098,51 @@ int ramfs_truncate(const char *path, uint64_t length) {
     return RAMFS_ERR_OK;
 }
 
-int ramfs_rename(const char *old_path, const char *new_path) {
-    char *old_storage;
-    char *new_storage;
-    char *old_name;
-    char *new_name;
+static int ramfs_rename_locked(ramfs_node_t *old_parent, const char *old_name,
+                               ramfs_node_t *new_parent, const char *new_name,
+                               vfs_node_t *new_parent_vfs) {
     ramfs_node_t *node;
-    ramfs_node_t *old_parent;
-    ramfs_node_t *new_parent;
     ramfs_node_t *existing;
-    ramfs_node_t **pp;
+    ramfs_node_t *ancestor;
+    ramfs_node_t **link;
     char *new_name_copy;
     uint64_t now;
 
-    if (!old_path || !new_path) return RAMFS_ERR_INVAL;
+    if (!old_parent || !new_parent) return RAMFS_ERR_NOENT;
+    if (old_parent->type != RAMFS_NODE_DIR ||
+        new_parent->type != RAMFS_NODE_DIR) return RAMFS_ERR_NOTDIR;
+    if (old_parent->limits != new_parent->limits) return -18;
 
-    ramfs_lock();
-
-    node = ramfs_find_node(old_path);
-    if (!node || node == ramfs_root) {
-        ramfs_unlock();
-        return RAMFS_ERR_NOENT;
+    node = ramfs_find_child(old_parent, old_name);
+    if (!node) return RAMFS_ERR_NOENT;
+    existing = ramfs_find_child(new_parent, new_name);
+    if (ramfs_inode(existing) == ramfs_inode(node)) return RAMFS_ERR_OK;
+    if (node->type == RAMFS_NODE_DIR) {
+        for (ancestor = new_parent; ancestor; ancestor = ancestor->parent) {
+            if (ancestor == node) return RAMFS_ERR_INVAL;
+        }
+        if (existing && existing->type != RAMFS_NODE_DIR)
+            return RAMFS_ERR_NOTDIR;
+    } else if (existing && existing->type == RAMFS_NODE_DIR) {
+        return RAMFS_ERR_ISDIR;
     }
-
-    old_parent = ramfs_find_parent(old_path, &old_storage, &old_name);
-    new_parent = ramfs_find_parent(new_path, &new_storage, &new_name);
-
-    if (!old_parent || !new_parent) {
-        if (old_storage) kfree(old_storage);
-        if (new_storage) kfree(new_storage);
-        ramfs_unlock();
-        return RAMFS_ERR_NOENT;
-    }
-    
-    if (new_parent->type != 1) {
-        kfree(old_storage);
-        kfree(new_storage);
-        ramfs_unlock();
-        return RAMFS_ERR_NOTDIR;
-    }
+    if (existing && existing->children) return RAMFS_ERR_NOTEMPTY;
 
     new_name_copy = ramfs_strdup_name(new_name);
-    if (!new_name_copy) {
-        kfree(old_storage);
-        kfree(new_storage);
-        ramfs_unlock();
-        return RAMFS_ERR_NOMEM;
-    }
+    if (!new_name_copy) return RAMFS_ERR_NOMEM;
 
-    existing = ramfs_find_child(new_parent, new_name);
     if (existing) {
-        if (existing == node) {
-            kfree(new_name_copy);
-            kfree(old_storage);
-            kfree(new_storage);
-            ramfs_unlock();
-            return RAMFS_ERR_OK;
-        }
-        if (existing->type == 1 && existing->children) {
-            kfree(new_name_copy);
-            kfree(old_storage);
-            kfree(new_storage);
-            ramfs_unlock();
-            return RAMFS_ERR_NOTEMPTY;
-        }
-
-        pp = &new_parent->children;
-        while (*pp) {
-            if (*pp == existing) {
-                *pp = existing->next_sibling;
-                break;
-            }
-            pp = &(*pp)->next_sibling;
-        }
-
+        link = &new_parent->children;
+        while (*link != existing) link = &(*link)->next_sibling;
+        *link = existing->next_sibling;
         ramfs_dispose_removed_node_locked(existing);
     }
 
-    pp = &old_parent->children;
-    while (*pp) {
-        if (*pp == node) {
-            *pp = node->next_sibling;
-            break;
-        }
-        pp = &(*pp)->next_sibling;
-    }
+    link = &old_parent->children;
+    while (*link != node) link = &(*link)->next_sibling;
+    *link = node->next_sibling;
 
-    if (node->name) kfree(node->name);
+    kfree(node->name);
     node->name = new_name_copy;
     node->name_len = strlen(new_name);
     node->parent = new_parent;
@@ -1198,15 +1156,32 @@ int ramfs_rename(const char *old_path, const char *new_path) {
 
     if (node->vfs_node) {
         vfs_node_set_name(node->vfs_node, new_name);
-        node->vfs_node->parent = new_parent->vfs_node;
+        node->vfs_node->parent = new_parent_vfs;
         node->vfs_node->ctime = now;
     }
+    return RAMFS_ERR_OK;
+}
 
+int ramfs_rename(const char *old_path, const char *new_path) {
+    char *old_storage;
+    char *new_storage;
+    char *old_name;
+    char *new_name;
+    ramfs_node_t *old_parent;
+    ramfs_node_t *new_parent;
+    int result;
+
+    if (!old_path || !new_path) return RAMFS_ERR_INVAL;
+
+    ramfs_lock();
+    old_parent = ramfs_find_parent(old_path, &old_storage, &old_name);
+    new_parent = ramfs_find_parent(new_path, &new_storage, &new_name);
+    result = ramfs_rename_locked(old_parent, old_name, new_parent, new_name,
+                                 new_parent ? new_parent->vfs_node : NULL);
     kfree(old_storage);
     kfree(new_storage);
     ramfs_unlock();
-
-    return RAMFS_ERR_OK;
+    return result;
 }
 
 int ramfs_chmod(const char *path, uint64_t mode) {
@@ -2419,98 +2394,19 @@ static int ramfs_vfs_mkdir(vfs_node_t *parent, const char *name, uint64_t perms)
     return RAMFS_ERR_OK;
 }
 
-static int ramfs_vfs_rename(vfs_node_t *old_parent, const char *old_name, 
+static int ramfs_vfs_rename(vfs_node_t *old_parent, const char *old_name,
                             vfs_node_t *new_parent, const char *new_name) {
-    ramfs_node_t *old_prn;
-    ramfs_node_t *new_prn;
-    ramfs_node_t *node;
-    ramfs_node_t *existing;
-    ramfs_node_t **pp;
-    char *new_name_copy;
-    uint64_t now;
+    int result;
 
-    if (!old_parent || !old_name || !new_parent || !new_name) return RAMFS_ERR_INVAL;
-
-    old_prn = (ramfs_node_t *)old_parent->private_data;
-    new_prn = (ramfs_node_t *)new_parent->private_data;
-
-    if (!old_prn || !new_prn || old_prn->type != 1 || new_prn->type != 1) {
-        return RAMFS_ERR_NOTDIR;
-    }
-
-    if (old_prn->limits != new_prn->limits) {
-        return -18;
-    }
+    if (!old_parent || !old_name || !new_parent || !new_name)
+        return ramfs_err_to_errno(RAMFS_ERR_INVAL);
+    if (new_parent->ops != &ramfs_dir_ops) return -18;
 
     ramfs_lock();
-
-    node = ramfs_find_child(old_prn, old_name);
-    if (!node) {
-        ramfs_unlock();
-        return RAMFS_ERR_NOENT;
-    }
-
-    new_name_copy = ramfs_strdup_name(new_name);
-    if (!new_name_copy) {
-        ramfs_unlock();
-        return RAMFS_ERR_NOMEM;
-    }
-
-    existing = ramfs_find_child(new_prn, new_name);
-    if (existing == node) {
-        kfree(new_name_copy);
-        ramfs_unlock();
-        return RAMFS_ERR_OK;
-    }
-    if (existing) {
-        if (existing->type == 1 && existing->children) {
-            kfree(new_name_copy);
-            ramfs_unlock();
-            return RAMFS_ERR_NOTEMPTY;
-        }
-
-        pp = &new_prn->children;
-        while (*pp) {
-            if (*pp == existing) {
-                *pp = existing->next_sibling;
-                break;
-            }
-            pp = &(*pp)->next_sibling;
-        }
-
-        ramfs_dispose_removed_node_locked(existing);
-    }
-
-    pp = &old_prn->children;
-    while (*pp) {
-        if (*pp == node) {
-            *pp = node->next_sibling;
-            break;
-        }
-        pp = &(*pp)->next_sibling;
-    }
-
-    if (node->name) kfree(node->name);
-    node->name = new_name_copy;
-    node->name_len = strlen(new_name);
-    node->parent = new_prn;
-    node->next_sibling = new_prn->children;
-    new_prn->children = node;
-
-    now = ramfs_get_time();
-    old_prn->mtime = now;
-    new_prn->mtime = now;
-    node->ctime = now;
-
-    if (node->vfs_node) {
-        vfs_node_set_name(node->vfs_node, new_name);
-        node->vfs_node->parent = new_parent;
-        node->vfs_node->ctime = now;
-    }
-
+    result = ramfs_rename_locked(old_parent->private_data, old_name,
+                                 new_parent->private_data, new_name, new_parent);
     ramfs_unlock();
-
-    return RAMFS_ERR_OK;
+    return ramfs_err_to_errno(result);
 }
 
 static void ramfs_setup_vfs_dir_callbacks(vfs_node_t *vn) {

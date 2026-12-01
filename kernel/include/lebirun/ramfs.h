@@ -82,6 +82,7 @@ int ramfs_read(const char *path, uint64_t offset, uint8_t *buffer, uint64_t size
 int ramfs_stat(const char *path, uint64_t *size, uint8_t *type, uint8_t *perms);
 int ramfs_truncate(const char *path, uint64_t length);
 int ramfs_rename(const char *old_path, const char *new_path);
+int ramfs_err_to_errno(int r);
 int ramfs_chmod(const char *path, uint64_t mode);
 int ramfs_chown(const char *path, uint64_t uid, uint64_t gid);
 int ramfs_set_times_node(vfs_node_t *node, uint64_t atime, uint64_t mtime,

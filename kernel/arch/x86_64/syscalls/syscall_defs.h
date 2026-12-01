@@ -29,13 +29,13 @@ void syscall_set_exec_completed(void);
 int syscall_check_exec_completed(void);
 void syscall_clear_exec_completed(void);
 void syscall_core_flush_tty_input(int con_id);
+void epoll_forget_special_fd(pid_t pid, int fd);
 int syscall_user_range_mapped(uint64_t addr, uint64_t len, int empty_mapped);
 int syscall_user_range_present(uint64_t addr, uint64_t len,
                                int empty_mapped, int fallback_pd);
 int vfs_check_perm(vfs_node_t *node, int want);
 int vfs_dir_write_check(vfs_node_t *dir, const char *name);
 int syscall_vfs_open_resolved(char *path, int flags, int mode);
-int ramfs_err_to_errno(int r);
 int syscall_fd_read(int fd, char *buf, uint64_t len);
 int syscall_fd_write(int fd, const char *buf, uint64_t len);
 int syscall_renameat(int olddirfd, const char *oldpath, int newdirfd,

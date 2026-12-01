@@ -78,6 +78,8 @@ typedef struct {
     int fd;
     uint32_t events;
     uint32_t last_ready;
+    int poll_fd;
+    uint64_t identity;
     uint64_t last_input;
     uint64_t last_output;
     epoll_event_t event;
@@ -285,23 +287,15 @@ static uint64_t timerfd_expirations(timerfd_instance_t *timer, int consume) {
     return expirations;
 }
 
-uint64_t event_descriptor_wait_timeout(uint64_t timeout_ticks) {
-    uint64_t timer_ticks;
-    int i;
+uint64_t event_descriptor_wait_timeout(uint64_t timeout_ticks,
+                                       uint64_t timer_deadline) {
+    uint64_t now;
+    uint64_t remaining;
 
-    if (!current_task) return timeout_ticks;
-    mutex_lock(&timerfd_lock);
-    for (i = 0; i < timerfd_capacity; i++) {
-        if (!timerfds[i].in_use ||
-            timerfds[i].owner_pid != current_task->pid ||
-            timerfds[i].next_tick == 0) continue;
-        timer_ticks = timerfds[i].next_tick > tick_count ?
-                      timerfds[i].next_tick - tick_count : 1;
-        if (timeout_ticks == UINT64_MAX || timer_ticks < timeout_ticks)
-            timeout_ticks = timer_ticks;
-    }
-    mutex_unlock(&timerfd_lock);
-    return timeout_ticks;
+    if (timer_deadline == UINT64_MAX) return timeout_ticks;
+    now = tick_count;
+    remaining = timer_deadline > now ? timer_deadline - now : 1;
+    return remaining < timeout_ticks ? remaining : timeout_ticks;
 }
 
 static int alloc_epoll(void) {
@@ -322,16 +316,21 @@ found:
 
 static epoll_instance_t *get_epoll(int fd) {
     int idx;
+    int shares_files;
     task_t *owner;
 
+    if (fd < EPOLL_BASE_FD) return NULL;
     idx = fd - EPOLL_BASE_FD;
     if (idx < 0 || idx >= epoll_capacity) return NULL;
     if (!epoll_instances[idx].in_use) return NULL;
     if (!current_task) return NULL;
     if (epoll_instances[idx].owner_pid != current_task->pid) {
+        lock_scheduler();
         owner = task_find(epoll_instances[idx].owner_pid);
-        if (!owner || owner->pml4_phys != current_task->pml4_phys)
-            return NULL;
+        shares_files = owner && owner->pml4_phys == current_task->pml4_phys &&
+                       owner->fds == current_task->fds;
+        unlock_scheduler();
+        if (!shares_files) return NULL;
     }
     return &epoll_instances[idx];
 }
@@ -339,15 +338,6 @@ static epoll_instance_t *get_epoll(int fd) {
 extern int socket_poll_events(int fd);
 extern uint64_t socket_poll_key(int fd);
 extern int is_socket_fd(int fd);
-int event_descriptor_poll(int fd);
-
-static int epoll_target_valid(int fd) {
-    if (fd < 0 || !current_task) return 0;
-    if (is_socket_fd(fd)) return 1;
-    if (event_descriptor_poll(fd) >= 0) return 1;
-    return current_task->fds && fd < current_task->fds_capacity &&
-           current_task->fds[fd].in_use;
-}
 
 static int sys_epoll_create(int size) {
     int idx;
@@ -381,131 +371,169 @@ static int sys_epoll_create1(int flags) {
     return EPOLL_BASE_FD + idx;
 }
 
+static void epoll_trim_watches(epoll_instance_t *ep) {
+    epoll_fd_entry_t *smaller;
+
+    if (ep->fd_count == 0) {
+        kfree(ep->fds);
+        ep->fds = NULL;
+        ep->fd_capacity = 0;
+    } else if (ep->fd_count <= ep->fd_capacity / 4) {
+        smaller = krealloc(ep->fds, ep->fd_count * sizeof(*smaller));
+        if (smaller) {
+            ep->fds = smaller;
+            ep->fd_capacity = ep->fd_count;
+        }
+    }
+}
+
+static void epoll_delete_watch(epoll_instance_t *ep, int index) {
+    ep->fd_count--;
+    if (index < ep->fd_count) {
+        memmove(&ep->fds[index], &ep->fds[index + 1],
+                (ep->fd_count - index) * sizeof(*ep->fds));
+    }
+    if (index < ep->next_ready) ep->next_ready--;
+    if (ep->next_ready == ep->fd_count) ep->next_ready = 0;
+}
+
+static void epoll_compact_watches(epoll_instance_t *ep, int closed_fd) {
+    epoll_fd_entry_t *watch;
+    int source;
+    int target;
+
+    target = 0;
+    for (source = 0; source < ep->fd_count; source++) {
+        watch = &ep->fds[source];
+        if (watch->poll_fd < 0 ||
+            (!watch->identity && watch->fd == closed_fd)) {
+            if (target < ep->next_ready) ep->next_ready--;
+            continue;
+        }
+        if (target != source) ep->fds[target] = *watch;
+        target++;
+    }
+    if (target == ep->fd_count) return;
+    ep->fd_count = target;
+    if (ep->next_ready == target) ep->next_ready = 0;
+    epoll_trim_watches(ep);
+}
+
+static int epoll_watch_fd(epoll_fd_entry_t *watch) {
+    task_fd_t *descriptor;
+    int fd;
+
+    if (!watch->identity) return watch->fd;
+    descriptor = task_fd_get(current_task, watch->poll_fd);
+    if (descriptor && descriptor->identity == watch->identity)
+        return watch->poll_fd;
+    for (fd = 0; fd < current_task->fds_capacity; fd++) {
+        descriptor = task_fd_get(current_task, fd);
+        if (descriptor && descriptor->identity == watch->identity) {
+            watch->poll_fd = fd;
+            return fd;
+        }
+    }
+    return -1;
+}
+
 static int sys_epoll_ctl(int epfd, const char *op_ptr, int fd) {
     int op;
+    int locked;
+    int result;
+    int copied;
     epoll_instance_t *ep;
+    task_fd_t *descriptor;
+    uint64_t identity;
     int found;
-    int vacant;
     int i;
     int new_cap;
     epoll_fd_entry_t *new_fds;
+    epoll_fd_entry_t *watch;
     epoll_event_t requested_event;
     epoll_event_t *event_ptr;
 
     op = (int)(uintptr_t)op_ptr;
-    memset(&requested_event, 0, sizeof(requested_event));
-    if (op == EPOLL_CTL_ADD || op == EPOLL_CTL_MOD) {
-        if (fd == epfd) return -EINVAL;
-        if (!epoll_target_valid(fd)) return -EBADF;
-        event_ptr = NULL;
-        if (current_task && current_task->syscall_frame) {
-            event_ptr = (epoll_event_t *)(uintptr_t)
-                        current_task->syscall_frame->rsi;
-        }
-        if (!event_ptr || copy_from_user(&requested_event, event_ptr,
-                                         sizeof(requested_event)) < 0)
-            return -EFAULT;
+    if (op != EPOLL_CTL_ADD && op != EPOLL_CTL_MOD && op != EPOLL_CTL_DEL)
+        return -EINVAL;
+    if (fd == epfd) return -EINVAL;
+    copied = 1;
+    if (op != EPOLL_CTL_DEL) {
+        event_ptr = current_task && current_task->syscall_frame ?
+                    (epoll_event_t *)(uintptr_t)current_task->syscall_frame->rsi :
+                    NULL;
+        copied = event_ptr && copy_from_user(&requested_event, event_ptr,
+                                              sizeof(requested_event)) == 0;
     }
 
+    locked = task_fd_lock(current_task);
     mutex_lock(&epoll_lock);
+    result = -EBADF;
     ep = get_epoll(epfd);
-    if (!ep) {
-        mutex_unlock(&epoll_lock);
-        return -EBADF;
+    if (!ep) goto out;
+    descriptor = task_fd_get(current_task, fd);
+    if (!descriptor && event_descriptor_poll(fd) < 0) goto out;
+    if (!copied) {
+        result = -EFAULT;
+        goto out;
     }
+    identity = descriptor ? descriptor->identity : 0;
     mutex_lock(&ep->lock);
-    
+
     found = -1;
-    for (i = 0; i < ep->fd_count; i++) {
+    for (i = 0; i < ep->fd_count;) {
         if (ep->fds[i].fd == fd) {
-            found = i;
-            break;
+            if (ep->fds[i].identity == identity) {
+                found = i;
+                break;
+            }
+            if (epoll_watch_fd(&ep->fds[i]) < 0) {
+                epoll_delete_watch(ep, i);
+                continue;
+            }
         }
-    }
-    
-    switch (op) {
-        case EPOLL_CTL_ADD:
-            if (found >= 0) {
-                mutex_unlock(&ep->lock);
-                mutex_unlock(&epoll_lock);
-                return -EEXIST;
-            }
-            if (ep->fd_count == ep->fd_capacity) {
-                if (ep->fd_count == INT32_MAX ||
-                    (uint64_t)(ep->fd_count + 1) >
-                        SIZE_MAX / sizeof(epoll_fd_entry_t)) {
-                    mutex_unlock(&ep->lock);
-                    mutex_unlock(&epoll_lock);
-                    return -ENOMEM;
-                }
-                new_cap = ep->fd_count + 1;
-                new_fds = (epoll_fd_entry_t *)krealloc(ep->fds, new_cap * sizeof(epoll_fd_entry_t));
-                if (!new_fds) {
-                    mutex_unlock(&ep->lock);
-                    mutex_unlock(&epoll_lock);
-                    return -ENOMEM;
-                }
-                ep->fds = new_fds;
-                ep->fd_capacity = new_cap;
-            }
-            vacant = ep->fd_count++;
-            memset(&ep->fds[vacant], 0, sizeof(epoll_fd_entry_t));
-            ep->fds[vacant].fd = fd;
-            ep->fds[vacant].events = requested_event.events;
-            ep->fds[vacant].event = requested_event;
-            ep->fds[vacant].active = 1;
-            break;
-            
-        case EPOLL_CTL_DEL:
-            if (found < 0) {
-                mutex_unlock(&ep->lock);
-                mutex_unlock(&epoll_lock);
-                return -ENOENT;
-            }
-            if (found + 1 < ep->fd_count) {
-                memmove(&ep->fds[found], &ep->fds[found + 1],
-                        (ep->fd_count - found - 1) * sizeof(epoll_fd_entry_t));
-            }
-            ep->fd_count--;
-            if (found < ep->next_ready) ep->next_ready--;
-            if (ep->next_ready == ep->fd_count) ep->next_ready = 0;
-            if (ep->fd_count == 0) {
-                kfree(ep->fds);
-                ep->fds = NULL;
-                ep->fd_capacity = 0;
-            } else {
-                new_cap = ep->fd_count;
-                new_fds = (epoll_fd_entry_t *)krealloc(
-                    ep->fds, new_cap * sizeof(epoll_fd_entry_t));
-                if (new_fds) {
-                    ep->fds = new_fds;
-                    ep->fd_capacity = new_cap;
-                }
-            }
-            break;
-            
-        case EPOLL_CTL_MOD:
-            if (found < 0) {
-                mutex_unlock(&ep->lock);
-                mutex_unlock(&epoll_lock);
-                return -ENOENT;
-            }
-            ep->fds[found].last_ready = 0;
-            ep->fds[found].events = requested_event.events;
-            ep->fds[found].event = requested_event;
-            ep->fds[found].active = 1;
-            break;
-            
-        default:
-            mutex_unlock(&ep->lock);
-            mutex_unlock(&epoll_lock);
-            return -EINVAL;
+        i++;
     }
 
+    if (op == EPOLL_CTL_ADD) {
+        result = -EEXIST;
+        if (found >= 0) goto unlock_instance;
+        if (ep->fd_count == ep->fd_capacity) {
+            new_fds = krealloc_grow_array(ep->fds, ep->fd_capacity,
+                                         &new_cap, 1, sizeof(*new_fds));
+            result = -ENOMEM;
+            if (!new_fds) goto unlock_instance;
+            ep->fds = new_fds;
+            ep->fd_capacity = new_cap;
+        }
+        found = ep->fd_count++;
+    } else {
+        result = -ENOENT;
+        if (found < 0) goto unlock_instance;
+    }
+
+    if (op == EPOLL_CTL_DEL) {
+        epoll_delete_watch(ep, found);
+    } else {
+        watch = &ep->fds[found];
+        memset(watch, 0, sizeof(*watch));
+        watch->fd = fd;
+        watch->poll_fd = fd;
+        watch->identity = identity;
+        watch->events = requested_event.events;
+        watch->event = requested_event;
+        watch->active = 1;
+    }
+    result = 0;
+
+unlock_instance:
+    epoll_trim_watches(ep);
     mutex_unlock(&ep->lock);
+out:
     mutex_unlock(&epoll_lock);
-    descriptor_ready_notify();
-    return 0;
+    task_fd_unlock(locked);
+    if (result == 0) descriptor_ready_notify();
+    return result;
 }
 
 uint64_t epoll_target_key(int fd) {
@@ -586,7 +614,9 @@ static int sys_epoll_wait(int epfd, const char *events_ptr, int maxevents) {
     epoll_event_t *events;
     int count;
     int i;
-    int examined;
+    int remaining;
+    int removed;
+    int locked;
     uint64_t revents;
     int fd;
     uint64_t wanted;
@@ -598,6 +628,7 @@ static int sys_epoll_wait(int epfd, const char *events_ptr, int maxevents) {
     uint64_t ready_generation;
     uint64_t elapsed_ticks;
     uint64_t wait_ticks;
+    uint64_t timer_deadline;
     uint64_t *keys;
     int key_count;
     uint64_t input_sequence;
@@ -619,23 +650,32 @@ static int sys_epoll_wait(int epfd, const char *events_ptr, int maxevents) {
 
     for (;;) {
         ready_generation = descriptor_ready_generation();
+        locked = task_fd_lock(current_task);
         mutex_lock(&epoll_lock);
         ep = get_epoll(epfd);
         if (!ep) {
             mutex_unlock(&epoll_lock);
+            task_fd_unlock(locked);
             return -EBADF;
         }
         mutex_lock(&ep->lock);
         count = 0;
+        timer_deadline = UINT64_MAX;
         cap = maxevents < ep->fd_count ? maxevents : ep->fd_count;
         out = NULL;
-        i = ep->next_ready;
-        for (examined = 0; examined < ep->fd_count && count < cap;
-             examined++, i = i + 1 == ep->fd_count ? 0 : i + 1) {
+        removed = 0;
+        for (remaining = ep->fd_count; remaining && count < cap; remaining--) {
+            i = ep->next_ready;
+            ep->next_ready = i + 1 == ep->fd_count ? 0 : i + 1;
+            fd = epoll_watch_fd(&ep->fds[i]);
+            if (fd < 0) {
+                ep->fds[i].poll_fd = -1;
+                removed = 1;
+                continue;
+            }
             if (!ep->fds[i].active) continue;
 
             revents = 0;
-            fd = ep->fds[i].fd;
             wanted = ep->fds[i].events;
 
             if (is_socket_fd(fd)) {
@@ -644,10 +684,11 @@ static int sys_epoll_wait(int epfd, const char *events_ptr, int maxevents) {
                 if ((wanted & EPOLLOUT) && (sock_events & 0x04)) revents |= EPOLLOUT;
                 if (sock_events & 0x08) revents |= EPOLLERR;
                 if (sock_events & 0x10) revents |= EPOLLHUP;
-            } else if ((descriptor_events = event_descriptor_poll(fd)) >= 0) {
+            } else if ((descriptor_events = event_descriptor_poll_deadline(
+                            fd, wanted & EPOLLIN ? &timer_deadline : NULL)) >= 0) {
                 revents = (uint64_t)descriptor_events &
                           (wanted | EPOLLERR | EPOLLHUP);
-            } else if (epoll_target_valid(fd)) {
+            } else if (task_fd_get(current_task, fd)) {
                 if (wanted & EPOLLIN) revents |= EPOLLIN;
                 if (wanted & EPOLLOUT) revents |= EPOLLOUT;
             } else {
@@ -662,16 +703,21 @@ static int sys_epoll_wait(int epfd, const char *events_ptr, int maxevents) {
                     edges |= ready & (EPOLLIN | EPOLLPRI | EPOLLRDNORM);
                 if (output_sequence != ep->fds[i].last_output)
                     edges |= ready & (EPOLLOUT | EPOLLWRNORM);
-                ep->fds[i].last_ready = ready;
-                ep->fds[i].last_input = input_sequence;
-                ep->fds[i].last_output = output_sequence;
                 revents = edges;
             }
             if (revents && !out &&
                 !(out = (epoll_event_t *)kmalloc((size_t)cap * sizeof(*out)))) {
+                ep->next_ready = i;
+                if (removed) epoll_compact_watches(ep, -1);
                 mutex_unlock(&ep->lock);
                 mutex_unlock(&epoll_lock);
+                task_fd_unlock(locked);
                 return -ENOMEM;
+            }
+            if (wanted & EPOLLET) {
+                ep->fds[i].last_ready = ready;
+                ep->fds[i].last_input = input_sequence;
+                ep->fds[i].last_output = output_sequence;
             }
             if (revents) {
                 out[count].events = revents;
@@ -682,13 +728,13 @@ static int sys_epoll_wait(int epfd, const char *events_ptr, int maxevents) {
                 }
             }
         }
-        ep->next_ready = i;
+        if (removed) epoll_compact_watches(ep, -1);
         keys = NULL;
         key_count = 0;
         if (!count && timeout != 0) {
             for (i = 0; i < ep->fd_count; i++) {
                 if (!ep->fds[i].active) continue;
-                if (!epoll_target_key(ep->fds[i].fd)) {
+                if (!epoll_target_key(ep->fds[i].poll_fd)) {
                     key_count = 0;
                     break;
                 }
@@ -699,12 +745,13 @@ static int sys_epoll_wait(int epfd, const char *events_ptr, int maxevents) {
             if (keys) {
                 for (i = 0; i < ep->fd_count; i++) {
                     if (ep->fds[i].active)
-                        keys[key_count++] = epoll_target_key(ep->fds[i].fd);
+                        keys[key_count++] = epoll_target_key(ep->fds[i].poll_fd);
                 }
             }
         }
         mutex_unlock(&ep->lock);
         mutex_unlock(&epoll_lock);
+        task_fd_unlock(locked);
         if (count && copy_to_user(events, out, (size_t)count * sizeof(*out)) < 0)
             count = -EFAULT;
         kfree(out);
@@ -726,7 +773,7 @@ static int sys_epoll_wait(int epfd, const char *events_ptr, int maxevents) {
             }
             wait_ticks = timeout_ticks - elapsed_ticks;
         }
-        wait_ticks = event_descriptor_wait_timeout(wait_ticks);
+        wait_ticks = event_descriptor_wait_timeout(wait_ticks, timer_deadline);
         descriptor_ready_wait_owned_keys(ready_generation, wait_ticks, keys,
                                    key_count);
     }
@@ -1222,21 +1269,22 @@ static int sys_signalfd4(int fd, const char *mask_ptr, int mask_size) {
     return signalfd_configure(fd, mask_ptr, actual_flags);
 }
 
-int event_descriptor_poll(int fd) {
+int event_descriptor_poll_deadline(int fd, uint64_t *deadline) {
     int index;
     int events;
     int found;
     uint64_t pending;
+    uint64_t now;
+    uint64_t next;
+    uint64_t interval;
+    uint64_t remaining;
     task_fd_t *descriptor;
     vfs_node_t *node;
     int pty_endpoint;
     pipe_t *pipe;
     uint64_t pipe_flags;
 
-    descriptor = NULL;
-    if (current_task && current_task->fds && fd >= 0 &&
-        fd < current_task->fds_capacity && current_task->fds[fd].in_use)
-        descriptor = &current_task->fds[fd];
+    descriptor = task_fd_get(current_task, fd);
     if (descriptor && FD_TYPE_IS_PIPE(descriptor->type)) {
         pipe = descriptor->private_data;
         if (!pipe) return EPOLLERR;
@@ -1265,8 +1313,11 @@ int event_descriptor_poll(int fd) {
             strcmp(vfs_node_name(node), "event1") == 0)
             return evdev_node_has_data(node) ? EPOLLIN : 0;
     }
-    events = inotify_poll_fd(fd);
-    if (events >= 0) return events ? EPOLLIN : 0;
+    if (fd < EVENTFD_BASE_FD) return -EBADF;
+    if (fd >= SIGNALFD_END_FD) {
+        events = inotify_poll_fd(fd);
+        return events > 0 ? EPOLLIN : events;
+    }
     events = 0;
     found = 0;
     index = fd - EVENTFD_BASE_FD;
@@ -1285,7 +1336,19 @@ int event_descriptor_poll(int fd) {
     if (index >= 0 && index < timerfd_capacity && timerfds &&
         timerfds[index].in_use && current_task &&
         timerfds[index].owner_pid == current_task->pid) {
-        if (timerfd_expirations(&timerfds[index], 0) != 0) events |= EPOLLIN;
+        now = tick_count;
+        next = timerfds[index].next_tick;
+        if (next && now >= next) {
+            events |= EPOLLIN;
+            interval = timerfds[index].interval_ticks;
+            if (deadline && interval) {
+                remaining = interval - (now - next) % interval;
+                next = remaining <= UINT64_MAX - now ? now + remaining : 0;
+            } else {
+                next = 0;
+            }
+        }
+        if (deadline && next && next < *deadline) *deadline = next;
         found = 1;
     }
     mutex_unlock(&timerfd_lock);
@@ -1302,6 +1365,10 @@ int event_descriptor_poll(int fd) {
     mutex_unlock(&signalfd_lock);
     if (found) return events;
     return -EBADF;
+}
+
+int event_descriptor_poll(int fd) {
+    return event_descriptor_poll_deadline(fd, NULL);
 }
 
 int event_descriptor_read(int fd, void *buffer, int length) {
@@ -1475,10 +1542,9 @@ int is_epoll_special_fd(int fd) {
     return result;
 }
 
-static void epoll_remove_closed_target(pid_t pid, int fd) {
+void epoll_forget_special_fd(pid_t pid, int fd) {
     epoll_instance_t *ep;
-    int source;
-    int target;
+    int count;
     int i;
     int removed;
 
@@ -1488,23 +1554,9 @@ static void epoll_remove_closed_target(pid_t pid, int fd) {
         ep = &epoll_instances[i];
         if (!ep->in_use || ep->owner_pid != pid) continue;
         mutex_lock(&ep->lock);
-        target = 0;
-        for (source = 0; source < ep->fd_count; source++) {
-            if (ep->fds[source].fd == fd) {
-                if (target < ep->next_ready) ep->next_ready--;
-                removed = 1;
-                continue;
-            }
-            if (target != source) ep->fds[target] = ep->fds[source];
-            target++;
-        }
-        ep->fd_count = target;
-        if (ep->next_ready == target) ep->next_ready = 0;
-        if (target == 0) {
-            kfree(ep->fds);
-            ep->fds = NULL;
-            ep->fd_capacity = 0;
-        }
+        count = ep->fd_count;
+        epoll_compact_watches(ep, fd);
+        if (ep->fd_count != count) removed = 1;
         mutex_unlock(&ep->lock);
     }
     mutex_unlock(&epoll_lock);
@@ -1518,7 +1570,7 @@ int epoll_close_fd(int fd) {
     epoll_instance_t *ep;
 
     if (inotify_is_fd(fd)) return inotify_close_fd(fd);
-    if (current_task) epoll_remove_closed_target(current_task->pid, fd);
+    if (current_task) epoll_forget_special_fd(current_task->pid, fd);
     idx = fd - EPOLL_BASE_FD;
     if (idx >= 0 && idx < epoll_capacity) {
         mutex_lock(&epoll_lock);

@@ -103,6 +103,7 @@ static int task_pml4_has_multiple_users(task_t *owner) {
 static uint64_t task_reclaim_file_exec_pages(task_t *task,
                                              uint64_t max_pages,
                                              uint64_t protected_address) {
+    const uint32_t clean_file = TASK_VMA_FILE | TASK_VMA_PRIVATE | TASK_VMA_CLEAN;
     task_file_map_t *area;
     uint64_t address;
     uint64_t area_end;
@@ -121,8 +122,7 @@ static uint64_t task_reclaim_file_exec_pages(task_t *task,
     for (i = 0; i < task->vm->file_map_count && reclaimed < max_pages; i++) {
         area = &task->vm->file_maps[i];
         if (!area->node ||
-            (area->map_flags & (TASK_VMA_FILE | TASK_VMA_PRIVATE)) !=
-            (TASK_VMA_FILE | TASK_VMA_PRIVATE) ||
+            (area->map_flags & clean_file) != clean_file ||
             (area->map_flags & (TASK_VMA_SHARED | TASK_VMA_ANONYMOUS)) ||
             !(area->flags & VMM_PTE_USER) ||
             (area->flags & VMM_PTE_WRITE))

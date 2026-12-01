@@ -3383,11 +3383,14 @@ int socket_fcntl(int fd, int cmd, int arg) {
     task_fd_t *descriptor;
     int idx;
     int result;
+    int locked;
 
+    locked = task_fd_lock(current_task);
     spin_lock(&socket_table_lock);
     sock = get_socket(fd);
     if (!sock) {
         spin_unlock(&socket_table_lock);
+        task_fd_unlock(locked);
         return -EBADF;
     }
     descriptor = &current_task->fds[fd];
@@ -3395,12 +3398,12 @@ int socket_fcntl(int fd, int cmd, int arg) {
     result = 0;
     switch (cmd) {
         case SOCKET_F_DUPFD:
-            result = socket_fd_alloc_from(idx, (int)(descriptor->flags &
-                                          ~(uint64_t)VFS_O_CLOEXEC), arg);
-            break;
         case SOCKET_F_DUPFD_CLOEXEC:
-            result = socket_fd_alloc_from(idx, (int)(descriptor->flags |
-                                          VFS_O_CLOEXEC), arg);
+            result = socket_fd_alloc_from(idx,
+                         (int)(descriptor->flags & ~(uint64_t)VFS_O_CLOEXEC) |
+                         (cmd == SOCKET_F_DUPFD_CLOEXEC ? VFS_O_CLOEXEC : 0), arg);
+            if (result >= 0)
+                current_task->fds[result].identity = current_task->fds[fd].identity;
             break;
         case SOCKET_F_GETFD:
             result = descriptor->flags & VFS_O_CLOEXEC ? 1 : 0;
@@ -3424,6 +3427,7 @@ int socket_fcntl(int fd, int cmd, int arg) {
             break;
     }
     spin_unlock(&socket_table_lock);
+    task_fd_unlock(locked);
     return result;
 }
 

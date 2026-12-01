@@ -55,12 +55,13 @@ typedef struct mutex {
 } mutex_t;
 
 typedef struct {
-    int in_use;
-    int type;
+    uint8_t in_use;
+    uint8_t type;
+    int ref_count;
     void *node;
     uint64_t offset;
     uint64_t flags;
-    int ref_count;
+    uint64_t identity;
     void *private_data;
 } task_fd_t;
 
@@ -362,7 +363,10 @@ void descriptor_ready_notify_irq(void);
 int descriptor_ready_wait(uint64_t generation, uint64_t timeout_ticks);
 int descriptor_ready_wait_owned_keys(uint64_t generation, uint64_t timeout_ticks,
                                 const uint64_t *keys, int count);
-uint64_t event_descriptor_wait_timeout(uint64_t timeout_ticks);
+int event_descriptor_poll(int fd);
+int event_descriptor_poll_deadline(int fd, uint64_t *deadline);
+uint64_t event_descriptor_wait_timeout(uint64_t timeout_ticks,
+                                       uint64_t timer_deadline);
 
 void task_free_user_memory(task_t* t);
 void task_vm_lock(task_t *t);

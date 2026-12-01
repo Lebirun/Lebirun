@@ -381,7 +381,7 @@ int syscall_renameat(int olddirfd, const char *oldpath, int newdirfd,
     if (held) old_parent = held;
     kfree(old_parent_path);
     if (!old_parent || !old_parent->ops || !old_parent->ops->rename) {
-        r = ramfs_rename(old_path, new_path) ? -ENOENT : 0;
+        r = ramfs_err_to_errno(ramfs_rename(old_path, new_path));
         vfs_release(held);
         vfs_release(old_node);
         kfree(old_name);

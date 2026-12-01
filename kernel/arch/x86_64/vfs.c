@@ -220,6 +220,7 @@ static int root_create(vfs_node_t *parent, const char *name, uint64_t flags);
 static int root_unlink(vfs_node_t *parent, const char *name);
 static int root_mkdir(vfs_node_t *parent, const char *name, uint64_t perms);
 static int root_rename(vfs_node_t *old_parent, const char *old_name, vfs_node_t *new_parent, const char *new_name);
+static vfs_node_t *root_mount_root(void);
 
 static const vfs_node_ops_t root_ops = {
     .create = root_create,
@@ -1234,8 +1235,16 @@ int vfs_mkdir(vfs_node_t *parent, const char *name, uint64_t perms) {
 int vfs_rename(vfs_node_t *old_parent, const char *old_name,
                vfs_node_t *new_parent, const char *new_name) {
     rename_type_t rename;
+    vfs_node_t *root;
 
     if (!old_parent || !old_name || !new_parent || !new_name) return -1;
+    if (old_parent == vfs_root || new_parent == vfs_root) {
+        root = root_mount_root();
+        if (root) {
+            if (old_parent == vfs_root) old_parent = root;
+            if (new_parent == vfs_root) new_parent = root;
+        }
+    }
     if (VFS_GET_TYPE(old_parent->flags) != VFS_DIRECTORY) return -1;
     if (VFS_GET_TYPE(new_parent->flags) != VFS_DIRECTORY) return -1;
     rename = old_parent->ops ? old_parent->ops->rename : NULL;

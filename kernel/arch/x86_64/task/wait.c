@@ -294,8 +294,9 @@ void descriptor_ready_try_drain_irq(void) {
     task_kick_idle_cpus();
 }
 
-int descriptor_ready_wait_owned_keys(uint64_t generation, uint64_t timeout_ticks,
-                                const uint64_t *keys, int count) {
+static int descriptor_ready_wait_keys(uint64_t generation, uint64_t timeout_ticks,
+                                      const uint64_t *keys, int count,
+                                      int interruptible) {
     uint64_t wake_deadline_ns;
     int changed;
     descriptor_wait_filter_t filter;
@@ -331,12 +332,14 @@ int descriptor_ready_wait_owned_keys(uint64_t generation, uint64_t timeout_ticks
         current_task->wake_deadline_ns = wake_deadline_ns;
         sleepq_insert(current_task);
     }
-    if (descriptor_ready_generation() != generation) {
+    if (interruptible) __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    changed = descriptor_ready_generation() != generation;
+    if (changed || (interruptible && task_has_pending_signals())) {
         task_remove_wait_locked(current_task);
         sleepq_remove(current_task);
         current_task->state = TASK_RUNNING;
         unlock_scheduler();
-        return 1;
+        return changed;
     }
     unlock_scheduler();
     schedule();
@@ -346,6 +349,11 @@ int descriptor_ready_wait_owned_keys(uint64_t generation, uint64_t timeout_ticks
     sleepq_remove(current_task);
     unlock_scheduler();
     return changed;
+}
+
+int descriptor_ready_wait_owned_keys(uint64_t generation, uint64_t timeout_ticks,
+                                     const uint64_t *keys, int count) {
+    return descriptor_ready_wait_keys(generation, timeout_ticks, keys, count, 1);
 }
 
 int waitq_wait_cond(wait_queue_t *q, int (*cond)(void *), void *arg,
@@ -384,7 +392,7 @@ int waitq_wait_cond(wait_queue_t *q, int (*cond)(void *), void *arg,
 }
 
 int descriptor_ready_wait(uint64_t generation, uint64_t timeout_ticks) {
-    return descriptor_ready_wait_owned_keys(generation, timeout_ticks, NULL, 0);
+    return descriptor_ready_wait_keys(generation, timeout_ticks, NULL, 0, 0);
 }
 
 void sleep_ticks(uint64_t ticks) {

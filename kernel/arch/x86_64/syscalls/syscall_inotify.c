@@ -436,6 +436,7 @@ int inotify_close_fd(int fd) {
         inotify_capacity = 0;
     }
     mutex_unlock(&inotify_lock);
+    epoll_forget_special_fd(current_task->pid, fd);
     for (i = 0; i < watch_count; i++) vfs_close(watches[i].node);
     kfree(watches);
     return 0;

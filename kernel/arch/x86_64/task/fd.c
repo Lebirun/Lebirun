@@ -20,6 +20,7 @@ static int fd_pos_count;
 static int fd_pos_capacity;
 static int fd_pos_live = 4;
 static int fd_pos_seq = 1;
+static uint64_t fd_identity;
 
 static fd_table_head_t *fd_head(task_fd_t *fds) {
     return (fd_table_head_t *)fds - 1;
@@ -66,6 +67,8 @@ static void fd_table_replace_locked(task_t *task, task_fd_t *old_fds,
 }
 
 void task_init_fds(task_t *task) {
+    uint64_t identity;
+
     if (!task) return;
     task->fds = fd_table_alloc(TASK_INIT_FDS);
     if (!task->fds) {
@@ -73,12 +76,16 @@ void task_init_fds(task_t *task) {
         return;
     }
     task->fds_capacity = TASK_INIT_FDS;
+    identity = __atomic_fetch_add(&fd_identity, 3, __ATOMIC_RELAXED);
+    task->fds[0].identity = identity + 1;
     task->fds[0].in_use = 1;
     task->fds[0].type = FD_TYPE_STDIN;
     task->fds[0].ref_count = 1;
+    task->fds[1].identity = identity + 2;
     task->fds[1].in_use = 1;
     task->fds[1].type = FD_TYPE_STDOUT;
     task->fds[1].ref_count = 1;
+    task->fds[2].identity = identity + 3;
     task->fds[2].in_use = 1;
     task->fds[2].type = FD_TYPE_STDERR;
     task->fds[2].ref_count = 1;
@@ -212,6 +219,8 @@ int task_fd_alloc(task_t *task, int start) {
         for (i = start; task->fds && i < task->fds_capacity; i++) {
             if (task->fds[i].in_use) continue;
             memset(&task->fds[i], 0, sizeof(task_fd_t));
+            task->fds[i].identity = __atomic_add_fetch(&fd_identity, 1,
+                                                       __ATOMIC_RELAXED);
             task->fds[i].in_use = 1;
             task->fds[i].ref_count = 1;
             spin_unlock(&task_fd_array_lock);
