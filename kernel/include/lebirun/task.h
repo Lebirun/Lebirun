@@ -451,6 +451,7 @@ int task_fd_ensure_capacity(task_t *task, int min_fd);
 void task_fd_reclaim_unused(task_t *task);
 void task_fd_free(task_t *task, int fd);
 task_fd_t *task_fd_get(task_t *task, int fd);
+uint64_t task_fd_table_id(task_t *task);
 void task_fd_position_share(task_fd_t *source, task_fd_t *copy);
 uint64_t task_fd_position_get(task_fd_t *fd);
 void task_fd_position_set(task_fd_t *fd, uint64_t value);

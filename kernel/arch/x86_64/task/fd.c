@@ -4,6 +4,7 @@
 
 typedef struct fd_table_head {
     int refs;
+    uint64_t id;
     struct fd_table_head *retired;
 } fd_table_head_t;
 
@@ -21,6 +22,7 @@ static int fd_pos_capacity;
 static int fd_pos_live = 4;
 static int fd_pos_seq = 1;
 static uint64_t fd_identity;
+static uint64_t fd_table_identity;
 
 static fd_table_head_t *fd_head(task_fd_t *fds) {
     return (fd_table_head_t *)fds - 1;
@@ -33,6 +35,7 @@ static task_fd_t *fd_table_alloc(int cap) {
                                       (uint64_t)cap * sizeof(task_fd_t));
     if (!head) return NULL;
     head->refs = 1;
+    head->id = __atomic_add_fetch(&fd_table_identity, 1, __ATOMIC_RELAXED);
     head->retired = NULL;
     memset(head + 1, 0, (uint64_t)cap * sizeof(task_fd_t));
     return (task_fd_t *)(head + 1);
@@ -101,7 +104,16 @@ void task_fd_unlock(int locked) {
     if (locked) mutex_unlock(&fd_shared_lock);
 }
 
-static task_fd_t *fd_table_dup(task_t *parent, int *cap_out) {
+uint64_t task_fd_table_id(task_t *task) {
+    uint64_t id;
+
+    spin_lock(&task_fd_array_lock);
+    id = task && task->fds ? fd_head(task->fds)->id : 0;
+    spin_unlock(&task_fd_array_lock);
+    return id;
+}
+
+static task_fd_t *fd_table_dup(task_t *parent, int *cap_out, int copy_epoll) {
     task_fd_t *fds;
     task_fd_t *src;
     int locked;
@@ -123,6 +135,12 @@ static task_fd_t *fd_table_dup(task_t *parent, int *cap_out) {
     if (count > cap) count = cap;
     if (count) memcpy(fds, src, (uint64_t)count * sizeof(task_fd_t));
     spin_unlock(&task_fd_array_lock);
+    if (copy_epoll && src &&
+        epoll_copy_table(fd_head(src)->id, fd_head(fds)->id) < 0) {
+        fd_table_free(fds);
+        task_fd_unlock(locked);
+        return NULL;
+    }
     for (i = 0; i < count; i++) {
         if (!fds[i].in_use) continue;
         if (fds[i].type == FD_TYPE_FILE && fds[i].node) {
@@ -141,7 +159,7 @@ static task_fd_t *fd_table_dup(task_t *parent, int *cap_out) {
 }
 
 int task_fd_copy(task_t *child, task_t *parent) {
-    child->fds = fd_table_dup(parent, &child->fds_capacity);
+    child->fds = fd_table_dup(parent, &child->fds_capacity, 0);
     return child->fds ? 0 : -1;
 }
 
@@ -158,7 +176,7 @@ void task_fd_unshare(task_t *task) {
     else old = NULL;
     spin_unlock(&task_fd_array_lock);
     if (!old) return;
-    fds = fd_table_dup(task, &cap);
+    fds = fd_table_dup(task, &cap, 1);
     spin_lock(&task_fd_array_lock);
     old = task->fds;
     old_cap = task->fds_capacity;
@@ -269,6 +287,7 @@ int task_fd_ensure_capacity(task_t *task, int min_fd) {
     }
     memcpy(new_fds, old_fds, (uint64_t)old_cap * sizeof(task_fd_t));
     fd_head(new_fds)->refs = fd_head(old_fds)->refs;
+    fd_head(new_fds)->id = fd_head(old_fds)->id;
     fd_table_replace_locked(task, old_fds, new_fds, new_cap);
     if (fd_head(old_fds)->refs > 1) {
         fd_head(new_fds)->retired = fd_head(old_fds);
@@ -314,6 +333,7 @@ void task_fd_reclaim_unused(task_t *task) {
         return;
     }
     memcpy(new_fds, old_fds, (uint64_t)new_cap * sizeof(task_fd_t));
+    fd_head(new_fds)->id = fd_head(old_fds)->id;
     task->fds = new_fds;
     task->fds_capacity = new_cap;
     spin_unlock(&task_fd_array_lock);
@@ -493,6 +513,7 @@ void task_fd_close_all(task_t *task) {
     pipe_t *p;
     
     if (!task || !task->fds) return;
+    epoll_close_table(task_fd_table_id(task));
     for (i = 0; i < task->fds_capacity; i++) {
         tfd = &task->fds[i];
         if (!tfd->in_use) continue;

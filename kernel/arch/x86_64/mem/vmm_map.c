@@ -98,12 +98,13 @@ static void vmm_phys_unmap(void *view, uint64_t slot) {
 
 static int vmm_walk_leaf(uint64_t pml4_phys, uint64_t virt_addr,
                          uint64_t *entry_out, uint64_t *effective_out,
-                         int *huge_out) {
+                         int *huge_out, uint64_t *next_address) {
     uint64_t *table;
     uint64_t entry;
     uint64_t table_phys;
     uint64_t saved_flags;
     uint64_t effective;
+    uint64_t span;
     int shift;
     int huge;
     int result;
@@ -121,7 +122,13 @@ static int vmm_walk_leaf(uint64_t pml4_phys, uint64_t virt_addr,
         entry = table[(virt_addr >> shift) & 0x1FF];
         vmm_phys_unmap(table, TEMP_SLOT(0));
         if (!(entry & VMM_PTE_PRESENT)) {
-            if (shift != 12) goto out;
+            if (shift != 12) {
+                if (next_address) {
+                    span = 1ULL << shift;
+                    *next_address = (virt_addr & ~(span - 1)) + span;
+                }
+                goto out;
+            }
             break;
         }
         if (!(entry & VMM_PTE_WRITE)) effective &= ~VMM_PTE_WRITE;
@@ -148,7 +155,7 @@ uint64_t vmm_get_phys_in_pml4(uint64_t pml4_phys, uint64_t virt_addr) {
     int huge;
 
     result = 0;
-    if (!vmm_walk_leaf(pml4_phys, virt_addr, &entry, NULL, &huge) ||
+    if (!vmm_walk_leaf(pml4_phys, virt_addr, &entry, NULL, &huge, NULL) ||
         !(entry & VMM_PTE_PRESENT)) return 0;
     if (huge) {
         result = (entry & 0x000FFFFFFFE00000ULL) |
@@ -169,7 +176,7 @@ uint64_t vmm_get_user_page_in_pml4(uint64_t pml4_phys, uint64_t virt_addr,
 
     required = VMM_PTE_PRESENT | VMM_PTE_USER;
     if (write) required |= VMM_PTE_WRITE;
-    if (!vmm_walk_leaf(pml4_phys, virt_addr, &entry, &effective, &huge) ||
+    if (!vmm_walk_leaf(pml4_phys, virt_addr, &entry, &effective, &huge, NULL) ||
         !(entry & VMM_PTE_PRESENT) ||
         (effective & required) != required) return 0;
     if (huge)
@@ -178,17 +185,23 @@ uint64_t vmm_get_user_page_in_pml4(uint64_t pml4_phys, uint64_t virt_addr,
     return entry & VMM_PHYS_MASK;
 }
 
-uint64_t vmm_get_flags_in_pml4(uint64_t pml4_phys, uint64_t virt_addr) {
+uint64_t vmm_get_flags_and_next(uint64_t pml4_phys, uint64_t virt_addr,
+                                uint64_t *next_address) {
     uint64_t entry;
     uint64_t result;
     uint64_t effective;
 
-    result = 0;
-    if (!vmm_walk_leaf(pml4_phys, virt_addr, &entry, &effective, NULL) ||
+    if (next_address) *next_address = (virt_addr & ~(PAGE_SIZE - 1)) + PAGE_SIZE;
+    if (!vmm_walk_leaf(pml4_phys, virt_addr, &entry, &effective, NULL,
+                       next_address) ||
         !(entry & VMM_PTE_PRESENT)) return 0;
     result = effective | (entry & (VMM_PTE_COW | VMM_PTE_NOFREE |
                                     VMM_PTE_SHARED));
     return result;
+}
+
+uint64_t vmm_get_flags_in_pml4(uint64_t pml4_phys, uint64_t virt_addr) {
+    return vmm_get_flags_and_next(pml4_phys, virt_addr, NULL);
 }
 
 int vmm_protect_page_in_pml4(uint64_t pml4_phys, uint64_t virt_addr,

@@ -11,8 +11,20 @@ typedef unsigned long fd_mask;
 #define FD_SET_DYN(fd, bits) ((bits)[(fd) / NFDBITS] |= (1UL << ((fd) % NFDBITS)))
 #define FD_CLR_DYN(fd, bits) ((bits)[(fd) / NFDBITS] &= ~(1UL << ((fd) % NFDBITS)))
 
+#define POLLIN     0x0001
+#define POLLPRI    0x0002
+#define POLLOUT    0x0004
+#define POLLERR    0x0008
+#define POLLHUP    0x0010
+#define POLLNVAL   0x0020
+#define POLLRDNORM 0x0040
+#define POLLRDBAND 0x0080
+#define POLLWRNORM 0x0100
+#define POLLWRBAND 0x0200
+
 extern volatile uint64_t tick_count;
 extern int is_socket_fd(int fd);
+extern int is_epoll_special_fd(int fd);
 extern int socket_poll_events(int fd);
 extern int task_has_pending_signals(void);
 extern uint64_t epoll_target_key(int fd);
@@ -115,21 +127,25 @@ struct pollfd_k {
     short revents;
 };
 
-static uint64_t *select_keys(fd_mask *sets, uint64_t words, int nfds,
-                             int *count) {
+static uint64_t *select_keys(fd_mask *sets, fd_mask *except_set, uint64_t words,
+                            int nfds, int *count) {
     uint64_t *keys;
     uint64_t word_index;
     fd_mask mask;
     int fd;
-    int n;
+    size_t n;
 
     n = 0;
-    for (word_index = 0; word_index < words; word_index++)
-        n += __builtin_popcountl(sets[word_index] | sets[words + word_index]);
+    for (word_index = 0; word_index < words; word_index++) {
+        mask = sets[word_index] | sets[words + word_index];
+        if (except_set) mask |= except_set[word_index];
+        n += __builtin_popcountl(mask);
+    }
     *count = 0;
-    keys = n ? (uint64_t *)kmalloc((size_t)n * sizeof(*keys)) : NULL;
+    keys = n ? kmalloc(n * sizeof(*keys)) : NULL;
     for (word_index = 0; keys && word_index < words; word_index++) {
         mask = sets[word_index] | sets[words + word_index];
+        if (except_set) mask |= except_set[word_index];
         for (; mask; mask &= mask - 1) {
             fd = (int)(word_index * NFDBITS) + __builtin_ctzl(mask);
             if (fd >= nfds) break;
@@ -149,44 +165,26 @@ static uint64_t *select_keys(fd_mask *sets, uint64_t words, int nfds,
     return keys;
 }
 
-static uint64_t *poll_keys(const struct pollfd_k *fds, int nfds, int *count) {
-    struct pollfd_k value;
-    uint64_t *keys;
-    int i;
-
-    *count = 0;
-    keys = nfds ? (uint64_t *)kmalloc((size_t)nfds * sizeof(*keys)) : NULL;
-    for (i = 0; keys && i < nfds; i++) {
-        if (copy_from_user(&value, &fds[i], sizeof(value)) < 0 ||
-            (value.fd >= 0 && !(keys[*count] = epoll_target_key(value.fd)))) {
-            kfree(keys);
-            keys = NULL;
-            break;
-        }
-        if (value.fd >= 0) (*count)++;
-    }
-    if (!keys || !*count) {
-        kfree(keys);
-        *count = 0;
-        return NULL;
-    }
-    return keys;
-}
-
 static int select_common(int nfds, uint64_t readfds_ptr,
                          uint64_t writefds_ptr, uint64_t exceptfds_ptr,
                          uint64_t timeout_ticks) {
     fd_mask stack_sets[32];
     fd_mask *sets;
+    fd_mask *except_set;
     fd_mask *readfds;
     fd_mask *writefds;
+    fd_mask *exceptfds;
     fd_mask read_word;
     fd_mask write_word;
+    fd_mask except_word;
     fd_mask result_read_word;
     fd_mask result_write_word;
+    fd_mask result_except_word;
+    fd_mask bit_mask;
     fd_mask mask;
     uint64_t words;
     uint64_t set_bytes;
+    uint64_t buffer_bytes;
     uint64_t word_index;
     uint64_t first_ready_word;
     uint64_t start_tick;
@@ -203,6 +201,7 @@ static int select_common(int nfds, uint64_t readfds_ptr,
 
     readfds = (fd_mask *)readfds_ptr;
     writefds = (fd_mask *)writefds_ptr;
+    exceptfds = (fd_mask *)exceptfds_ptr;
     if (nfds < 0) return -EINVAL;
 
     words = FD_WORDS(nfds);
@@ -214,13 +213,19 @@ static int select_common(int nfds, uint64_t readfds_ptr,
                                     UACCESS_READ | UACCESS_WRITE))
         return -EFAULT;
 
-    sets = words * 2 <= sizeof(stack_sets) / sizeof(stack_sets[0]) ?
-           stack_sets : (fd_mask *)kmalloc(set_bytes * 2);
+    if (exceptfds && !user_access_ok(exceptfds, set_bytes,
+                                     UACCESS_READ | UACCESS_WRITE))
+        return -EFAULT;
+
+    buffer_bytes = set_bytes * (2 + (exceptfds != NULL));
+    sets = buffer_bytes <= sizeof(stack_sets) ? stack_sets : kmalloc(buffer_bytes);
     if (!sets) return -ENOMEM;
-    memset(sets, 0, set_bytes * 2);
+    except_set = exceptfds ? sets + 2 * words : NULL;
+    memset(sets, 0, buffer_bytes);
     count = -EFAULT;
     if ((readfds && copy_from_user(sets, readfds, set_bytes) < 0) ||
-        (writefds && copy_from_user(sets + words, writefds, set_bytes) < 0))
+        (writefds && copy_from_user(sets + words, writefds, set_bytes) < 0) ||
+        (except_set && copy_from_user(except_set, exceptfds, set_bytes) < 0))
         goto out;
 
     start_tick = tick_count;
@@ -234,32 +239,43 @@ static int select_common(int nfds, uint64_t readfds_ptr,
         for (word_index = 0; word_index < words; word_index++) {
             read_word = sets[word_index];
             write_word = sets[words + word_index];
+            except_word = except_set ? except_set[word_index] : 0;
             result_read_word = 0;
             result_write_word = 0;
-            for (mask = read_word | write_word; mask; mask &= mask - 1) {
+            result_except_word = 0;
+            for (mask = read_word | write_word | except_word; mask; mask &= mask - 1) {
                 bit = __builtin_ctzl(mask);
                 fd = (int)(word_index * NFDBITS) + bit;
                 if (fd >= nfds) break;
+                bit_mask = 1UL << bit;
 
                 if (is_socket_fd(fd))
                     descriptor_events = socket_poll_events(fd);
                 else
                     descriptor_events = event_descriptor_poll_deadline(
-                        fd, (read_word & (1UL << bit)) ? &timer_deadline : NULL);
+                        fd, (read_word & bit_mask) ? &timer_deadline : NULL);
                 if (descriptor_events < 0 && !task_fd_get(current_task, fd)) {
-                    count = -EBADF;
-                    goto out;
+                    if (!is_epoll_special_fd(fd) && !pidfd_is_fd(fd)) {
+                        count = -EBADF;
+                        goto out;
+                    }
+                    descriptor_events = 0;
                 }
-                if ((read_word & (1UL << bit)) &&
+                if ((read_word & bit_mask) &&
                     (descriptor_events < 0 ? check_fd_readable(fd) :
-                     (descriptor_events & (0x01 | 0x08 | 0x10)))) {
-                    result_read_word |= 1UL << bit;
+                     (descriptor_events & (POLLIN | POLLERR | POLLHUP)))) {
+                    result_read_word |= bit_mask;
                     if (count < INT32_MAX) count++;
                 }
-                if ((write_word & (1UL << bit)) &&
+                if ((write_word & bit_mask) &&
                     (descriptor_events < 0 ? check_fd_writable(fd) :
-                     (descriptor_events & (0x04 | 0x08)))) {
-                    result_write_word |= 1UL << bit;
+                     (descriptor_events & (POLLOUT | POLLERR)))) {
+                    result_write_word |= bit_mask;
+                    if (count < INT32_MAX) count++;
+                }
+                if ((except_word & bit_mask) && descriptor_events >= 0 &&
+                    (descriptor_events & POLLPRI)) {
+                    result_except_word |= bit_mask;
                     if (count < INT32_MAX) count++;
                 }
             }
@@ -267,6 +283,7 @@ static int select_common(int nfds, uint64_t readfds_ptr,
                 if (first_ready_word == words) first_ready_word = word_index;
                 sets[word_index] = result_read_word;
                 sets[words + word_index] = result_write_word;
+                if (except_set) except_set[word_index] = result_except_word;
             }
         }
 
@@ -289,7 +306,7 @@ static int select_common(int nfds, uint64_t readfds_ptr,
             wait_ticks = timeout_ticks - elapsed_ticks;
         }
         wait_ticks = event_descriptor_wait_timeout(wait_ticks, timer_deadline);
-        keys = select_keys(sets, words, nfds, &key_count);
+        keys = select_keys(sets, except_set, words, nfds, &key_count);
         descriptor_ready_wait_owned_keys(ready_generation, wait_ticks, keys,
                                          key_count);
         if (select_interrupted()) {
@@ -300,10 +317,10 @@ static int select_common(int nfds, uint64_t readfds_ptr,
 
     memset(sets, 0, first_ready_word * sizeof(*sets));
     memset(sets + words, 0, first_ready_word * sizeof(*sets));
+    if (except_set) memset(except_set, 0, first_ready_word * sizeof(*sets));
     if ((readfds && copy_to_user(readfds, sets, set_bytes) < 0) ||
         (writefds && copy_to_user(writefds, sets + words, set_bytes) < 0) ||
-        (exceptfds_ptr && set_bytes &&
-         clear_user((void *)exceptfds_ptr, set_bytes) < 0))
+        (except_set && copy_to_user(exceptfds, except_set, set_bytes) < 0))
         count = -EFAULT;
 
 out:
@@ -375,17 +392,6 @@ static int sys_pselect6(int nfds, uint64_t readfds_ptr,
 }
 
 
-#define POLLIN     0x0001
-#define POLLPRI    0x0002
-#define POLLOUT    0x0004
-#define POLLERR    0x0008
-#define POLLHUP    0x0010
-#define POLLNVAL   0x0020
-#define POLLRDNORM 0x0040
-#define POLLRDBAND 0x0080
-#define POLLWRNORM 0x0100
-#define POLLWRBAND 0x0200
-
 static int poll_common(uint64_t fds_ptr, const char *nfds_ptr,
                        uint64_t timeout_ticks) {
     uint64_t addr;
@@ -407,6 +413,7 @@ static int poll_common(uint64_t fds_ptr, const char *nfds_ptr,
     uint64_t timer_deadline;
     uint64_t *keys;
     int key_count;
+    uint64_t key;
 
     addr = (uint64_t)fds_ptr;
     nfds = (int)(uintptr_t)nfds_ptr;
@@ -425,11 +432,15 @@ static int poll_common(uint64_t fds_ptr, const char *nfds_ptr,
         ready_generation = descriptor_ready_generation();
         ready_count = 0;
         timer_deadline = UINT64_MAX;
+        keys = NULL;
+        key_count = 0;
 
         for (i = 0; i < nfds; i += n) {
             n = nfds - i < 32 ? nfds - i : 32;
-            if (copy_from_user(chunk, &fds[i], (size_t)n * sizeof(value)) < 0)
+            if (copy_from_user(chunk, &fds[i], (size_t)n * sizeof(value)) < 0) {
+                kfree(keys);
                 return -EFAULT;
+            }
             for (j = 0; j < n; j++) {
                 value = chunk[j];
                 value.revents = 0;
@@ -448,6 +459,7 @@ static int poll_common(uint64_t fds_ptr, const char *nfds_ptr,
                     if ((value.events & (POLLOUT | POLLWRNORM)) && (sevents & 0x04)) {
                         value.revents |= value.events & (POLLOUT | POLLWRNORM);
                     }
+                    value.revents |= value.events & sevents & POLLPRI;
                     if (sevents & 0x08) value.revents |= POLLERR;
                     if (sevents & 0x10) value.revents |= POLLHUP;
                     if (value.revents) ready_count++;
@@ -465,6 +477,7 @@ static int poll_common(uint64_t fds_ptr, const char *nfds_ptr,
                     if ((value.events & (POLLOUT | POLLWRNORM)) &&
                         (descriptor_events & POLLOUT))
                         value.revents |= value.events & (POLLOUT | POLLWRNORM);
+                    value.revents |= value.events & descriptor_events & POLLPRI;
                     if (descriptor_events & POLLERR) value.revents |= POLLERR;
                     if (descriptor_events & POLLHUP) value.revents |= POLLHUP;
                     if (value.revents) ready_count++;
@@ -494,29 +507,45 @@ static int poll_common(uint64_t fds_ptr, const char *nfds_ptr,
                 if (value.revents) ready_count++;
                 chunk[j] = value;
             }
-            if (copy_to_user(&fds[i], chunk, (size_t)n * sizeof(value)) < 0)
+            if (copy_to_user(&fds[i], chunk, (size_t)n * sizeof(value)) < 0) {
+                kfree(keys);
                 return -EFAULT;
+            }
+            if (ready_count || !timeout_ticks || key_count < 0) continue;
+            for (j = 0; j < n; j++) {
+                if (chunk[j].fd < 0) continue;
+                key = epoll_target_key(chunk[j].fd);
+                if (key && !keys) keys = kmalloc((size_t)nfds * sizeof(*keys));
+                if (!key || !keys) {
+                    kfree(keys);
+                    keys = NULL;
+                    key_count = -1;
+                    break;
+                }
+                keys[key_count++] = key;
+            }
         }
 
         if (ready_count > 0 || timeout_ticks == 0) {
+            kfree(keys);
             break;
         }
 
-        if (timeout_ticks != UINT64_MAX && (tick_count - start_tick) >= timeout_ticks) {
-            break;
-        }
-
-        if (select_interrupted()) {
-            return -EINTR;
-        }
         wait_ticks = UINT64_MAX;
         if (timeout_ticks != UINT64_MAX) {
             elapsed_ticks = tick_count - start_tick;
-            if (elapsed_ticks >= timeout_ticks) break;
+            if (elapsed_ticks >= timeout_ticks) {
+                kfree(keys);
+                break;
+            }
             wait_ticks = timeout_ticks - elapsed_ticks;
         }
+        if (select_interrupted()) {
+            kfree(keys);
+            return -EINTR;
+        }
         wait_ticks = event_descriptor_wait_timeout(wait_ticks, timer_deadline);
-        keys = poll_keys(fds, nfds, &key_count);
+        if (key_count < 0) key_count = 0;
         descriptor_ready_wait_owned_keys(ready_generation, wait_ticks, keys,
                                          key_count);
         if (select_interrupted()) {

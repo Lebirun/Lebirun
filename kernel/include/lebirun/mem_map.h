@@ -240,6 +240,8 @@ uint64_t vmm_get_phys_in_pml4(uint64_t pml4_phys, uint64_t virt_addr);
 uint64_t vmm_get_user_page_in_pml4(uint64_t pml4_phys, uint64_t virt_addr,
                                   int write);
 uint64_t vmm_get_flags_in_pml4(uint64_t pml4_phys, uint64_t virt_addr);
+uint64_t vmm_get_flags_and_next(uint64_t pml4_phys, uint64_t virt_addr,
+                                uint64_t *next_address);
 int vmm_protect_page_in_pml4(uint64_t pml4_phys, uint64_t virt_addr,
                              uint64_t flags);
 int vmm_protect_range_in_pml4(uint64_t pml4_phys, uint64_t virt_addr,

@@ -2,7 +2,7 @@
 
 static volatile int memory_pressure_pending;
 static uint64_t memory_pressure_last_tick;
-task_t *task_zero_reclaim_next;
+static task_t *task_zero_reclaim_next;
 
 int task_oom_kill_one(void) {
     task_t *t;
@@ -100,12 +100,26 @@ static int task_pml4_has_multiple_users(task_t *owner) {
     return 0;
 }
 
-static uint64_t task_reclaim_file_exec_pages(task_t *task,
-                                             uint64_t max_pages,
-                                             uint64_t protected_address) {
+static task_t *blocked_file_reclaim_task;
+static int blocked_file_reclaim_area;
+static uint64_t blocked_file_reclaim_address;
+
+void task_reclaim_forget(task_t *task) {
+    if (task_zero_reclaim_next == task) task_zero_reclaim_next = task->all_next;
+    if (blocked_file_reclaim_task != task) return;
+    blocked_file_reclaim_task = task->all_next;
+    blocked_file_reclaim_area = 0;
+    blocked_file_reclaim_address = 0;
+}
+
+static uint64_t task_reclaim_file_exec_pages(task_t *task, uint64_t max_pages,
+                                             uint64_t protected_address,
+                                             uint64_t *budget, int *next_area,
+                                             uint64_t *next_address) {
     const uint32_t clean_file = TASK_VMA_FILE | TASK_VMA_PRIVATE | TASK_VMA_CLEAN;
     task_file_map_t *area;
     uint64_t address;
+    uint64_t next_page;
     uint64_t area_end;
     uint64_t removed;
     uint64_t flags;
@@ -119,7 +133,10 @@ static uint64_t task_reclaim_file_exec_pages(task_t *task,
     reclaimed = 0;
     prune_start = 0;
     prune_end = 0;
-    for (i = 0; i < task->vm->file_map_count && reclaimed < max_pages; i++) {
+    address = *next_address;
+    for (i = *next_area; i < task->vm->file_map_count &&
+         reclaimed < max_pages && *budget; i++, address = 0) {
+        (*budget)--;
         area = &task->vm->file_maps[i];
         if (!area->node ||
             (area->map_flags & clean_file) != clean_file ||
@@ -129,12 +146,14 @@ static uint64_t task_reclaim_file_exec_pages(task_t *task,
             continue;
         area_end = area->vaddr + area->memsz;
         if (area_end < area->vaddr) continue;
-        for (address = area->vaddr;
-             address < area_end && reclaimed < max_pages;
-             address += PAGE_SIZE) {
+        if (address < area->vaddr) address = area->vaddr;
+        for (; address < area_end && reclaimed < max_pages && *budget;
+             address = next_page) {
+            (*budget)--;
+            next_page = address + PAGE_SIZE;
             if (protected_address >= address &&
-                protected_address < address + PAGE_SIZE) continue;
-            flags = vmm_get_flags_in_pml4(task->pml4_phys, address);
+                protected_address < next_page) continue;
+            flags = vmm_get_flags_and_next(task->pml4_phys, address, &next_page);
             if (!(flags & VMM_PTE_PRESENT) ||
                 (flags & (VMM_PTE_WRITE | VMM_PTE_COW | VMM_PTE_NOFREE |
                           VMM_PTE_SHARED)) ||
@@ -155,27 +174,38 @@ static uint64_t task_reclaim_file_exec_pages(task_t *task,
             prune_end = address + PAGE_SIZE;
             reclaimed++;
         }
+        if (address < area_end) break;
     }
+    *next_area = i;
+    *next_address = address;
     if (prune_end > prune_start)
         vmm_prune_user_range(task->pml4_phys, prune_start,
                              prune_end - prune_start);
     return reclaimed;
 }
 
-uint64_t task_reclaim_blocked_file_exec(uint64_t max_pages) {
+static uint64_t task_reclaim_blocked_file_pages(uint64_t max_pages,
+                                                uint64_t scan_budget,
+                                                int resume_only) {
     task_t *task;
     registers_t *frame;
     uint64_t protected_address;
     uint64_t reclaimed;
-    uint64_t step;
+    uint64_t batch_budget;
+    uint64_t remaining;
+    int done;
 
-    if (max_pages == 0) return 0;
     reclaimed = 0;
-    while (reclaimed < max_pages) {
-        step = 0;
+    while (scan_budget && reclaimed < max_pages) {
+        batch_budget = scan_budget < 32 ? scan_budget : 32;
+        remaining = batch_budget;
         lock_scheduler();
-        task = all_tasks_head;
-        while (task && task_ptr_valid(task)) {
+        task = blocked_file_reclaim_task;
+        if (!task && !resume_only) task = all_tasks_head;
+        resume_only = 1;
+        while (task && task_ptr_valid(task) && remaining &&
+               reclaimed < max_pages) {
+            remaining--;
             if (task->state == TASK_BLOCKED && task->is_user &&
                 !task->resources_released && task->exec_completed == 0 &&
                 task->pml4_phys &&
@@ -185,25 +215,40 @@ uint64_t task_reclaim_blocked_file_exec(uint64_t max_pages) {
                 protected_address = 0;
                 if (task->pid != TASK_INIT_PID) {
                     frame = task->syscall_frame;
-                    if (frame) protected_address = frame->rip;
-                    else protected_address = task->regs.rip;
+                    protected_address = frame ? frame->rip : task->regs.rip;
                     if (protected_address < 0x1000 ||
                         protected_address >= KERNEL_VMA)
                         protected_address = 0;
                 }
-                step = task_reclaim_file_exec_pages(
-                    task, 1, protected_address);
+                reclaimed += task_reclaim_file_exec_pages(
+                    task, max_pages - reclaimed, protected_address, &remaining,
+                    &blocked_file_reclaim_area, &blocked_file_reclaim_address);
+                done = blocked_file_reclaim_area >= task->vm->file_map_count;
                 task_vm_unlock(task);
-                if (step) break;
+                if (!done) break;
             }
             task = task->all_next;
+            blocked_file_reclaim_area = 0;
+            blocked_file_reclaim_address = 0;
+        }
+        blocked_file_reclaim_task = task_ptr_valid(task) ? task : NULL;
+        done = !blocked_file_reclaim_task;
+        if (done) {
+            blocked_file_reclaim_area = 0;
+            blocked_file_reclaim_address = 0;
         }
         unlock_scheduler();
-        if (!step) break;
-        reclaimed += step;
-        if (task_has_pending_signals()) break;
+        scan_budget -= batch_budget - remaining;
+        if (done || task_has_pending_signals()) break;
     }
     return reclaimed;
+}
+
+uint64_t task_reclaim_blocked_file_exec(uint64_t max_pages) {
+    uint64_t scan_budget;
+
+    scan_budget = max_pages <= UINT64_MAX / 4 ? max_pages * 4 : UINT64_MAX;
+    return task_reclaim_blocked_file_pages(max_pages, scan_budget, 0);
 }
 
 uint64_t task_reclaim_current_file_exec(uint64_t max_pages) {
@@ -211,6 +256,9 @@ uint64_t task_reclaim_current_file_exec(uint64_t max_pages) {
     registers_t *frame;
     uint64_t protected_address;
     uint64_t reclaimed;
+    uint64_t budget;
+    uint64_t address;
+    int area;
     int eligible;
 
     if (max_pages == 0) return 0;
@@ -227,8 +275,11 @@ uint64_t task_reclaim_current_file_exec(uint64_t max_pages) {
     if (eligible && task_vm_trylock(task)) {
         protected_address = frame->rip;
         if (protected_address >= 0x1000 && protected_address < KERNEL_VMA) {
+            budget = UINT64_MAX;
+            address = 0;
+            area = 0;
             reclaimed = task_reclaim_file_exec_pages(
-                task, max_pages, protected_address);
+                task, max_pages, protected_address, &budget, &area, &address);
         }
         task_vm_unlock(task);
     }
@@ -520,8 +571,12 @@ void task_deferred_work(void) {
              free_pages < low_watermark) &&
             tick_count - memory_pressure_last_tick >= 25) {
             task_memory_pressure_reclaim_now();
-            if (pfa_count_free() < low_watermark)
-                task_oom_kill_one();
+            free_pages = pfa_count_free();
+            if (free_pages < low_watermark) {
+                task_reclaim_blocked_file_pages(low_watermark - free_pages,
+                                                 UINT64_MAX, 1);
+                if (pfa_count_free() < low_watermark) task_oom_kill_one();
+            }
         }
     }
 }

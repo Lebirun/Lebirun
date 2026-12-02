@@ -99,17 +99,28 @@ static int pty_reserve_buffer(uint8_t **buffer, size_t *capacity,
     uint64_t required;
     size_t new_capacity;
     uint8_t *new_buffer;
-    uint64_t i;
+    size_t start;
+    size_t first;
 
     used = *tail - *head;
     if (used > SIZE_MAX || additional > SIZE_MAX - (size_t)used) return -12;
     required = used + additional;
     if (required <= *capacity) return 0;
-    new_capacity = (size_t)required;
+    new_capacity = *capacity <= SIZE_MAX - *capacity / 2 ?
+                   *capacity + *capacity / 2 : (size_t)required;
+    if (new_capacity < required) new_capacity = (size_t)required;
     new_buffer = (uint8_t *)kmalloc(new_capacity);
+    if (!new_buffer && new_capacity != required) {
+        new_capacity = (size_t)required;
+        new_buffer = (uint8_t *)kmalloc(new_capacity);
+    }
     if (!new_buffer) return -12;
-    for (i = 0; i < used; i++) {
-        new_buffer[i] = (*buffer)[(*head + i) % *capacity];
+    if (used) {
+        start = *head % *capacity;
+        first = *capacity - start;
+        if (first > used) first = used;
+        memcpy(new_buffer, *buffer + start, first);
+        if (used > first) memcpy(new_buffer + first, *buffer, used - first);
     }
     kfree(*buffer);
     *buffer = new_buffer;
