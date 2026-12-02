@@ -20,7 +20,6 @@ typedef struct {
     uint8_t *master_buf;
     uint64_t master_head;
     uint64_t master_tail;
-    size_t pending_key_echo;
     uint8_t *slave_buf;
     uint64_t slave_head;
     uint64_t slave_tail;
@@ -93,28 +92,12 @@ found:
     return i;
 }
 
-static int pty_echo_hidden(const uint8_t *buffer, size_t capacity, size_t slot) {
-    return buffer[capacity + slot / 8] & (1u << (slot % 8));
-}
-
-static void pty_set_echo_hidden(uint8_t *buffer, size_t capacity, size_t slot,
-                                int hidden) {
-    uint8_t *byte;
-    uint8_t mask;
-
-    byte = &buffer[capacity + slot / 8];
-    mask = 1u << (slot % 8);
-    *byte = hidden ? *byte | mask : *byte & ~mask;
-}
-
 static int pty_reserve_buffer(uint8_t **buffer, size_t *capacity,
                               uint64_t *head, uint64_t *tail,
-                              size_t additional, int track_echo) {
+                              size_t additional) {
     uint64_t used;
     uint64_t required;
     size_t new_capacity;
-    size_t echo_bytes;
-    size_t slot;
     uint8_t *new_buffer;
     uint64_t i;
 
@@ -123,16 +106,10 @@ static int pty_reserve_buffer(uint8_t **buffer, size_t *capacity,
     required = used + additional;
     if (required <= *capacity) return 0;
     new_capacity = (size_t)required;
-    echo_bytes = track_echo ? new_capacity / 8 + (new_capacity % 8 != 0) : 0;
-    if (echo_bytes > SIZE_MAX - new_capacity) return -12;
-    new_buffer = (uint8_t *)kmalloc(new_capacity + echo_bytes);
+    new_buffer = (uint8_t *)kmalloc(new_capacity);
     if (!new_buffer) return -12;
-    if (echo_bytes) memset(new_buffer + new_capacity, 0, echo_bytes);
     for (i = 0; i < used; i++) {
-        slot = (*head + i) % *capacity;
-        new_buffer[i] = (*buffer)[slot];
-        if (track_echo && pty_echo_hidden(*buffer, *capacity, slot))
-            pty_set_echo_hidden(new_buffer, new_capacity, i, 1);
+        new_buffer[i] = (*buffer)[(*head + i) % *capacity];
     }
     kfree(*buffer);
     *buffer = new_buffer;
@@ -160,13 +137,13 @@ static uint8_t *pty_detach_empty_buffer(uint8_t **buffer, size_t *capacity,
 static int pty_ensure_master_buf(pty_t *pty, size_t additional) {
     return pty_reserve_buffer(&pty->master_buf, &pty->master_capacity,
                               &pty->master_head, &pty->master_tail,
-                              additional, 1);
+                              additional);
 }
 
 static int pty_ensure_slave_buf(pty_t *pty, size_t additional) {
     return pty_reserve_buffer(&pty->slave_buf, &pty->slave_capacity,
                               &pty->slave_head, &pty->slave_tail,
-                              additional, 0);
+                              additional);
 }
 
 static pty_t *get_pty_by_master(int fd) {
@@ -486,11 +463,6 @@ static int pty_cc_matches(pty_t *pty, int index, uint8_t c) {
            c == pty->termios.c_cc[index];
 }
 
-static int pty_line_delimiter(pty_t *pty, uint8_t c) {
-    return c == '\n' || pty_cc_matches(pty, VEOL, c) ||
-           pty_cc_matches(pty, VEOF, c);
-}
-
 static size_t pty_slave_readable(pty_t *pty, int *end_of_file) {
     size_t available;
     size_t i;
@@ -548,56 +520,6 @@ static void pty_echo_input(pty_t *pty, uint8_t c) {
     pty_append_slave_output(pty, c);
 }
 
-static int pty_filter_key_echo(pty_t *pty) {
-    const tcflag_t flags = ICANON | ECHO | ECHOCTL;
-
-    return (pty->termios.c_lflag & flags) == flags;
-}
-
-static int pty_arrow_parameter(uint8_t c) {
-    return (c >= '0' && c <= '9') || c == ';';
-}
-
-static void pty_flush_key_echo(pty_t *pty) {
-    uint64_t index;
-
-    while (pty->pending_key_echo) {
-        index = pty->master_tail - pty->pending_key_echo;
-        pty_echo_input(pty, pty->master_buf[index % pty->master_capacity]);
-        pty->pending_key_echo--;
-    }
-}
-
-static int pty_echo_key_input(pty_t *pty, uint8_t c) {
-    size_t pending;
-    size_t slot;
-
-    pending = pty->pending_key_echo;
-    if (pty_filter_key_echo(pty) && !pty_line_delimiter(pty, c)) {
-        if ((pending == 1 && (c == '[' || c == 'O')) ||
-            (pending >= 2 && pty_arrow_parameter(c))) {
-            pty->pending_key_echo++;
-            return 0;
-        }
-        if (pending >= 2 && c >= 'A' && c <= 'D') {
-            for (; pending > 0; pending--) {
-                slot = (pty->master_tail - pending) % pty->master_capacity;
-                pty_set_echo_hidden(pty->master_buf, pty->master_capacity, slot, 1);
-            }
-            pty->pending_key_echo = 0;
-            return 1;
-        }
-        if (c == 27) {
-            pty_flush_key_echo(pty);
-            pty->pending_key_echo = 1;
-            return 0;
-        }
-    }
-    pty_flush_key_echo(pty);
-    pty_echo_input(pty, c);
-    return 0;
-}
-
 static void pty_echo_erase(pty_t *pty, uint8_t erased) {
     int columns;
 
@@ -621,12 +543,10 @@ static int pty_erase_input(pty_t *pty) {
     if (pty->master_tail == pty->master_head) return 0;
     slot = (pty->master_tail - 1) % pty->master_capacity;
     erased = pty->master_buf[slot];
-    if (pty_line_delimiter(pty, erased)) return 0;
+    if (erased == '\n' || pty_cc_matches(pty, VEOL, erased) ||
+        pty_cc_matches(pty, VEOF, erased)) return 0;
     pty->master_tail--;
-    if (pty->pending_key_echo)
-        pty->pending_key_echo--;
-    else if (!pty_echo_hidden(pty->master_buf, pty->master_capacity, slot))
-        pty_echo_erase(pty, erased);
+    pty_echo_erase(pty, erased);
     return 1;
 }
 
@@ -675,13 +595,11 @@ ssize_t pty_master_write(int fd, const void *buf, size_t count) {
     size_t to_write;
     const uint8_t *src;
     size_t i;
-    size_t slot;
     uint8_t c;
     pty_t *pty;
     uint8_t *released;
     int signal_number;
     int sig;
-    int hidden_echo;
     pid_t signal_pgrp;
 
     signal_number = 0;
@@ -724,10 +642,10 @@ ssize_t pty_master_write(int fd, const void *buf, size_t count) {
             if (sig) {
                 signal_number = sig;
                 signal_pgrp = pty->pgrp;
-                if (!(pty->termios.c_lflag & NOFLSH)) {
+                if (!(pty->termios.c_lflag & NOFLSH))
                     pty->master_tail = pty->master_head;
-                    pty->pending_key_echo = 0;
-                }
+                if (pty->termios.c_lflag & ECHO)
+                    pty_echo_input(pty, c);
                 continue;
             }
         }
@@ -747,15 +665,14 @@ ssize_t pty_master_write(int fd, const void *buf, size_t count) {
             continue;
         }
         
-        hidden_echo = ((pty->termios.c_lflag & ECHO) ||
-                      (c == '\n' && (pty->termios.c_lflag & ECHONL))) &&
-                      pty_echo_key_input(pty, c);
-        slot = pty->master_tail % pty->master_capacity;
-        pty->master_buf[slot] = c;
-        pty_set_echo_hidden(pty->master_buf, pty->master_capacity, slot,
-                            hidden_echo);
+        pty->master_buf[pty->master_tail % pty->master_capacity] = c;
         pty->master_tail++;
         pty->master_sequence++;
+        if ((pty->termios.c_lflag & ICANON) &&
+            pty_cc_matches(pty, VEOF, c)) continue;
+        if ((pty->termios.c_lflag & ECHO) ||
+            (c == '\n' && (pty->termios.c_lflag & ECHONL)))
+            pty_echo_input(pty, c);
     }
     released = pty_detach_empty_buffer(&pty->master_buf,
                                        &pty->master_capacity,
@@ -950,12 +867,10 @@ int pty_ioctl(int fd, unsigned long request, void *arg) {
         case TCSETSF:
             if (arg && memcmp(&pty->termios, arg,
                               sizeof(struct termios)) != 0) {
-                if (request != TCSETSF) pty_flush_key_echo(pty);
                 memcpy(&pty->termios, arg, sizeof(struct termios));
                 changed = 1;
             }
             if (request == TCSETSF && arg) {
-                pty->pending_key_echo = 0;
                 pty->master_head = pty->master_tail;
                 released_master = pty_detach_empty_buffer(
                     &pty->master_buf, &pty->master_capacity,
@@ -1047,7 +962,6 @@ int pty_ioctl(int fd, unsigned long request, void *arg) {
                 return -22;
             }
             if (queue == TCIFLUSH || queue == TCIOFLUSH) {
-                pty->pending_key_echo = 0;
                 pty->master_head = pty->master_tail;
                 released_master = pty_detach_empty_buffer(
                     &pty->master_buf, &pty->master_capacity,
