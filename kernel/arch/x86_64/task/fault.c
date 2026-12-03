@@ -48,6 +48,7 @@ int task_handle_file_page_fault(task_t *task, uint64_t fault_addr) {
     int cached_page;
     int match;
     int share_page;
+    int shared_file;
     int memory_allowed;
     int i;
     uint8_t pinned;
@@ -87,6 +88,11 @@ int task_handle_file_page_fault(task_t *task, uint64_t fault_addr) {
     inode = 0;
     cached_page = 0;
     map_flags = task->vm->file_maps[match].flags;
+    node = task->vm->file_maps[match].node;
+    shared_file = VFS_GET_TYPE(node->flags) == VFS_FILE &&
+                  (task->vm->file_maps[match].map_flags &
+                   (TASK_VMA_SHARED | TASK_VMA_FILE | TASK_VMA_DEVICE)) ==
+                  (TASK_VMA_SHARED | TASK_VMA_FILE);
     read_start = page;
     read_end = page + PAGE_SIZE;
     if (read_start < task->vm->file_maps[match].vaddr) read_start = task->vm->file_maps[match].vaddr;
@@ -96,13 +102,16 @@ int task_handle_file_page_fault(task_t *task, uint64_t fault_addr) {
     if (read_end > read_start) {
         read_off = task->vm->file_maps[match].offset + (read_start - task->vm->file_maps[match].vaddr);
         read_len = read_end - read_start;
-        node = task->vm->file_maps[match].node;
         share_page = read_start == page && read_len == PAGE_SIZE &&
                      !(read_off & (PAGE_SIZE - 1)) &&
                      !(map_flags & VMM_PTE_WRITE) &&
                      (task->vm->file_maps[match].map_flags & TASK_VMA_CLEAN) &&
                      !(task->vm->file_maps[match].map_flags & TASK_VMA_SHARED);
-        if (share_page) {
+        if (shared_file) {
+            read_len = PAGE_SIZE;
+            phys = pfa_shared_file_page(node, read_off, 0);
+            cached_page = phys != 0;
+        } else if (share_page) {
             backing = overlay_get_backing_node(node);
             if (!backing) backing = node;
             share_page = read_off < backing->length &&
@@ -133,8 +142,14 @@ int task_handle_file_page_fault(task_t *task, uint64_t fault_addr) {
                 task->kernel_cpu_pinned = pinned;
                 return 0;
             }
-            if (share_page && read_actual == PAGE_SIZE) {
-                published = pfa_file_page(inode, read_off, phys);
+            if (shared_file || (share_page && read_actual == PAGE_SIZE)) {
+                published = shared_file ? pfa_shared_file_page(node, read_off, phys) :
+                            pfa_file_page(inode, read_off, phys);
+                if (shared_file && !published) {
+                    pfa_free(phys);
+                    task->kernel_cpu_pinned = pinned;
+                    return 0;
+                }
                 if (published && published != phys) {
                     pfa_free(phys);
                     phys = published;

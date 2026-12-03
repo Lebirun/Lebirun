@@ -177,15 +177,20 @@ static void release_user_leaf_range(uint64_t base, uint64_t end) {
     uint64_t flags;
     int count;
     int i;
+    int shared;
 
     count = 0;
+    shared = 0;
     for (page_addr = base; page_addr < end; page_addr += 0x1000) {
         phys = vmm_unmap_page_in_pml4_flags(current_task->pml4_phys,
                                            page_addr, &flags);
         if (phys) {
             if (current_task->vm->user_pages_count)
                 current_task->vm->user_pages_count--;
-            if (!(flags & VMM_PTE_NOFREE)) batch[count++] = phys;
+            if (!(flags & VMM_PTE_NOFREE)) {
+                if (flags & VMM_PTE_SHARED) shared = 1;
+                batch[count++] = phys;
+            }
         }
         if (count == 64 || (count && page_addr + 0x1000 >= end)) {
             vmm_user_tlb_sync(current_task->pml4_phys);
@@ -193,6 +198,7 @@ static void release_user_leaf_range(uint64_t base, uint64_t end) {
             count = 0;
         }
     }
+    if (shared) pfa_collect_file_pages();
     vmm_prune_user_range(current_task->pml4_phys, base, end - base);
 }
 
@@ -361,8 +367,10 @@ static int64_t sys_mmap2(void *addr, size_t length, int prot, int flags, int fd,
             return -EACCES;
     }
 
-    size = (length + 0xFFF) & ~0xFFFu;
+    size = align_up_u64(length, PAGE_SIZE);
 
+    if (tfd && (uint64_t)pgoffset > (UINT64_MAX - size) / PAGE_SIZE)
+        return -EOVERFLOW;
     if (size == 0 || size < length) return -EINVAL;
     if (!task_memory_allows(current_task, size)) return -ENOMEM;
 
@@ -518,8 +526,8 @@ static int sys_mprotect(void *addr, size_t length, int prot) {
     if ((prot & (PROT_WRITE | PROT_EXEC)) ==
         (PROT_WRITE | PROT_EXEC)) return -EACCES;
     if (length == 0) return 0;
-    size = (length + 0xFFFu) & ~0xFFFu;
-    if (size < length || base >= KERNEL_VMA || base + size < base ||
+    size = align_up_u64(length, PAGE_SIZE);
+    if (!size || size < length || base >= KERNEL_VMA || base + size < base ||
             base + size > KERNEL_VMA) return -EINVAL;
     end = base + size;
     for (i = 0; i < current_task->vm->file_map_count; i++) {
@@ -839,6 +847,7 @@ static int sync_user_range(void *addr, size_t length, int flags,
     uint64_t written;
     uint8_t *buffer;
     int i;
+    int writable;
 
     if (!current_task) return -ESRCH;
     if (flags & ~(MS_ASYNC | MS_INVALIDATE | MS_SYNC)) return -EINVAL;
@@ -863,8 +872,10 @@ static int sync_user_range(void *addr, size_t length, int flags,
         finish = end < area_end ? end : area_end;
         if (finish > area_start + current_task->vm->file_maps[i].filesz)
             finish = area_start + current_task->vm->file_maps[i].filesz;
+        writable = (current_task->vm->file_maps[i].map_flags &
+                    TASK_VMA_MAYWRITE) != 0;
         position = start;
-        while (position < finish) {
+        while (writable && position < finish) {
             chunk = finish - position;
             if (chunk > PAGE_SIZE) chunk = PAGE_SIZE;
             if (!vmm_get_phys_in_pml4(current_task->pml4_phys, position)) {
@@ -887,7 +898,7 @@ static int sync_user_range(void *addr, size_t length, int flags,
             }
             position += chunk;
         }
-        if ((flags & MS_SYNC) &&
+        if (writable && (flags & MS_SYNC) &&
             vfs_sync_node(current_task->vm->file_maps[i].node, 0) != 0) {
             slab_page_free(buffer, PAGE_SIZE);
             return -EIO;

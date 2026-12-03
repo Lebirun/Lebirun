@@ -607,10 +607,7 @@ static int __attribute__((optimize("Oz"))) sys_write_impl(
     if (is_epoll_special_fd(fd))
         return event_descriptor_write(fd, buf, len);
 
-    tfd = NULL;
-    if (current_task && current_task->fds && fd >= 0 && fd < current_task->fds_capacity && current_task->fds[fd].in_use) {
-        tfd = &current_task->fds[fd];
-    }
+    tfd = task_fd_get(current_task, fd);
     console_output = syscall_core_fd_is_console_output(fd, tfd);
 
     if (console_output) {
@@ -791,17 +788,24 @@ static int __attribute__((optimize("Oz"))) sys_write_impl(
                 if (chunk > work_size) chunk = work_size;
                 if (copy_from_user(kbuf, (const void *)(buf_addr + total), chunk) < 0) {
                     if (heap_buf) sys_rw_free(kbuf, work_size);
-                    if (total > 0) return (int)total;
+                    if (total > 0) {
+                        task_fd_position_add(tfd, total);
+                        return (int)total;
+                    }
                     return -EFAULT;
                 }
                 bytes = vfs_write(node, task_fd_position_get(tfd) + total, chunk, kbuf);
                 if ((int64_t)bytes < 0 && (int64_t)bytes >= -4095) {
                     if (heap_buf) sys_rw_free(kbuf, work_size);
+                    if (total) task_fd_position_add(tfd, total);
                     return total ? (int)total : (int)(int64_t)bytes;
                 }
                 if (bytes == 0) {
                     if (heap_buf) sys_rw_free(kbuf, work_size);
-                    if (total > 0) return (int)total;
+                    if (total > 0) {
+                        task_fd_position_add(tfd, total);
+                        return (int)total;
+                    }
                     return -EIO;
                 }
                 total += bytes;
@@ -823,9 +827,11 @@ static int __attribute__((optimize("Oz"))) sys_write_impl(
 }
 
 int syscall_fd_write(int fd, const char *buf, uint64_t len) {
+    task_fd_io_t io __attribute__((cleanup(task_fd_io_end))) = {0};
     task_fd_t *descriptor;
     int result;
 
+    task_fd_io_begin(&io, task_fd_get(current_task, fd), NULL);
     result = sys_write_impl(fd, buf, len > 0x7FFFF000 ? 0x7FFFF000 : (int)len);
     if (!current_task) return result;
     current_task->write_calls++;
@@ -858,6 +864,7 @@ static int __attribute__((optimize("Oz"))) sys_read_impl(
     uint64_t pipe_flags;
     uint64_t generation;
     int pty_endpoint;
+    pty_read_wait_t pty_wait;
     int to_copy;
     uint8_t kernel_stage;
 
@@ -870,10 +877,8 @@ static int __attribute__((optimize("Oz"))) sys_read_impl(
     if (is_epoll_special_fd(fd))
         return event_descriptor_read(fd, buf, len);
 
-    tfd = NULL;
-    if (current_task && current_task->fds && fd >= 0 &&
-        fd < current_task->fds_capacity && current_task->fds[fd].in_use) {
-        tfd = &current_task->fds[fd];
+    tfd = task_fd_get(current_task, fd);
+    if (tfd) {
         pty_endpoint = FD_TYPE_IS_PTY(tfd->type) ?
             pty_task_endpoint(fd) : -1;
         if (pty_endpoint >= 0) {
@@ -886,6 +891,8 @@ static int __attribute__((optimize("Oz"))) sys_read_impl(
                 current_task->kernel_stage = kernel_stage;
                 return -EFAULT;
             }
+            memset(&pty_wait, 0, sizeof(pty_wait));
+            pty_wait.wait_ticks = UINT64_MAX;
             for (;;) {
                 generation = descriptor_ready_generation();
                 if (tfd->type == FD_TYPE_PTY_MASTER)
@@ -893,7 +900,9 @@ static int __attribute__((optimize("Oz"))) sys_read_impl(
                                                   (size_t)to_read);
                 else
                     result = (int)pty_slave_read(pty_endpoint, stack_buf,
-                                                 (size_t)to_read);
+                                                 (size_t)to_read,
+                                                 tfd->flags & VFS_O_NONBLOCK ?
+                                                 NULL : &pty_wait);
                 if (result != -EAGAIN) {
                     if (result > 0 &&
                         copy_to_user((void *)(uintptr_t)buf_addr, stack_buf,
@@ -912,7 +921,8 @@ static int __attribute__((optimize("Oz"))) sys_read_impl(
                     current_task->kernel_stage = kernel_stage;
                     return -EINTR;
                 }
-                descriptor_ready_wait(generation, UINT64_MAX);
+                descriptor_ready_wait_owned_keys(generation, pty_wait.wait_ticks,
+                                                 NULL, 0);
                 if (syscall_core_interrupted()) {
                     current_task->kernel_stage = kernel_stage;
                     return -EINTR;
@@ -1045,7 +1055,7 @@ pipe_wait:
         }
         if (tfd->type == FD_TYPE_FILE && tfd->node) {
             node = (vfs_node_t *)tfd->node;
-            if (task_fd_position_is_eof(tfd)) {
+            if (node->length == 0 && task_fd_position_is_eof(tfd)) {
                 if (heap_buf) sys_rw_free(kbuf, work_size);
                 return 0;
             }
@@ -1077,7 +1087,10 @@ pipe_wait:
                 if (bytes == 0) break;
                 if (copy_to_user((void *)(buf_addr + total), kbuf, bytes) < 0) {
                     if (heap_buf) sys_rw_free(kbuf, work_size);
-                    if (total > 0) return (int)total;
+                    if (total > 0) {
+                        task_fd_position_add(tfd, total);
+                        return (int)total;
+                    }
                     return -EFAULT;
                 }
                 total += bytes;
@@ -1424,9 +1437,11 @@ canonical_ready:
 }
 
 int syscall_fd_read(int fd, char *buf, uint64_t len) {
+    task_fd_io_t io __attribute__((cleanup(task_fd_io_end))) = {0};
     task_fd_t *descriptor;
     int result;
 
+    task_fd_io_begin(&io, task_fd_get(current_task, fd), NULL);
     result = sys_read_impl(fd, buf, len > 0x7FFFF000 ? 0x7FFFF000 : (int)len);
     if (!current_task) return result;
     current_task->read_calls++;
@@ -1539,6 +1554,7 @@ struct iovec {
 };
 
 static int sys_writev(int fd, const char *iov_ptr, int iovcnt) {
+    task_fd_io_t io __attribute__((cleanup(task_fd_io_end))) = {0};
     uint64_t iov_addr;
     uint64_t iov_end;
     struct iovec iov;
@@ -1557,6 +1573,7 @@ static int sys_writev(int fd, const char *iov_ptr, int iovcnt) {
     if (iov_end < iov_addr || iov_end >= KERNEL_VMA) return -EFAULT;
     if (!syscall_user_range_mapped(iov_addr, (uint64_t)iovcnt * sizeof(struct iovec), 1)) return -EFAULT;
 
+    task_fd_io_begin(&io, task_fd_get(current_task, fd), NULL);
     total = 0;
     
     for (i = 0; i < iovcnt; i++) {
@@ -1593,6 +1610,7 @@ static int sys_writev(int fd, const char *iov_ptr, int iovcnt) {
 }
 
 static int64_t sys_lseek(uint64_t fd_u, uint64_t off_u, uint64_t wh_u) {
+    task_fd_io_t io __attribute__((cleanup(task_fd_io_end))) = {0};
     int fd;
     int64_t offset;
     int whence;
@@ -1610,6 +1628,7 @@ static int64_t sys_lseek(uint64_t fd_u, uint64_t off_u, uint64_t wh_u) {
     tfd = &current_task->fds[fd];
     if (FD_TYPE_IS_PTY(tfd->type)) return -ESPIPE;
     if (tfd->type != FD_TYPE_FILE || !tfd->node) return -ESPIPE;
+    task_fd_io_begin(&io, tfd, NULL);
     node = (vfs_node_t *)tfd->node;
     if (whence == VFS_SEEK_SET) {
         if (offset < 0) return -EINVAL;

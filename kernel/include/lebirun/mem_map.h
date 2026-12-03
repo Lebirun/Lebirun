@@ -137,10 +137,14 @@ uint64_t pfa_get_total_ram_kb(void);
 void pfa_ref_inc(uint64_t phys_addr);
 int pfa_ref_share(uint64_t phys_addr);
 uint64_t pfa_file_page(uint64_t inode, uint64_t offset, uint64_t new_phys);
+struct vfs_node;
+uint64_t pfa_shared_file_page(struct vfs_node *node, uint64_t offset,
+                              uint64_t new_phys);
 uint64_t pfa_ref_dec(uint64_t phys_addr);
 uint64_t pfa_ref_get(uint64_t phys_addr);
 void pfa_cow_release64(uint64_t phys_addr);
 void pfa_ref_gc(void);
+void pfa_collect_file_pages(void);
 uint64_t pfa_ref_active_nodes(void);
 uint64_t pfa_ref_free_nodes(void);
 

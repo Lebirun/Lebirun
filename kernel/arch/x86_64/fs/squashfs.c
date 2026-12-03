@@ -1723,6 +1723,43 @@ static int squashfs_dir_read(squashfs_dir_stream_t *stream, void *out,
     return 0;
 }
 
+static vfs_node_t *squashfs_find_cached_dir(squashfs_vfs_node_t *snode,
+                                             const char *name, size_t length) {
+    const squashfs_dir_header_t *header;
+    const squashfs_dir_entry_t *entry;
+    const uint8_t *data;
+    uint64_t remaining;
+    uint64_t entry_length;
+    uint64_t reference;
+    uint64_t i;
+
+    remaining = snode->vfs.length - 3;
+    if (snode->dir_block_offset > snode->rd_cached_size ||
+        remaining > snode->rd_cached_size - snode->dir_block_offset)
+        return NULL;
+    data = snode->rd_cached_data + snode->dir_block_offset;
+    while (remaining >= sizeof(*header)) {
+        header = (const squashfs_dir_header_t *)data;
+        data += sizeof(*header);
+        remaining -= sizeof(*header);
+        for (i = 0; i <= header->count; i++) {
+            if (remaining < sizeof(*entry)) return NULL;
+            entry = (const squashfs_dir_entry_t *)data;
+            data += sizeof(*entry);
+            remaining -= sizeof(*entry);
+            entry_length = (uint64_t)entry->name_size + 1;
+            if (entry_length > remaining || entry_length > 256) return NULL;
+            if (entry_length == length && !memcmp(data, name, length)) {
+                reference = ((uint64_t)header->start_block << 16) | entry->offset;
+                return squashfs_create_vfs_node(reference, name);
+            }
+            data += entry_length;
+            remaining -= entry_length;
+        }
+    }
+    return NULL;
+}
+
 static vfs_node_t *squashfs_vfs_finddir_unlocked(vfs_node_t *node, const char *name) {
     squashfs_vfs_node_t *snode;
     squashfs_dir_stream_t stream;
@@ -1744,17 +1781,15 @@ static vfs_node_t *squashfs_vfs_finddir_unlocked(vfs_node_t *node, const char *n
         snode->start_block > squashfs_ctx.size - squashfs_ctx.directory_table_start)
         return NULL;
 
+    if (snode->rd_cached_data) {
+        result = squashfs_find_cached_dir(snode, name, name_len);
+        if (result) result->parent = node;
+        return result;
+    }
     memset(&stream, 0, sizeof(stream));
     stream.block = squashfs_ctx.directory_table_start + snode->start_block;
     stream.offset = snode->dir_block_offset;
     stream.remaining = snode->vfs.length - 3;
-    stream.data = snode->rd_cached_data;
-    if (stream.data) {
-        stream.size = snode->rd_cached_size;
-        if (stream.offset > stream.size ||
-            stream.remaining > stream.size - stream.offset) return NULL;
-    }
-
     result = NULL;
     while (stream.remaining) {
         if (squashfs_dir_read(&stream, &header, sizeof(header)) != 0) break;

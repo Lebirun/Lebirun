@@ -702,6 +702,14 @@ static int task_exec_with_args_common(
         return -KERR_ENOEXEC;
     }
 
+    if (task_fd_unshare(current_task) < 0) {
+        task_exec_abort_vm(current_task, old_vm);
+        vmm_free_pml4(new_pd);
+        task_free_owned_exec_args(argc, k_argv, envc, k_envp);
+        task_set_exec_state(current_task, 0);
+        return -KERR_ENOMEM;
+    }
+
     if (k_argv && k_argv[0]) {
         base = k_argv[0];
         for (i = 0; k_argv[0][i]; i++) {
@@ -743,7 +751,6 @@ static int task_exec_with_args_common(
     regs->err_code = 0;
     regs->rip = final_entry;
 
-    task_fd_unshare(current_task);
     task_fd_close_cloexec(current_task);
 
     {

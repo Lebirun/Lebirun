@@ -162,6 +162,7 @@ typedef struct task {
     uint32_t zero_reclaim_area;
     task_fd_t *fds;
     int fds_capacity;
+    int fd_epoch_tracking;
 
     uint64_t uid;
     uint64_t gid;
@@ -230,11 +231,12 @@ typedef struct task {
     uint64_t affinity64;
     uint64_t *affinity_dyn;
     int affinity_nwords;
+    int pi_boost;
     uint64_t vruntime;
     int preferred_cpu;
     int last_cpu;
     uint64_t ns_id;
-    int pi_boost;
+    uint64_t fd_reader_epoch;
     struct vfs_mnt_ns *mnt_ns;
     void *task_ext;
 } task_t;
@@ -452,6 +454,18 @@ void task_fd_reclaim_unused(task_t *task);
 void task_fd_free(task_t *task, int fd);
 task_fd_t *task_fd_get(task_t *task, int fd);
 uint64_t task_fd_table_id(task_t *task);
+typedef struct task_fd_io {
+    uint64_t first;
+    uint64_t second;
+    task_t *owner;
+    wait_queue_t waiters;
+    struct task_fd_io *next;
+    struct task_fd_io **prev;
+} task_fd_io_t;
+
+void task_fd_io_begin(task_fd_io_t *io, task_fd_t *first, task_fd_t *second);
+void task_fd_io_end(task_fd_io_t *io);
+
 void task_fd_position_share(task_fd_t *source, task_fd_t *copy);
 uint64_t task_fd_position_get(task_fd_t *fd);
 void task_fd_position_set(task_fd_t *fd, uint64_t value);

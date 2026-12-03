@@ -377,12 +377,12 @@ static int sys_clone3(uint64_t uargs_addr, uint64_t usize, uint64_t unused2,
                               (int *)(uintptr_t)args.child_tid : NULL);
 }
 
-#define PIDFD_BASE_FD 0x68000000
 #define PIDFD_CLOEXEC 0x80000
 #define PIDFD_NONBLOCK 0x800
 
 typedef struct {
     int in_use;
+    int exited;
     pid_t pid;
     pid_t owner_pid;
     int flags;
@@ -414,11 +414,13 @@ static int sys_pidfd_open(int pid, unsigned int flags) {
     if (!current_task) return -ESRCH;
     if (pid <= 0) return -EINVAL;
     mutex_lock(&pidfd_lock);
-    target = task_find((pid_t)pid);
+    target = task_find_retain((pid_t)pid);
     if (!target || target->state == TASK_DEAD) {
+        task_release_ref(target);
         mutex_unlock(&pidfd_lock);
         return -ESRCH;
     }
+    task_release_ref(target);
     idx = -1;
     for (i = 0; i < pidfd_capacity; i++) {
         if (!pidfds[i].in_use) {
@@ -427,7 +429,8 @@ static int sys_pidfd_open(int pid, unsigned int flags) {
         }
     }
     if (idx < 0) {
-        if (pidfd_grow() < 0) {
+        if (pidfd_capacity >= PIDFD_END_FD - PIDFD_BASE_FD ||
+            pidfd_grow() < 0) {
             mutex_unlock(&pidfd_lock);
             return -EMFILE;
         }
@@ -446,15 +449,16 @@ pid_t pidfd_lookup(int pidfd) {
     int idx;
     pid_t pid;
 
-    mutex_lock(&pidfd_lock);
+    if (pidfd < PIDFD_BASE_FD || pidfd >= PIDFD_END_FD) return -1;
     idx = pidfd - PIDFD_BASE_FD;
+    mutex_lock(&pidfd_lock);
     if (idx < 0 || idx >= pidfd_capacity || !pidfds ||
         !pidfds[idx].in_use || !current_task ||
         pidfds[idx].owner_pid != current_task->pid) {
         mutex_unlock(&pidfd_lock);
         return -1;
     }
-    pid = pidfds[idx].pid;
+    pid = pidfds[idx].exited ? -ESRCH : pidfds[idx].pid;
     mutex_unlock(&pidfd_lock);
     return pid;
 }
@@ -463,6 +467,7 @@ int pidfd_is_fd(int fd) {
     int idx;
     int found;
 
+    if (fd < PIDFD_BASE_FD || fd >= PIDFD_END_FD) return 0;
     found = 0;
     mutex_lock(&pidfd_lock);
     idx = fd - PIDFD_BASE_FD;
@@ -471,6 +476,49 @@ int pidfd_is_fd(int fd) {
         pidfds[idx].owner_pid == current_task->pid) found = 1;
     mutex_unlock(&pidfd_lock);
     return found;
+}
+
+int pidfd_poll_events(int fd) {
+    task_t *target;
+    int index;
+    int events;
+
+    if (fd < PIDFD_BASE_FD || fd >= PIDFD_END_FD) return -EBADF;
+    index = fd - PIDFD_BASE_FD;
+    events = -EBADF;
+    mutex_lock(&pidfd_lock);
+    if (index < pidfd_capacity && pidfds[index].in_use && current_task &&
+        pidfds[index].owner_pid == current_task->pid) {
+        if (!pidfds[index].exited) {
+            target = task_find_retain(pidfds[index].pid);
+            if (!target || target->state == TASK_DEAD) pidfds[index].exited = 1;
+            task_release_ref(target);
+        }
+        events = pidfds[index].exited ? 0x001 : 0;
+    }
+    mutex_unlock(&pidfd_lock);
+    return events;
+}
+
+void pidfd_notify_exit(pid_t pid) {
+    int i;
+    int changed;
+
+    changed = 0;
+    mutex_lock(&pidfd_lock);
+    for (i = 0; i < pidfd_capacity; i++) {
+        if (!pidfds[i].in_use || pidfds[i].pid != pid || pidfds[i].exited)
+            continue;
+        pidfds[i].exited = 1;
+        changed = 1;
+    }
+    mutex_unlock(&pidfd_lock);
+    if (changed) descriptor_ready_notify();
+}
+
+void pidfd_wake_waiters(void) {
+    if (__atomic_load_n(&pidfd_capacity, __ATOMIC_RELAXED))
+        descriptor_ready_notify_irq();
 }
 
 int pidfd_close_fd(int fd) {
@@ -500,6 +548,8 @@ int pidfd_close_fd(int fd) {
         pidfd_capacity = 0;
     }
     mutex_unlock(&pidfd_lock);
+    epoll_forget_special_fd(current_task->pid, fd);
+    descriptor_ready_notify();
     return 0;
 }
 
@@ -528,14 +578,21 @@ void pidfd_close_range(unsigned int first, unsigned int last, int cloexec) {
 
 void pidfd_close_cloexec(pid_t pid) {
     int i;
+    int close;
 
+    if (!current_task || current_task->pid != pid) return;
     mutex_lock(&pidfd_lock);
-    for (i = 0; i < pidfd_capacity; i++) {
-        if (!pidfds[i].in_use || pidfds[i].owner_pid != pid ||
-            !(pidfds[i].flags & PIDFD_CLOEXEC)) continue;
-        memset(&pidfds[i], 0, sizeof(pidfd_entry_t));
-    }
+    i = pidfd_capacity;
     mutex_unlock(&pidfd_lock);
+    while (i > 0) {
+        i--;
+        mutex_lock(&pidfd_lock);
+        close = i < pidfd_capacity && pidfds[i].in_use &&
+                pidfds[i].owner_pid == pid &&
+                (pidfds[i].flags & PIDFD_CLOEXEC);
+        mutex_unlock(&pidfd_lock);
+        if (close) pidfd_close_fd(PIDFD_BASE_FD + i);
+    }
 }
 
 void pidfd_close_task(pid_t pid) {
@@ -545,8 +602,7 @@ void pidfd_close_task(pid_t pid) {
     mutex_lock(&pidfd_lock);
     any = 0;
     for (i = 0; i < pidfd_capacity; i++) {
-        if (pidfds[i].in_use && (pidfds[i].owner_pid == pid ||
-                                 pidfds[i].pid == pid))
+        if (pidfds[i].in_use && pidfds[i].owner_pid == pid)
             memset(&pidfds[i], 0, sizeof(pidfd_entry_t));
         if (pidfds[i].in_use) any = 1;
     }
@@ -566,6 +622,7 @@ static int sys_pidfd_send_signal(int pidfd, int sig, const void *info,
     if (info) return -EINVAL;
     if (sig < 0 || sig >= 65) return -EINVAL;
     pid = pidfd_lookup(pidfd);
+    if (pid == -ESRCH) return -ESRCH;
     if (pid < 0) return -EBADF;
     return sys_kill_impl((int)pid, (const char *)(uintptr_t)(uint64_t)sig, 0);
 }

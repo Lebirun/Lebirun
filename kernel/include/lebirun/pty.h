@@ -23,7 +23,13 @@ int pty_retain_endpoint(int fd);
 
 ssize_t pty_master_read(int fd, void *buf, size_t count);
 ssize_t pty_master_write(int fd, const void *buf, size_t count);
-ssize_t pty_slave_read(int fd, void *buf, size_t count);
+typedef struct {
+    uint64_t deadline;
+    uint64_t input_sequence;
+    uint64_t wait_ticks;
+} pty_read_wait_t;
+
+ssize_t pty_slave_read(int fd, void *buf, size_t count, pty_read_wait_t *wait);
 ssize_t pty_slave_write(int fd, const void *buf, size_t count);
 int pty_ioctl(int fd, unsigned long request, void *arg);
 

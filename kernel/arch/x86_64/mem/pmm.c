@@ -3,6 +3,7 @@
 #include <lebirun/smp.h>
 #include <lebirun/pit.h>
 #include <lebirun/vring.h>
+#include <lebirun/vfs.h>
 #include <string.h>
 
 extern uint64_t total_pages_managed;
@@ -1137,7 +1138,8 @@ static void file_page_resize(int grow) {
     kfree(old);
 }
 
-uint64_t pfa_file_page(uint64_t inode, uint64_t offset, uint64_t new_phys) {
+static uint64_t pfa_file_page_get(uint64_t inode, uint64_t offset,
+                                  uint64_t new_phys, vfs_node_t *node) {
     file_page_t *fresh;
     file_page_t **link;
     refht_node_t *ref;
@@ -1152,10 +1154,15 @@ uint64_t pfa_file_page(uint64_t inode, uint64_t offset, uint64_t new_phys) {
         refht_resize(1);
         refht_lock_acquire(&flags);
         fresh = file_page_retired;
-        if (fresh) file_page_retired = fresh->file_next;
+        if (fresh && (fresh->offset & 1)) fresh = NULL;
+        if (fresh)
+            __atomic_store_n(&file_page_retired, fresh->file_next,
+                             __ATOMIC_RELEASE);
         refht_lock_release(flags);
         if (!fresh) fresh = kmalloc(sizeof(*fresh));
         ref = refht_alloc_node();
+        if (fresh && ref && node) vfs_open(node, 0);
+        else node = NULL;
     }
     result = 0;
     refht_lock_acquire(&flags);
@@ -1185,38 +1192,63 @@ uint64_t pfa_file_page(uint64_t inode, uint64_t offset, uint64_t new_phys) {
             fresh = NULL;
             file_page_count++;
             result = new_phys;
+            node = NULL;
         }
     }
     refht_lock_release(flags);
+    if (new_phys && node) vfs_close(node);
     if (fresh) kfree(fresh);
     if (ref) kfree(ref);
     return result;
 }
 
+uint64_t pfa_file_page(uint64_t inode, uint64_t offset, uint64_t new_phys) {
+    return pfa_file_page_get(inode, offset, new_phys, NULL);
+}
+
+uint64_t pfa_shared_file_page(vfs_node_t *node, uint64_t offset,
+                              uint64_t new_phys) {
+    if (!node || (offset & (PAGE_SIZE - 1))) return 0;
+    return pfa_file_page_get((uint64_t)(uintptr_t)node, offset | 1,
+                             new_phys, node);
+}
+
+void pfa_collect_file_pages(void) {
+    file_page_t *pages;
+    file_page_t *page;
+    uint64_t eflags;
+
+    if (!__atomic_load_n(&file_page_retired, __ATOMIC_ACQUIRE)) return;
+    refht_lock_acquire(&eflags);
+    pages = file_page_retired;
+    __atomic_store_n(&file_page_retired, NULL, __ATOMIC_RELEASE);
+    refht_lock_release(eflags);
+    if (!pages) return;
+    while ((page = pages)) {
+        pages = page->file_next;
+        if (page->offset & 1)
+            vfs_close((vfs_node_t *)(uintptr_t)page->inode);
+        kfree(page);
+    }
+    file_page_resize(0);
+}
+
 void pfa_ref_gc(void) {
     refht_node_t *list;
     refht_node_t *next;
-    file_page_t *pages;
-    file_page_t *page;
     uint64_t eflags;
 
     refht_lock_acquire(&eflags);
     list = refht_deferred_free;
     refht_deferred_free = NULL;
     refht_deferred_free_count = 0;
-    pages = file_page_retired;
-    file_page_retired = NULL;
     refht_lock_release(eflags);
     while (list) {
         next = list->next;
         kfree(list);
         list = next;
     }
-    while (pages) {
-        page = pages;
-        pages = page->file_next;
-        kfree(page);
-    }
+    pfa_collect_file_pages();
     file_page_resize(0);
     refht_resize(0);
 }
@@ -1314,7 +1346,7 @@ static uint64_t refht_release(uint64_t phys_addr, int cow, int *free_page) {
         *cached = page->phys_next;
         *file_page_link(page->inode, page->offset) = page->file_next;
         page->file_next = file_page_retired;
-        file_page_retired = page;
+        __atomic_store_n(&file_page_retired, page, __ATOMIC_RELEASE);
         file_page_count--;
         if (free_page) *free_page = 1;
         remove = 1;

@@ -2067,6 +2067,7 @@ static int sys_seccomp(int op, int flags, const void *prog) {
 
 static int splice_copy(int fd_in, int64_t *off_in, int fd_out,
                        int64_t *off_out, size_t len, int advance_in) {
+    task_fd_io_t io __attribute__((cleanup(task_fd_io_end))) = {0};
     task_fd_t *a;
     task_fd_t *b;
     vfs_node_t *na;
@@ -2097,6 +2098,8 @@ static int splice_copy(int fd_in, int64_t *off_in, int fd_out,
     if (VFS_GET_TYPE(na->flags) == VFS_DIRECTORY ||
         VFS_GET_TYPE(nb->flags) == VFS_DIRECTORY) return -EISDIR;
     if (vfs_get_mount_flags_for_node(nb) & VFS_MS_RDONLY) return -EROFS;
+    task_fd_io_begin(&io, advance_in && !off_in ? a : NULL,
+                     off_out ? NULL : b);
     in_pos = task_fd_position_get(a);
     if (off_in) {
         if (copy_from_user(&off, off_in, sizeof(off)) < 0) return -EFAULT;

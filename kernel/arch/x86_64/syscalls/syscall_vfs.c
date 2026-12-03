@@ -527,8 +527,8 @@ static int sys_close_range(unsigned int first, const char *last_ptr,
     if (first > last) return -EINVAL;
     locked = task_fd_lock(current_task);
     socket_close_range(first, last, (flags & 4u) != 0);
-    task_fd_unlock(locked);
     event_descriptors_close_range(first, last, (flags & 4u) != 0);
+    task_fd_unlock(locked);
     if (first >= (unsigned int)current_task->fds_capacity) return 0;
     if (last >= (unsigned int)current_task->fds_capacity)
         last = (unsigned int)current_task->fds_capacity - 1;

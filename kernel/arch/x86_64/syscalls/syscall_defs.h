@@ -589,7 +589,11 @@ extern int tty_count;
 
 void syscall_table_set(int number, void *handler);
 void *syscall_table_get(int number);
+#define PIDFD_BASE_FD 0x68000000
+#define PIDFD_END_FD 0x70000000
+
 int pidfd_is_fd(int fd);
+int pidfd_poll_events(int fd);
 int pidfd_close_fd(int fd);
 void pidfd_close_range(unsigned int first, unsigned int last, int cloexec);
 void pidfd_close_cloexec(pid_t pid);

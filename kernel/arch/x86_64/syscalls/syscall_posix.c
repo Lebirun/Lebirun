@@ -866,6 +866,7 @@ done:
 }
 
 static int64_t sys_lseek_new(int fd, const char *offset_ptr, int whence) {
+    task_fd_io_t io __attribute__((cleanup(task_fd_io_end))) = {0};
     int64_t offset;
     int64_t base;
     int64_t new_offset;
@@ -881,6 +882,7 @@ static int64_t sys_lseek_new(int fd, const char *offset_ptr, int whence) {
     if (tfd->type == FD_TYPE_STDIN || tfd->type == FD_TYPE_STDOUT || tfd->type == FD_TYPE_STDERR) return -ESPIPE;
     if (tfd->type != FD_TYPE_FILE || !tfd->node) return -EBADF;
 
+    task_fd_io_begin(&io, tfd, NULL);
     node = (vfs_node_t *)tfd->node;
 
     offset = (int64_t)(intptr_t)offset_ptr;
@@ -1809,6 +1811,7 @@ struct linux_dirent {
 };
 
 static int sys_getdents(int fd, const char *dirp_ptr, int count) {
+    task_fd_io_t io __attribute__((cleanup(task_fd_io_end))) = {0};
     uint64_t dirp_addr;
     uint8_t *buf;
     int written;
@@ -1839,6 +1842,7 @@ static int sys_getdents(int fd, const char *dirp_ptr, int count) {
 
     buf = (uint8_t *)dirp_addr;
     written = 0;
+    task_fd_io_begin(&io, tfd, NULL);
     dir_offset = task_fd_position_get(tfd);
     memset(&local_copy, 0, sizeof(local_copy));
 
@@ -2207,6 +2211,7 @@ static int sys_pwrite64(int fd, const void *buf, size_t count, long long offset)
 static int sys_copy_file_range(int fd_in, uint64_t off_in_ptr, int fd_out,
                                uint64_t off_out_ptr, uint64_t length,
                                unsigned int flags) {
+    task_fd_io_t io __attribute__((cleanup(task_fd_io_end))) = {0};
     task_fd_t *input_fd;
     task_fd_t *output_fd;
     vfs_node_t *input_node;
@@ -2260,6 +2265,8 @@ static int sys_copy_file_range(int fd_in, uint64_t off_in_ptr, int fd_out,
     if (error < 0) return error;
     if (length == 0) return 0;
 
+    task_fd_io_begin(&io, off_in_ptr ? NULL : input_fd,
+                     off_out_ptr ? NULL : output_fd);
     if (off_in_ptr != 0) {
         if (!posix_user_range_mapped(off_in_ptr,
                                      sizeof(input_offset_value)))
@@ -2406,6 +2413,7 @@ struct iovec {
 };
 
 static int sys_readv(int fd, const struct iovec *iov, int iovcnt) {
+    task_fd_io_t io __attribute__((cleanup(task_fd_io_end))) = {0};
     uint64_t iov_addr;
     uint64_t iov_len;
     uint64_t base;
@@ -2425,6 +2433,7 @@ static int sys_readv(int fd, const struct iovec *iov, int iovcnt) {
     if (iov_addr + iov_len < iov_addr || iov_addr + iov_len >= KERNEL_VMA) return -EFAULT;
     if (!posix_user_range_mapped(iov_addr, iov_len)) return -EFAULT;
 
+    task_fd_io_begin(&io, task_fd_get(current_task, fd), NULL);
     total = 0;
     for (i = 0; i < iovcnt; i++) {
         if (copy_from_user(&local_iov,
@@ -2466,6 +2475,7 @@ struct linux_dirent64 {
 };
 
 static int sys_getdents64(int fd, void *dirp, unsigned int count) {
+    task_fd_io_t io __attribute__((cleanup(task_fd_io_end))) = {0};
     uint64_t dirp_addr;
     uint8_t *buf;
     int written;
@@ -2496,6 +2506,7 @@ static int sys_getdents64(int fd, void *dirp, unsigned int count) {
 
     buf = (uint8_t *)dirp;
     written = 0;
+    task_fd_io_begin(&io, tfd, NULL);
     dir_offset = task_fd_position_get(tfd);
     memset(&local_copy, 0, sizeof(local_copy));
     
@@ -2652,6 +2663,7 @@ static int sys_statx(int dirfd, const char *path, int flags,
 
 static int sys_sendfile(int out_fd, int in_fd, int64_t *offset_ptr,
                         size_t count) {
+    task_fd_io_t io __attribute__((cleanup(task_fd_io_end))) = {0};
     task_fd_t *in_entry;
     task_fd_t *out_entry;
     vfs_node_t *in_node;
@@ -2690,6 +2702,7 @@ static int sys_sendfile(int out_fd, int in_fd, int64_t *offset_ptr,
     if (error < 0) return error;
     error = vfs_check_perm(out_node, VFS_PERM_WRITE);
     if (error < 0) return error;
+    task_fd_io_begin(&io, offset_ptr ? NULL : in_entry, out_entry);
     if (offset_ptr) {
         if (!posix_user_range_mapped((uint64_t)offset_ptr, sizeof(off_value)))
             return -EFAULT;

@@ -1,4 +1,5 @@
 #include <lebirun/pty.h>
+#include <lebirun/pit.h>
 #include <lebirun/tty.h>
 #include <lebirun/task.h>
 #include <lebirun/mutex.h>
@@ -36,6 +37,7 @@ static int pty_capacity = 0;
 static int pty_base_master = 200;
 static int pty_base_slave = 300;
 static mutex_t pty_lock;
+extern volatile uint64_t tick_count;
 
 static void init_default_termios(struct termios *t) {
     memset(t, 0, sizeof(*t));
@@ -494,7 +496,7 @@ static size_t pty_slave_readable(pty_t *pty, int *end_of_file) {
         }
         return 0;
     }
-    if (pty->termios.c_cc[VMIN] > 0 &&
+    if (!pty->termios.c_cc[VTIME] && pty->termios.c_cc[VMIN] > 0 &&
         available < pty->termios.c_cc[VMIN])
         return 0;
     return available;
@@ -698,7 +700,7 @@ ssize_t pty_master_write(int fd, const void *buf, size_t count) {
     return to_write;
 }
 
-ssize_t pty_slave_read(int fd, void *buf, size_t count) {
+ssize_t pty_slave_read(int fd, void *buf, size_t count, pty_read_wait_t *wait) {
     size_t available;
     uint8_t *dst;
     size_t read_count;
@@ -713,7 +715,10 @@ ssize_t pty_slave_read(int fd, void *buf, size_t count) {
     cc_t vtime;
     size_t required;
     int eof_delimiter;
+    uint64_t now;
+    uint64_t delay;
 
+    if (wait) wait->wait_ticks = UINT64_MAX;
     mutex_lock(&pty_lock);
     pty = get_pty_by_slave(fd);
     if (!pty) {
@@ -772,13 +777,28 @@ ssize_t pty_slave_read(int fd, void *buf, size_t count) {
         required = vmin;
         if (required > count) required = count;
 
-        if (available == 0) {
-            mutex_unlock(&pty_lock);
-            return vmin == 0 && vtime == 0 ? 0 : -11;
+        if (wait && vtime && available < (required ? required : 1)) {
+            if (!required || available) {
+                now = tick_count;
+                if (!wait->deadline ||
+                    (required && wait->input_sequence != pty->master_sequence)) {
+                    delay = ((uint64_t)vtime * pit_freq + 9) / 10;
+                    wait->deadline = now + (delay ? delay : 1);
+                    wait->input_sequence = pty->master_sequence;
+                }
+                if (now < wait->deadline) {
+                    wait->wait_ticks = wait->deadline - now;
+                    mutex_unlock(&pty_lock);
+                    return -11;
+                }
+                required = 0;
+            } else {
+                wait->deadline = 0;
+            }
         }
-        if (required > 0 && available < required) {
+        if (!available || (wait && available < required)) {
             mutex_unlock(&pty_lock);
-            return -11;
+            return !required && (wait || !vtime) ? 0 : -11;
         }
 
         to_read = (count < available) ? count : available;

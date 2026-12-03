@@ -1062,12 +1062,14 @@ void task_cpu_tick_stop(void) {
 
 void set_syscall_frame(registers_t *frame) {
     if (current_task) {
+        task_fd_read_enter(current_task);
         current_task->syscall_frame = frame;
     }
 }
 
 void clear_syscall_frame(void) {
     if (current_task) {
+        task_fd_read_leave(current_task);
         current_task->syscall_frame = NULL;
     }
 }

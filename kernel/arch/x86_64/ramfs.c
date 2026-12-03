@@ -34,6 +34,7 @@ typedef struct {
 typedef struct ramfs_pages {
     size_t count;
     size_t capacity;
+    size_t head;
     ramfs_page_t entries[];
 } ramfs_pages_t;
 
@@ -555,6 +556,35 @@ static ramfs_limits_t *ramfs_limits_for_mount(const char *device) {
     return lim;
 }
 
+static size_t ramfs_page_position(const ramfs_pages_t *pages, size_t slot) {
+    slot += pages->head;
+    return slot < pages->capacity ? slot : slot - pages->capacity;
+}
+
+static ramfs_pages_t *ramfs_resize_page_index(ramfs_pages_t *pages,
+                                              size_t capacity) {
+    ramfs_pages_t *next;
+    size_t bytes;
+    size_t i;
+
+    bytes = sizeof(*pages) + capacity * sizeof(*pages->entries);
+    if (!pages || !pages->head) {
+        next = krealloc(pages, bytes);
+        if (!next) return NULL;
+        if (!pages) next->count = 0;
+    } else {
+        next = kmalloc(bytes);
+        if (!next) return NULL;
+        next->count = pages->count;
+        for (i = 0; i < pages->count; i++)
+            next->entries[i] = pages->entries[ramfs_page_position(pages, i)];
+        kfree(pages);
+    }
+    next->head = 0;
+    next->capacity = capacity;
+    return next;
+}
+
 static size_t ramfs_page_slot(const ramfs_pages_t *pages, uint64_t index) {
     size_t lo;
     size_t hi;
@@ -564,7 +594,7 @@ static size_t ramfs_page_slot(const ramfs_pages_t *pages, uint64_t index) {
     hi = pages ? pages->count : 0;
     while (lo < hi) {
         mid = lo + (hi - lo) / 2;
-        if (pages->entries[mid].index < index) lo = mid + 1;
+        if (pages->entries[ramfs_page_position(pages, mid)].index < index) lo = mid + 1;
         else hi = mid;
     }
     return lo;
@@ -602,28 +632,36 @@ static void ramfs_drop_pages(ramfs_node_t *node, size_t first, size_t end) {
     ramfs_pages_t *pages;
     ramfs_pages_t *smaller;
     uint64_t bytes;
+    size_t removed;
     size_t i;
 
     if (first == end) return;
     pages = node->pages;
     for (i = first; i < end; i++)
-        pfa_free(pages->entries[i].phys);
-    bytes = (end - first) * PAGE_SIZE;
+        pfa_free(pages->entries[ramfs_page_position(pages, i)].phys);
+    removed = end - first;
+    bytes = removed * PAGE_SIZE;
     ramfs_stats.used_size -= bytes;
     ramfs_limits_sub(node->limits, bytes, 0);
-    memmove(pages->entries + first, pages->entries + end,
-            (pages->count - end) * sizeof(*pages->entries));
-    pages->count -= end - first;
-    if (!pages->count) {
+    if (removed == pages->count) {
         kfree(pages);
         node->pages = NULL;
-    } else if (pages->count <= pages->capacity / 4) {
-        smaller = krealloc(pages, sizeof(*pages) +
-                           pages->count * sizeof(*pages->entries));
-        if (smaller) {
-            smaller->capacity = smaller->count;
-            node->pages = smaller;
-        }
+        return;
+    }
+    if (first < pages->count - end) {
+        for (i = first; i > 0; i--)
+            pages->entries[ramfs_page_position(pages, i - 1 + removed)] =
+                pages->entries[ramfs_page_position(pages, i - 1)];
+        pages->head = ramfs_page_position(pages, removed);
+    } else {
+        for (i = end; i < pages->count; i++)
+            pages->entries[ramfs_page_position(pages, i - removed)] =
+                pages->entries[ramfs_page_position(pages, i)];
+    }
+    pages->count -= removed;
+    if (pages->count <= pages->capacity / 4) {
+        smaller = ramfs_resize_page_index(pages, pages->count);
+        if (smaller) node->pages = smaller;
     }
 }
 
@@ -656,8 +694,8 @@ static void ramfs_resize_locked(ramfs_node_t *node, uint64_t length) {
             offset = length % PAGE_SIZE;
             slot = ramfs_page_slot(pages, length / PAGE_SIZE);
             if (offset && slot < pages->count &&
-                pages->entries[slot].index == length / PAGE_SIZE) {
-                ramfs_zero_page_range(pages->entries[slot].phys, offset,
+                pages->entries[ramfs_page_position(pages, slot)].index == length / PAGE_SIZE) {
+                ramfs_zero_page_range(pages->entries[ramfs_page_position(pages, slot)].phys, offset,
                                       PAGE_SIZE - offset);
                 slot++;
             }
@@ -1307,6 +1345,8 @@ static int ramfs_prepare_pages(ramfs_node_t *node, uint64_t offset,
     size_t start;
     size_t src;
     size_t dst;
+    size_t i;
+    ramfs_page_t *entry;
 
     pages = node->pages;
     first = offset / PAGE_SIZE;
@@ -1342,20 +1382,27 @@ static int ramfs_prepare_pages(ramfs_node_t *node, uint64_t offset,
         capacity += capacity / 2;
         if (capacity > limit || capacity < count + missing)
             capacity = count + missing;
-        grown = krealloc(pages, sizeof(*pages) +
-                         capacity * sizeof(*pages->entries));
+        grown = ramfs_resize_page_index(pages, capacity);
         if (!grown) goto failed;
         pages = grown;
-        pages->capacity = capacity;
         node->pages = pages;
     }
     dst = src + missing;
-    memmove(pages->entries + dst, pages->entries + src,
-            (count - src) * sizeof(*pages->entries));
+    if (src < count - src) {
+        pages->head = ramfs_page_position(pages, pages->capacity - missing);
+        for (i = 0; i < src; i++)
+            pages->entries[ramfs_page_position(pages, i)] =
+                pages->entries[ramfs_page_position(pages, i + missing)];
+    } else {
+        for (i = count; i > src; i--)
+            pages->entries[ramfs_page_position(pages, i - 1 + missing)] =
+                pages->entries[ramfs_page_position(pages, i - 1)];
+    }
     for (index = last;; index--) {
-        dst--;
-        if (src > start && pages->entries[src - 1].index == index) {
-            pages->entries[dst] = pages->entries[--src];
+        entry = &pages->entries[ramfs_page_position(pages, --dst)];
+        if (src > start &&
+            pages->entries[ramfs_page_position(pages, src - 1)].index == index) {
+            *entry = pages->entries[ramfs_page_position(pages, --src)];
         } else {
             phys = pending;
             data = ramfs_map_page(phys, &flags);
@@ -1365,8 +1412,8 @@ static int ramfs_prepare_pages(ramfs_node_t *node, uint64_t offset,
             if (index == last && suffix)
                 ramfs_read_backing(node, end, data + suffix, PAGE_SIZE - suffix);
             ramfs_unmap_page(data, flags);
-            pages->entries[dst].index = index;
-            pages->entries[dst].phys = phys;
+            entry->index = index;
+            entry->phys = phys;
         }
         if (index == first) break;
     }
@@ -1408,7 +1455,7 @@ static void ramfs_read_data_locked(const ramfs_node_t *node, uint64_t offset,
     pages = node->pages;
     slot = ramfs_page_slot(pages, offset / PAGE_SIZE);
     while (size && pages && slot < pages->count) {
-        page = &pages->entries[slot];
+        page = &pages->entries[ramfs_page_position(pages, slot)];
         if (page->index == offset / PAGE_SIZE) {
             in_page = offset % PAGE_SIZE;
             chunk = PAGE_SIZE - in_page;
@@ -1452,7 +1499,7 @@ static int ramfs_write_data_locked(ramfs_node_t *node, uint64_t offset,
     dense_end = offset;
     if (offset < PAGE_SIZE && (node->data ||
         (needed < PAGE_SIZE && !node->backing_data &&
-         (!node->pages || node->pages->entries[0].index != 0)))) {
+         (!node->pages || node->pages->entries[node->pages->head].index != 0)))) {
         dense_end = needed < PAGE_SIZE ? needed : PAGE_SIZE;
     }
     grown = NULL;
@@ -1507,7 +1554,8 @@ static int ramfs_write_data_locked(ramfs_node_t *node, uint64_t offset,
         in_page = offset % PAGE_SIZE;
         chunk = PAGE_SIZE - in_page;
         if (chunk > needed - offset) chunk = needed - offset;
-        mapped = ramfs_map_page(node->pages->entries[slot++].phys, &flags);
+        mapped = ramfs_map_page(node->pages->entries[
+            ramfs_page_position(node->pages, slot++)].phys, &flags);
         memcpy(mapped + in_page, data, chunk);
         ramfs_unmap_page(mapped, flags);
         data += chunk;
@@ -2276,12 +2324,12 @@ int ramfs_zero_range(vfs_node_t *node, uint64_t offset, uint64_t length) {
     pages = rn->pages;
     slot = ramfs_page_slot(pages, offset / PAGE_SIZE);
     for (; pages && slot < pages->count; slot++) {
-        start = pages->entries[slot].index * PAGE_SIZE;
+        start = pages->entries[ramfs_page_position(pages, slot)].index * PAGE_SIZE;
         if (start >= end) break;
         from = offset > start ? offset - start : 0;
         to = end - start;
         if (to > PAGE_SIZE) to = PAGE_SIZE;
-        ramfs_zero_page_range(pages->entries[slot].phys, from, to - from);
+        ramfs_zero_page_range(pages->entries[ramfs_page_position(pages, slot)].phys, from, to - from);
     }
     rn->mtime = ramfs_get_time();
     node->mtime = rn->mtime;

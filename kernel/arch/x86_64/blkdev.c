@@ -2,6 +2,7 @@
 #include <lebirun/common.h>
 #include <lebirun/mem_map.h>
 #include <lebirun/mutex.h>
+#include <lebirun/smp.h>
 #include <limits.h>
 #include <string.h>
 #include <stdio.h>
@@ -17,6 +18,8 @@ typedef struct blkdev_write_range {
     uint64_t first;
     uint64_t last;
     struct blkdev_write_range *next;
+    struct blkdev_write_range *prev;
+    wait_queue_t waiters;
 } blkdev_write_range_t;
 
 static int BLKDEV_HOTPLUG blkdev_name_used(const char *name) {
@@ -62,9 +65,8 @@ int BLKDEV_HOTPLUG blkdev_register(blkdev_t *dev) {
                      'a' + n / 26 - 1, 'a' + n % 26);
     }
     spinlock_init(&dev->write_lock);
-    waitq_init(&dev->write_waiters);
     dev->writes = NULL;
-    dev->write_waiting = 0;
+    dev->write_tail = NULL;
     dev->refs = 1;
     id = (int)blkdev_next_id++;
     dev->id = (uint64_t)id;
@@ -186,59 +188,101 @@ static int blkdev_direct(const void *buf) {
     return va >= KERNEL_VMA && !(va & 3);
 }
 
-static int blkdev_write_claim(void *arg) {
-    blkdev_write_range_t *range;
+static int blkdev_write_claim(blkdev_write_range_t *range, task_t *waiter) {
+    blkdev_write_range_t *prev;
     blkdev_write_range_t *active;
     blkdev_t *dev;
     uint64_t flags;
+    int claimed;
 
-    range = arg;
     dev = range->dev;
     __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
     spin_lock(&dev->write_lock);
-    for (active = dev->writes; active; active = active->next)
-        if (range->first <= active->last && active->first <= range->last)
-            break;
-    if (!active) {
-        range->next = dev->writes;
-        dev->writes = range;
+    prev = dev->write_tail;
+    if (prev && prev->last < range->first) {
+        active = NULL;
+    } else {
+        prev = NULL;
+        active = dev->writes;
+        while (active && active->last < range->first) {
+            prev = active;
+            active = active->next;
+        }
+    }
+    claimed = !active || range->last < active->first;
+    if (claimed) {
+        range->next = active;
+        range->prev = prev;
+        if (prev) prev->next = range;
+        else dev->writes = range;
+        if (active) active->prev = range;
+        else dev->write_tail = range;
+    } else if (waiter) {
+        waitq_add(&active->waiters, waiter);
     }
     spin_unlock(&dev->write_lock);
     __asm__ volatile("pushq %0; popfq" :: "r"(flags) : "memory", "cc");
-    return active == NULL;
+    return claimed;
 }
 
 static void blkdev_write_begin(blkdev_write_range_t *range, blkdev_t *dev,
                                uint64_t lba, uint64_t sectors) {
+    extern int scheduler_initialized;
+    cpu_info_t *cpu;
+    task_t *task;
     uint64_t factor;
+    uint64_t flags;
+    int claimed;
+    int queued;
 
     factor = dev->block_size / BLKDEV_SECTOR_SIZE;
     range->dev = dev;
     range->first = lba / factor;
     range->last = (lba + (sectors - 1)) / factor;
-    if (blkdev_write_claim(range)) return;
-    __atomic_add_fetch(&dev->write_waiting, 1, __ATOMIC_RELAXED);
-    while (waitq_wait_cond(&dev->write_waiters, blkdev_write_claim, range,
-                           UINT64_MAX) != 1 && !blkdev_write_claim(range))
-        cpu_relax();
-    __atomic_sub_fetch(&dev->write_waiting, 1, __ATOMIC_RELAXED);
+    waitq_init(&range->waiters);
+    if (blkdev_write_claim(range, NULL)) return;
+    __asm__ volatile("pushfq; popq %0" : "=r"(flags));
+    cpu = smp_this_cpu();
+    task = current_task;
+    if (!scheduler_initialized || !smp_scheduling_enabled() || !task ||
+        (task->id == 0 && !task->is_user) || !(flags & (1ULL << 9)) ||
+        !cpu || cpu->scheduler_lock_depth) {
+        while (!blkdev_write_claim(range, NULL)) cpu_relax();
+        return;
+    }
+    for (;;) {
+        lock_scheduler();
+        claimed = blkdev_write_claim(range, task);
+        queued = task->state == TASK_BLOCKED;
+        unlock_scheduler();
+        if (claimed) return;
+        if (queued) {
+            schedule();
+            lock_scheduler();
+            if (task->waiting_queue) waitq_remove(task->waiting_queue, task);
+            unlock_scheduler();
+        } else {
+            cpu_relax();
+        }
+    }
 }
 
 static void blkdev_write_end(blkdev_write_range_t *range) {
-    blkdev_write_range_t **link;
     blkdev_t *dev;
     uint64_t flags;
+    int waiting;
 
     dev = range->dev;
     __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
     spin_lock(&dev->write_lock);
-    for (link = &dev->writes; *link != range; link = &(*link)->next) {}
-    *link = range->next;
+    if (range->prev) range->prev->next = range->next;
+    else dev->writes = range->next;
+    if (range->next) range->next->prev = range->prev;
+    else dev->write_tail = range->prev;
+    waiting = __atomic_load_n(&range->waiters.head, __ATOMIC_RELAXED) != NULL;
     spin_unlock(&dev->write_lock);
     __asm__ volatile("pushq %0; popfq" :: "r"(flags) : "memory", "cc");
-    if (smp_scheduling_enabled() &&
-        __atomic_load_n(&dev->write_waiting, __ATOMIC_RELAXED))
-        waitq_wake_all(&dev->write_waiters);
+    if (waiting) waitq_wake_all(&range->waiters);
 }
 
 static int blkdev_range_valid(blkdev_t *dev, uint64_t lba, uint64_t count) {

@@ -16,11 +16,11 @@ void task_clear_file_mappings(task_t *t) {
         return;
     }
     buffer = NULL;
-    if (t->pml4_phys) buffer = (uint8_t *)slab_page_alloc(PAGE_SIZE);
     for (i = 0; i < t->vm->file_map_count; i++) {
-        if (buffer && t->vm->file_maps[i].node &&
-            (t->vm->file_maps[i].map_flags & TASK_VMA_SHARED) &&
-            (t->vm->file_maps[i].map_flags & TASK_VMA_FILE)) {
+        if (t->pml4_phys && t->vm->file_maps[i].node &&
+            (t->vm->file_maps[i].map_flags &
+             (TASK_VMA_SHARED | TASK_VMA_FILE | TASK_VMA_MAYWRITE)) ==
+            (TASK_VMA_SHARED | TASK_VMA_FILE | TASK_VMA_MAYWRITE)) {
             position = t->vm->file_maps[i].vaddr;
             end = position + t->vm->file_maps[i].filesz;
             while (position < end) {
@@ -29,6 +29,10 @@ void task_clear_file_mappings(task_t *t) {
                 if (!vmm_get_phys_in_pml4(t->pml4_phys, position)) {
                     position += chunk;
                     continue;
+                }
+                if (!buffer) {
+                    buffer = (uint8_t *)slab_page_alloc(PAGE_SIZE);
+                    if (!buffer) break;
                 }
                 vmm_read_from_pml4(t->pml4_phys, position, buffer, chunk);
                 file_position = t->vm->file_maps[i].offset + position -

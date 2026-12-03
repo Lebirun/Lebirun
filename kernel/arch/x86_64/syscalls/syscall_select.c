@@ -392,6 +392,39 @@ static int sys_pselect6(int nfds, uint64_t readfds_ptr,
 }
 
 
+static uint64_t *poll_keys(const struct pollfd_k *fds, int nfds, int *count) {
+    struct pollfd_k chunk[32];
+    uint64_t *keys;
+    uint64_t key;
+    int i;
+    int j;
+    int n;
+
+    *count = 0;
+    keys = NULL;
+    for (i = 0; i < nfds; i += n) {
+        n = nfds - i < 32 ? nfds - i : 32;
+        if (copy_from_user(chunk, &fds[i], (size_t)n * sizeof(*chunk)) < 0)
+            goto unfiltered;
+        for (j = 0; j < n; j++) {
+            if (chunk[j].fd < 0) continue;
+            key = epoll_target_key(chunk[j].fd);
+            if (!key) goto unfiltered;
+            if (!keys) {
+                keys = kmalloc((size_t)nfds * sizeof(*keys));
+                if (!keys) return NULL;
+            }
+            keys[(*count)++] = key;
+        }
+    }
+    if (*count) return keys;
+
+unfiltered:
+    kfree(keys);
+    *count = 0;
+    return NULL;
+}
+
 static int poll_common(uint64_t fds_ptr, const char *nfds_ptr,
                        uint64_t timeout_ticks) {
     uint64_t addr;
@@ -413,7 +446,6 @@ static int poll_common(uint64_t fds_ptr, const char *nfds_ptr,
     uint64_t timer_deadline;
     uint64_t *keys;
     int key_count;
-    uint64_t key;
 
     addr = (uint64_t)fds_ptr;
     nfds = (int)(uintptr_t)nfds_ptr;
@@ -432,15 +464,11 @@ static int poll_common(uint64_t fds_ptr, const char *nfds_ptr,
         ready_generation = descriptor_ready_generation();
         ready_count = 0;
         timer_deadline = UINT64_MAX;
-        keys = NULL;
-        key_count = 0;
 
         for (i = 0; i < nfds; i += n) {
             n = nfds - i < 32 ? nfds - i : 32;
-            if (copy_from_user(chunk, &fds[i], (size_t)n * sizeof(value)) < 0) {
-                kfree(keys);
+            if (copy_from_user(chunk, &fds[i], (size_t)n * sizeof(value)) < 0)
                 return -EFAULT;
-            }
             for (j = 0; j < n; j++) {
                 value = chunk[j];
                 value.revents = 0;
@@ -507,45 +535,21 @@ static int poll_common(uint64_t fds_ptr, const char *nfds_ptr,
                 if (value.revents) ready_count++;
                 chunk[j] = value;
             }
-            if (copy_to_user(&fds[i], chunk, (size_t)n * sizeof(value)) < 0) {
-                kfree(keys);
+            if (copy_to_user(&fds[i], chunk, (size_t)n * sizeof(value)) < 0)
                 return -EFAULT;
-            }
-            if (ready_count || !timeout_ticks || key_count < 0) continue;
-            for (j = 0; j < n; j++) {
-                if (chunk[j].fd < 0) continue;
-                key = epoll_target_key(chunk[j].fd);
-                if (key && !keys) keys = kmalloc((size_t)nfds * sizeof(*keys));
-                if (!key || !keys) {
-                    kfree(keys);
-                    keys = NULL;
-                    key_count = -1;
-                    break;
-                }
-                keys[key_count++] = key;
-            }
         }
 
-        if (ready_count > 0 || timeout_ticks == 0) {
-            kfree(keys);
-            break;
-        }
+        if (ready_count > 0 || timeout_ticks == 0) break;
 
         wait_ticks = UINT64_MAX;
         if (timeout_ticks != UINT64_MAX) {
             elapsed_ticks = tick_count - start_tick;
-            if (elapsed_ticks >= timeout_ticks) {
-                kfree(keys);
-                break;
-            }
+            if (elapsed_ticks >= timeout_ticks) break;
             wait_ticks = timeout_ticks - elapsed_ticks;
         }
-        if (select_interrupted()) {
-            kfree(keys);
-            return -EINTR;
-        }
+        if (select_interrupted()) return -EINTR;
         wait_ticks = event_descriptor_wait_timeout(wait_ticks, timer_deadline);
-        if (key_count < 0) key_count = 0;
+        keys = poll_keys(fds, nfds, &key_count);
         descriptor_ready_wait_owned_keys(ready_generation, wait_ticks, keys,
                                          key_count);
         if (select_interrupted()) {

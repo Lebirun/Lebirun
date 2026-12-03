@@ -39,9 +39,8 @@ struct blkdev {
     uint8_t type;
     char name[16];
     struct blkdev_write_range *writes;
-    wait_queue_t write_waiters;
+    struct blkdev_write_range *write_tail;
     spinlock_t write_lock;
-    unsigned int write_waiting;
     uint64_t id;
     uint64_t refs;
     void (*release)(blkdev_t *dev);
