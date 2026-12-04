@@ -21,6 +21,7 @@ typedef unsigned long fd_mask;
 #define POLLRDBAND 0x0080
 #define POLLWRNORM 0x0100
 #define POLLWRBAND 0x0200
+#define POLLRDHUP  0x2000
 
 extern volatile uint64_t tick_count;
 extern int is_socket_fd(int fd);
@@ -192,6 +193,7 @@ static int select_common(int nfds, uint64_t readfds_ptr,
     int fd;
     int bit;
     int descriptor_events;
+    int locked;
     uint64_t ready_generation;
     uint64_t elapsed_ticks;
     uint64_t wait_ticks;
@@ -236,6 +238,7 @@ static int select_common(int nfds, uint64_t readfds_ptr,
         first_ready_word = words;
         count = 0;
 
+        locked = task_fd_lock(current_task);
         for (word_index = 0; word_index < words; word_index++) {
             read_word = sets[word_index];
             write_word = sets[words + word_index];
@@ -256,6 +259,7 @@ static int select_common(int nfds, uint64_t readfds_ptr,
                         fd, (read_word & bit_mask) ? &timer_deadline : NULL);
                 if (descriptor_events < 0 && !task_fd_get(current_task, fd)) {
                     if (!is_epoll_special_fd(fd) && !pidfd_is_fd(fd)) {
+                        task_fd_unlock(locked);
                         count = -EBADF;
                         goto out;
                     }
@@ -287,6 +291,7 @@ static int select_common(int nfds, uint64_t readfds_ptr,
             }
         }
 
+        task_fd_unlock(locked);
         if (count > 0 || timeout_ticks == 0) {
             break;
         }
@@ -306,7 +311,9 @@ static int select_common(int nfds, uint64_t readfds_ptr,
             wait_ticks = timeout_ticks - elapsed_ticks;
         }
         wait_ticks = event_descriptor_wait_timeout(wait_ticks, timer_deadline);
+        locked = task_fd_lock(current_task);
         keys = select_keys(sets, except_set, words, nfds, &key_count);
+        task_fd_unlock(locked);
         descriptor_ready_wait_owned_keys(ready_generation, wait_ticks, keys,
                                          key_count);
         if (select_interrupted()) {
@@ -392,39 +399,6 @@ static int sys_pselect6(int nfds, uint64_t readfds_ptr,
 }
 
 
-static uint64_t *poll_keys(const struct pollfd_k *fds, int nfds, int *count) {
-    struct pollfd_k chunk[32];
-    uint64_t *keys;
-    uint64_t key;
-    int i;
-    int j;
-    int n;
-
-    *count = 0;
-    keys = NULL;
-    for (i = 0; i < nfds; i += n) {
-        n = nfds - i < 32 ? nfds - i : 32;
-        if (copy_from_user(chunk, &fds[i], (size_t)n * sizeof(*chunk)) < 0)
-            goto unfiltered;
-        for (j = 0; j < n; j++) {
-            if (chunk[j].fd < 0) continue;
-            key = epoll_target_key(chunk[j].fd);
-            if (!key) goto unfiltered;
-            if (!keys) {
-                keys = kmalloc((size_t)nfds * sizeof(*keys));
-                if (!keys) return NULL;
-            }
-            keys[(*count)++] = key;
-        }
-    }
-    if (*count) return keys;
-
-unfiltered:
-    kfree(keys);
-    *count = 0;
-    return NULL;
-}
-
 static int poll_common(uint64_t fds_ptr, const char *nfds_ptr,
                        uint64_t timeout_ticks) {
     uint64_t addr;
@@ -440,6 +414,8 @@ static int poll_common(uint64_t fds_ptr, const char *nfds_ptr,
     int curfd;
     int sevents;
     int descriptor_events;
+    int locked;
+    uint64_t key;
     uint64_t ready_generation;
     uint64_t elapsed_ticks;
     uint64_t wait_ticks;
@@ -464,11 +440,16 @@ static int poll_common(uint64_t fds_ptr, const char *nfds_ptr,
         ready_generation = descriptor_ready_generation();
         ready_count = 0;
         timer_deadline = UINT64_MAX;
+        keys = NULL;
+        key_count = 0;
 
         for (i = 0; i < nfds; i += n) {
             n = nfds - i < 32 ? nfds - i : 32;
-            if (copy_from_user(chunk, &fds[i], (size_t)n * sizeof(value)) < 0)
+            if (copy_from_user(chunk, &fds[i], (size_t)n * sizeof(value)) < 0) {
+                kfree(keys);
                 return -EFAULT;
+            }
+            locked = task_fd_lock(current_task);
             for (j = 0; j < n; j++) {
                 value = chunk[j];
                 value.revents = 0;
@@ -487,7 +468,7 @@ static int poll_common(uint64_t fds_ptr, const char *nfds_ptr,
                     if ((value.events & (POLLOUT | POLLWRNORM)) && (sevents & 0x04)) {
                         value.revents |= value.events & (POLLOUT | POLLWRNORM);
                     }
-                    value.revents |= value.events & sevents & POLLPRI;
+                    value.revents |= value.events & sevents & (POLLPRI | POLLRDHUP);
                     if (sevents & 0x08) value.revents |= POLLERR;
                     if (sevents & 0x10) value.revents |= POLLHUP;
                     if (value.revents) ready_count++;
@@ -535,23 +516,48 @@ static int poll_common(uint64_t fds_ptr, const char *nfds_ptr,
                 if (value.revents) ready_count++;
                 chunk[j] = value;
             }
-            if (copy_to_user(&fds[i], chunk, (size_t)n * sizeof(value)) < 0)
+            if (!ready_count && timeout_ticks && key_count >= 0) {
+                for (j = 0; j < n; j++) {
+                    if (chunk[j].fd < 0) continue;
+                    key = epoll_target_key(chunk[j].fd);
+                    if (key && !keys) keys = kmalloc((size_t)nfds * sizeof(*keys));
+                    if (!key || !keys) {
+                        kfree(keys);
+                        keys = NULL;
+                        key_count = -1;
+                        break;
+                    }
+                    keys[key_count++] = key;
+                }
+            }
+            task_fd_unlock(locked);
+            if (copy_to_user(&fds[i], chunk, (size_t)n * sizeof(value)) < 0) {
+                kfree(keys);
                 return -EFAULT;
+            }
         }
 
-        if (ready_count > 0 || timeout_ticks == 0) break;
+        if (ready_count > 0 || timeout_ticks == 0) {
+            kfree(keys);
+            break;
+        }
 
         wait_ticks = UINT64_MAX;
         if (timeout_ticks != UINT64_MAX) {
             elapsed_ticks = tick_count - start_tick;
-            if (elapsed_ticks >= timeout_ticks) break;
+            if (elapsed_ticks >= timeout_ticks) {
+                kfree(keys);
+                break;
+            }
             wait_ticks = timeout_ticks - elapsed_ticks;
         }
-        if (select_interrupted()) return -EINTR;
+        if (select_interrupted()) {
+            kfree(keys);
+            return -EINTR;
+        }
         wait_ticks = event_descriptor_wait_timeout(wait_ticks, timer_deadline);
-        keys = poll_keys(fds, nfds, &key_count);
         descriptor_ready_wait_owned_keys(ready_generation, wait_ticks, keys,
-                                         key_count);
+                                         key_count < 0 ? 0 : key_count);
         if (select_interrupted()) {
             return -EINTR;
         }

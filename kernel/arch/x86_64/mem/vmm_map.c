@@ -196,7 +196,7 @@ uint64_t vmm_get_flags_and_next(uint64_t pml4_phys, uint64_t virt_addr,
                        next_address) ||
         !(entry & VMM_PTE_PRESENT)) return 0;
     result = effective | (entry & (VMM_PTE_COW | VMM_PTE_NOFREE |
-                                    VMM_PTE_SHARED));
+                                    VMM_PTE_SHARED | VMM_PTE_DIRTY));
     return result;
 }
 
@@ -307,8 +307,8 @@ int vmm_protect_range_in_pml4(uint64_t pml4_phys, uint64_t virt_addr,
     return 0;
 }
 
-uint64_t vmm_unmap_page_in_pml4_flags(uint64_t pml4_phys, uint64_t virt_addr,
-                                    uint64_t *flags_out) {
+uint64_t vmm_unmap_page_range_step(uint64_t pml4_phys, uint64_t virt_addr,
+                                    uint64_t *flags_out, uint64_t *next_address) {
     uint64_t idx[4];
     uint64_t table_phys;
     uint64_t temp_virt;
@@ -317,9 +317,11 @@ uint64_t vmm_unmap_page_in_pml4_flags(uint64_t pml4_phys, uint64_t virt_addr,
     uint64_t phys;
     uint64_t cur_cr3;
     uint64_t saved_flags;
+    uint64_t span;
     int level;
 
     if (flags_out) *flags_out = 0;
+    if (next_address) *next_address = (virt_addr & ~(PAGE_SIZE - 1)) + PAGE_SIZE;
     idx[0] = (virt_addr >> 39) & 0x1FF;
     idx[1] = (virt_addr >> 30) & 0x1FF;
     idx[2] = (virt_addr >> 21) & 0x1FF;
@@ -335,6 +337,10 @@ uint64_t vmm_unmap_page_in_pml4_flags(uint64_t pml4_phys, uint64_t virt_addr,
         table = (uint64_t *)temp_virt;
         entry = table[idx[level]];
         if (!(entry & 1) || (level == 2 && (entry & 0x80))) {
+            if (next_address && level < 3) {
+                span = 1ULL << (39 - 9 * level);
+                *next_address = (virt_addr & ~(span - 1)) + span;
+            }
             temp_unmap_raw(temp_virt);
             break;
         }
@@ -355,6 +361,11 @@ uint64_t vmm_unmap_page_in_pml4_flags(uint64_t pml4_phys, uint64_t virt_addr,
             __asm__ volatile("invlpg (%0)" : : "r"(virt_addr) : "memory");
     }
     return phys;
+}
+
+uint64_t vmm_unmap_page_in_pml4_flags(uint64_t pml4_phys, uint64_t virt_addr,
+                                     uint64_t *flags_out) {
+    return vmm_unmap_page_range_step(pml4_phys, virt_addr, flags_out, NULL);
 }
 
 uint64_t vmm_unmap_page_in_pml4(uint64_t pml4_phys, uint64_t virt_addr) {
@@ -892,7 +903,10 @@ int vmm_copy_user_page(uint64_t pml4_phys, uint64_t addr, void *buf,
     if (phys) {
         view = vmm_phys_map(phys, TEMP_SLOT(3));
         page = (uint8_t *)view + (addr & 0xFFF);
-        if (write) memcpy(page, buf, size);
+        if (write) {
+            memcpy(page, buf, size);
+            pfa_mark_mapped_file_dirty(phys);
+        }
         else memcpy(buf, page, size);
         vmm_phys_unmap(view, TEMP_SLOT(3));
     }
@@ -910,6 +924,7 @@ int vmm_clear_user_page(uint64_t pml4_phys, uint64_t addr, uint64_t size) {
     if (phys) {
         view = vmm_phys_map(phys, TEMP_SLOT(3));
         memset((uint8_t *)view + (addr & 0xFFF), 0, size);
+        pfa_mark_mapped_file_dirty(phys);
         vmm_phys_unmap(view, TEMP_SLOT(3));
     }
     if (saved_flags & (1 << 9)) __asm__ volatile ("sti" ::: "memory");
@@ -939,6 +954,7 @@ void vmm_copy_to_pml4(uint64_t pd_phys, uint64_t dest_virt, const void *src, uin
 
         view = vmm_phys_map(page_phys, TEMP_SLOT(3));
         memcpy((uint8_t *)view + page_offset, s + offset, chunk);
+        pfa_mark_mapped_file_dirty(page_phys);
         vmm_phys_unmap(view, TEMP_SLOT(3));
 
         offset += chunk;

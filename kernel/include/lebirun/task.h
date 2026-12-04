@@ -27,6 +27,8 @@ struct cpu_info;
 #define FD_TYPE_PTY_MASTER 7
 #define FD_TYPE_PTY_SLAVE 8
 #define FD_TYPE_SOCKET 9
+#define FD_TYPE_EVENT  10
+#define FD_TYPE_TIMER  11
 
 #define FD_TYPE_IS_PTY(type) ((type) == FD_TYPE_PTY_MASTER || \
                               (type) == FD_TYPE_PTY_SLAVE)
@@ -93,12 +95,14 @@ typedef struct task_file_map_list {
 #define TASK_VMA_DONTFORK  0x0080u
 #define TASK_VMA_WIPEONFORK 0x0100u
 #define TASK_VMA_SHM       0x0200u
+#define TASK_VMA_MMAP_FILE 0x1000u
 
 typedef struct task_vm {
     int refs;
     int file_map_count;
     int file_map_capacity;
-    int protnone;
+    uint16_t protnone;
+    uint16_t mmap_node_bits;
     mutex_t lock;
     uint64_t user_brk;
     uint64_t user_brk_start;
@@ -193,6 +197,7 @@ typedef struct task {
     size_t robust_list_len;
     uint32_t futex_bitset;
     char name[16];
+    int pidfd_head;
 
     uint64_t start_tick;
     uint64_t utime;
@@ -363,8 +368,17 @@ void descriptor_ready_notify(void);
 void descriptor_ready_notify_key(uint64_t key);
 void descriptor_ready_notify_irq(void);
 int descriptor_ready_wait(uint64_t generation, uint64_t timeout_ticks);
+int descriptor_ready_wait_key(uint64_t generation, uint64_t timeout_ticks,
+                              uint64_t key);
 int descriptor_ready_wait_owned_keys(uint64_t generation, uint64_t timeout_ticks,
                                 const uint64_t *keys, int count);
+int epoll_has_inherited_instances(void);
+int task_fd_lookup_identity(uint64_t identity, pid_t owner, int fd,
+                            task_fd_t *entry);
+int event_descriptor_is_entry(const task_fd_t *entry);
+void event_descriptor_retain(const task_fd_t *entry);
+void event_descriptor_release(const task_fd_t *entry);
+int event_descriptor_status(const task_fd_t *entry, int *flags);
 int event_descriptor_poll(int fd);
 int event_descriptor_poll_deadline(int fd, uint64_t *deadline);
 uint64_t event_descriptor_wait_timeout(uint64_t timeout_ticks,
@@ -390,6 +404,11 @@ int task_advise_vm_areas(task_t *task, uint64_t vaddr, uint64_t size,
                          uint32_t set, uint32_t clear);
 int task_protect_vm_areas(task_t *task, uint64_t vaddr, uint64_t size,
                           uint64_t flags);
+int task_sync_file_mapping(task_t *task, task_file_map_t *area, uint64_t start,
+                           uint64_t finish, uint8_t **buffer);
+void task_release_user_range(task_t *task, uint64_t base, uint64_t end);
+void task_invalidate_file_mappings(struct vfs_node *node, uint64_t size);
+int task_file_mapping_past_eof(task_t *task, uint64_t fault_addr);
 int task_handle_file_page_fault(task_t *task, uint64_t fault_addr);
 int task_handle_file_write_fault(task_t *task, uint64_t fault_addr);
 int task_handle_anon_page_fault(task_t *task, uint64_t fault_addr,
@@ -454,18 +473,28 @@ void task_fd_reclaim_unused(task_t *task);
 void task_fd_free(task_t *task, int fd);
 task_fd_t *task_fd_get(task_t *task, int fd);
 uint64_t task_fd_table_id(task_t *task);
-typedef struct task_fd_io {
-    uint64_t first;
-    uint64_t second;
+typedef struct task_fd_io task_fd_io_t;
+
+typedef struct task_fd_io_link {
+    uint64_t identity;
+    task_fd_io_t *io;
+    struct task_fd_io_link *next;
+    struct task_fd_io_link **prev;
+} task_fd_io_link_t;
+
+struct task_fd_io {
     task_t *owner;
     wait_queue_t waiters;
-    struct task_fd_io *next;
-    struct task_fd_io **prev;
-} task_fd_io_t;
+    task_fd_io_link_t links[2];
+};
 
 void task_fd_io_begin(task_fd_io_t *io, task_fd_t *first, task_fd_t *second);
+void task_fd_io_begin_node(task_fd_io_t *io, struct vfs_node *node);
+void task_fd_io_begin_node_access(task_fd_io_t *io, struct vfs_node *node);
 void task_fd_io_end(task_fd_io_t *io);
 
+uint64_t task_fd_status_flags(task_fd_t *fd);
+void task_fd_set_status_flags(task_fd_t *fd, uint64_t flags);
 void task_fd_position_share(task_fd_t *source, task_fd_t *copy);
 uint64_t task_fd_position_get(task_fd_t *fd);
 void task_fd_position_set(task_fd_t *fd, uint64_t value);

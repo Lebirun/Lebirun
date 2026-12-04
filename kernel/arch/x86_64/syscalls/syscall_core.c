@@ -576,7 +576,7 @@ static int pipe_resize_buffer(pipe_t *pipe, uint64_t required) {
 }
 
 static int __attribute__((optimize("Oz"))) sys_write_impl(
-        int fd, const char *buf, int len) {
+        int fd, const char *buf, int len, const task_fd_t *append_fd) {
     uint64_t buf_addr;
     uint64_t work_size;
     uint64_t remaining;
@@ -586,6 +586,9 @@ static int __attribute__((optimize("Oz"))) sys_write_impl(
     uint64_t space;
     uint64_t bytes;
     uint64_t first;
+    task_fd_io_t append_io __attribute__((cleanup(task_fd_io_end))) = {0};
+    uint64_t position;
+    int append;
     uint8_t stack_buf[SYS_RW_STACK_BUF];
     uint8_t *kbuf;
     int heap_buf;
@@ -604,10 +607,11 @@ static int __attribute__((optimize("Oz"))) sys_write_impl(
     buf_addr = (uint64_t)buf;
     if (buf_addr >= KERNEL_VMA || buf_addr < 0x1000) return -EFAULT;
     if (buf_addr + (uint64_t)len < buf_addr || buf_addr + (uint64_t)len >= KERNEL_VMA) return -EFAULT;
-    if (is_epoll_special_fd(fd))
-        return event_descriptor_write(fd, buf, len);
-
     tfd = task_fd_get(current_task, fd);
+    if (append_fd && (!tfd || tfd->identity != append_fd->identity ||
+                      tfd->node != append_fd->node)) return -EBADF;
+    if (event_descriptor_is_entry(tfd) || is_epoll_special_fd(fd))
+        return event_descriptor_write(fd, buf, len);
     console_output = syscall_core_fd_is_console_output(fd, tfd);
 
     if (console_output) {
@@ -780,30 +784,35 @@ static int __attribute__((optimize("Oz"))) sys_write_impl(
                 return -EBADF;
             }
             node = (vfs_node_t *)tfd->node;
-            if (tfd->flags & VFS_O_APPEND) {
-                task_fd_position_set(tfd, node->length);
+            append = append_fd || ((task_fd_status_flags(tfd) & VFS_O_APPEND) &&
+                                   VFS_GET_TYPE(node->flags) == VFS_FILE);
+            if (append && !append_fd) {
+                user_access_ok(buf, len, UACCESS_READ);
+                user_access_end();
+                task_fd_io_begin_node(&append_io, node);
             }
+            position = append ? node->length : task_fd_position_get(tfd);
             while (remaining > 0) {
                 chunk = remaining;
                 if (chunk > work_size) chunk = work_size;
-                if (copy_from_user(kbuf, (const void *)(buf_addr + total), chunk) < 0) {
+                result = append ?
+                    copy_from_user_nofault(kbuf, (const void *)(buf_addr + total), chunk) :
+                    copy_from_user(kbuf, (const void *)(buf_addr + total), chunk);
+                if (result < 0) {
                     if (heap_buf) sys_rw_free(kbuf, work_size);
-                    if (total > 0) {
-                        task_fd_position_add(tfd, total);
-                        return (int)total;
-                    }
-                    return -EFAULT;
+                    if (total) task_fd_position_set(tfd, position + total);
+                    return total ? (int)total : -EFAULT;
                 }
-                bytes = vfs_write(node, task_fd_position_get(tfd) + total, chunk, kbuf);
+                bytes = vfs_write(node, position + total, chunk, kbuf);
                 if ((int64_t)bytes < 0 && (int64_t)bytes >= -4095) {
                     if (heap_buf) sys_rw_free(kbuf, work_size);
-                    if (total) task_fd_position_add(tfd, total);
+                    if (total) task_fd_position_set(tfd, position + total);
                     return total ? (int)total : (int)(int64_t)bytes;
                 }
                 if (bytes == 0) {
                     if (heap_buf) sys_rw_free(kbuf, work_size);
                     if (total > 0) {
-                        task_fd_position_add(tfd, total);
+                        task_fd_position_set(tfd, position + total);
                         return (int)total;
                     }
                     return -EIO;
@@ -812,7 +821,7 @@ static int __attribute__((optimize("Oz"))) sys_write_impl(
                 remaining -= bytes;
                 if (bytes < chunk) break;
             }
-            task_fd_position_add(tfd, total);
+            task_fd_position_set(tfd, position + total);
             if (heap_buf) sys_rw_free(kbuf, work_size);
             return (int)total;
         }
@@ -826,13 +835,13 @@ static int __attribute__((optimize("Oz"))) sys_write_impl(
     return -EBADF;
 }
 
-int syscall_fd_write(int fd, const char *buf, uint64_t len) {
-    task_fd_io_t io __attribute__((cleanup(task_fd_io_end))) = {0};
+static int sys_write_accounted(int fd, const char *buf, uint64_t len,
+                               const task_fd_t *append_fd) {
     task_fd_t *descriptor;
     int result;
 
-    task_fd_io_begin(&io, task_fd_get(current_task, fd), NULL);
-    result = sys_write_impl(fd, buf, len > 0x7FFFF000 ? 0x7FFFF000 : (int)len);
+    result = sys_write_impl(fd, buf, len > 0x7FFFF000 ? 0x7FFFF000 : (int)len,
+                            append_fd);
     if (!current_task) return result;
     current_task->write_calls++;
     if (result <= 0) return result;
@@ -841,6 +850,13 @@ int syscall_fd_write(int fd, const char *buf, uint64_t len) {
     if (descriptor && descriptor->type == FD_TYPE_FILE)
         current_task->file_write_bytes += (uint64_t)result;
     return result;
+}
+
+int syscall_fd_write(int fd, const char *buf, uint64_t len) {
+    task_fd_io_t io __attribute__((cleanup(task_fd_io_end))) = {0};
+
+    task_fd_io_begin(&io, task_fd_get(current_task, fd), NULL);
+    return sys_write_accounted(fd, buf, len, NULL);
 }
 
 static int __attribute__((optimize("Oz"))) sys_read_impl(
@@ -874,7 +890,8 @@ static int __attribute__((optimize("Oz"))) sys_read_impl(
     buf_addr = (uint64_t)buf;
     if (buf_addr >= KERNEL_VMA || buf_addr < 0x1000) return -EFAULT;
     if (buf_addr + (uint64_t)len < buf_addr || buf_addr + (uint64_t)len >= KERNEL_VMA) return -EFAULT;
-    if (is_epoll_special_fd(fd))
+    if (event_descriptor_is_entry(task_fd_get(current_task, fd)) ||
+        is_epoll_special_fd(fd))
         return event_descriptor_read(fd, buf, len);
 
     tfd = task_fd_get(current_task, fd);
@@ -1064,7 +1081,7 @@ pipe_wait:
                 if (heap_buf) sys_rw_free(kbuf, work_size);
                 return 0;
             }
-            if ((tfd->flags & VFS_O_NONBLOCK) &&
+            if ((task_fd_status_flags(tfd) & VFS_O_NONBLOCK) &&
                 (strcmp(vfs_node_name(node), "event0") == 0 ||
                  strcmp(vfs_node_name(node), "event1") == 0)) {
                 bytes = evdev_read_nonblocking(node, work_size, kbuf);
@@ -1553,8 +1570,19 @@ struct iovec {
     uint64_t iov_len;
 };
 
+static void close_writev_node(vfs_node_t **node) {
+    if (*node) vfs_close(*node);
+}
+
 static int sys_writev(int fd, const char *iov_ptr, int iovcnt) {
     task_fd_io_t io __attribute__((cleanup(task_fd_io_end))) = {0};
+    vfs_node_t *node __attribute__((cleanup(close_writev_node))) = NULL;
+    task_fd_io_t append_io __attribute__((cleanup(task_fd_io_end))) = {0};
+    const struct iovec *vectors;
+    task_fd_t *descriptor;
+    task_fd_t append_fd;
+    int locked;
+    int copied;
     uint64_t iov_addr;
     uint64_t iov_end;
     struct iovec iov;
@@ -1574,13 +1602,37 @@ static int sys_writev(int fd, const char *iov_ptr, int iovcnt) {
     if (!syscall_user_range_mapped(iov_addr, (uint64_t)iovcnt * sizeof(struct iovec), 1)) return -EFAULT;
 
     task_fd_io_begin(&io, task_fd_get(current_task, fd), NULL);
+    vectors = (const struct iovec *)(uintptr_t)iov_addr;
+    locked = task_fd_lock(current_task);
+    descriptor = task_fd_get(current_task, fd);
+    if (descriptor && descriptor->type == FD_TYPE_FILE && descriptor->node &&
+        VFS_GET_TYPE(((vfs_node_t *)descriptor->node)->flags) == VFS_FILE &&
+        (task_fd_status_flags(descriptor) & VFS_O_APPEND)) {
+        append_fd = *descriptor;
+        node = append_fd.node;
+        vfs_open(node, 0);
+    }
+    task_fd_unlock(locked);
+
+    if (node) {
+        total = 0;
+        for (i = 0; i < iovcnt && total < INT32_MAX; i++) {
+            if (copy_from_user(&iov, &vectors[i], sizeof(iov)) < 0 ||
+                iov.iov_len > INT32_MAX) break;
+            len = iov.iov_len;
+            if (len > (uint64_t)(INT32_MAX - total)) len = INT32_MAX - total;
+            if (len && !user_access_ok(iov.iov_base, len, UACCESS_READ)) break;
+            user_access_end();
+            total += len;
+        }
+        task_fd_io_begin_node(&append_io, node);
+    }
     total = 0;
     
     for (i = 0; i < iovcnt; i++) {
-        if (copy_from_user(&iov,
-                (const void *)(uintptr_t)(iov_addr +
-                (uint64_t)i * sizeof(struct iovec)), sizeof(iov)) < 0)
-            return total > 0 ? total : -EFAULT;
+        copied = node ? copy_from_user_nofault(&iov, &vectors[i], sizeof(iov)) :
+                        copy_from_user(&iov, &vectors[i], sizeof(iov));
+        if (copied < 0) return total > 0 ? total : -EFAULT;
         base = (uint64_t)iov.iov_base;
         vector_len = iov.iov_len;
         len = vector_len;
@@ -1596,7 +1648,8 @@ static int sys_writev(int fd, const char *iov_ptr, int iovcnt) {
             len = (uint64_t)(0x7FFFFFFF - total);
         if (len == 0) return total;
         
-        written = syscall_fd_write(fd, (const char *)base, (int)len);
+        written = node ? sys_write_accounted(fd, (const char *)base, len, &append_fd) :
+                         syscall_fd_write(fd, (const char *)base, len);
         if (written < 0)
             return total > 0 ? total : written;
         if (written == 0)

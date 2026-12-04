@@ -53,6 +53,7 @@ static file_page_bucket_t *file_page_table;
 static file_page_t *file_page_retired;
 static size_t file_page_capacity;
 static size_t file_page_count;
+static size_t mapped_file_pages;
 
 static refht_node_t **refht_buckets;
 static int refht_bits;
@@ -1087,7 +1088,7 @@ static file_page_t **file_page_phys_link(uint64_t phys) {
 
     link = &file_page_table[file_page_hash(phys / PAGE_SIZE,
                                           file_page_capacity)].phys;
-    while (*link && (*link)->phys != phys) link = &(*link)->phys_next;
+    while (*link && ((*link)->phys & ~(PAGE_SIZE - 1)) != phys) link = &(*link)->phys_next;
     return link;
 }
 
@@ -1172,7 +1173,7 @@ static uint64_t pfa_file_page_get(uint64_t inode, uint64_t offset,
             physical = refht_link((*link)->phys / PAGE_SIZE);
             if ((*physical)->refcount < REFHT_MAX_REF) {
                 (*physical)->refcount++;
-                result = (*link)->phys;
+                result = (*link)->phys & ~(PAGE_SIZE - 1);
             }
         } else if (fresh && ref && (physical = refht_link(new_phys / PAGE_SIZE)) &&
                    !*physical) {
@@ -1191,6 +1192,7 @@ static uint64_t pfa_file_page_get(uint64_t inode, uint64_t offset,
             *file_page_phys_link(new_phys) = fresh;
             fresh = NULL;
             file_page_count++;
+            if (node) __atomic_add_fetch(&mapped_file_pages, 1, __ATOMIC_RELAXED);
             result = new_phys;
             node = NULL;
         }
@@ -1211,6 +1213,85 @@ uint64_t pfa_shared_file_page(vfs_node_t *node, uint64_t offset,
     if (!node || (offset & (PAGE_SIZE - 1))) return 0;
     return pfa_file_page_get((uint64_t)(uintptr_t)node, offset | 1,
                              new_phys, node);
+}
+
+int pfa_has_mapped_files(void) {
+    return __atomic_load_n(&mapped_file_pages, __ATOMIC_RELAXED) != 0;
+}
+
+void pfa_copy_mapped_file(vfs_node_t *node, uint64_t offset, uint64_t size,
+                          uint8_t *buffer, int write) {
+    uint64_t phys;
+    uint64_t within;
+    uint64_t chunk;
+    uint64_t flags;
+    uint8_t *page;
+
+    if (!pfa_has_mapped_files()) return;
+    if ((int64_t)size < 0 || size > UINT64_MAX - offset) return;
+    while (size) {
+        within = offset & (PAGE_SIZE - 1);
+        chunk = PAGE_SIZE - within;
+        if (chunk > size) chunk = size;
+        phys = pfa_shared_file_page(node, offset - within, 0);
+        if (phys) {
+            __asm__ volatile ("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
+            page = (uint8_t *)(uintptr_t)TEMP_SLOT(5);
+            temp_map_raw((uint64_t)(uintptr_t)page, phys);
+            if (write) memcpy(page + within, buffer, chunk);
+            else memcpy(buffer, page + within, chunk);
+            temp_unmap_raw((uint64_t)(uintptr_t)page);
+            if (flags & (1ULL << 9)) __asm__ volatile ("sti" ::: "memory");
+            pfa_cow_release64(phys);
+        }
+        buffer += chunk;
+        offset += chunk;
+        size -= chunk;
+    }
+}
+
+void pfa_zero_mapped_file_tail(vfs_node_t *node, uint64_t size) {
+    uint64_t offset;
+    uint64_t phys;
+    uint64_t flags;
+    uint64_t slot;
+
+    offset = size & (PAGE_SIZE - 1);
+    if (!offset || !pfa_has_mapped_files()) return;
+    phys = pfa_shared_file_page(node, size - offset, 0);
+    if (!phys) return;
+    __asm__ volatile ("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
+    slot = TEMP_SLOT(5);
+    temp_map_raw(slot, phys);
+    memset((void *)(uintptr_t)(slot + offset), 0, PAGE_SIZE - offset);
+    temp_unmap_raw(slot);
+    if (flags & (1ULL << 9)) __asm__ volatile ("sti" ::: "memory");
+    pfa_cow_release64(phys);
+}
+
+void pfa_mark_mapped_file_dirty(uint64_t phys) {
+    file_page_t **link;
+    uint64_t flags;
+
+    if (!pfa_has_mapped_files()) return;
+    refht_lock_acquire(&flags);
+    link = file_page_capacity ? file_page_phys_link(phys) : NULL;
+    if (link && *link && ((*link)->offset & 1)) (*link)->phys |= 1;
+    refht_lock_release(flags);
+}
+
+int pfa_mapped_file_dirty(uint64_t phys) {
+    file_page_t **link;
+    uint64_t flags;
+    int dirty;
+
+    if (!pfa_has_mapped_files()) return -1;
+    refht_lock_acquire(&flags);
+    link = file_page_capacity ? file_page_phys_link(phys) : NULL;
+    dirty = link && *link && ((*link)->offset & 1) ?
+            (int)((*link)->phys & 1) : -1;
+    refht_lock_release(flags);
+    return dirty;
 }
 
 void pfa_collect_file_pages(void) {
@@ -1348,6 +1429,8 @@ static uint64_t refht_release(uint64_t phys_addr, int cow, int *free_page) {
         page->file_next = file_page_retired;
         __atomic_store_n(&file_page_retired, page, __ATOMIC_RELEASE);
         file_page_count--;
+        if (page->offset & 1)
+            __atomic_sub_fetch(&mapped_file_pages, 1, __ATOMIC_RELAXED);
         if (free_page) *free_page = 1;
         remove = 1;
     } else if (cow) {

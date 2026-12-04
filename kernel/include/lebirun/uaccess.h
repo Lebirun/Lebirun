@@ -19,6 +19,7 @@ static inline void user_access_end(void) {
 
 int user_access_ok(const void *ptr, size_t size, int access);
 int copy_from_user(void *dest, const void *src, size_t size);
+int copy_from_user_nofault(void *dest, const void *src, size_t size);
 int copy_to_user(void *dest, const void *src, size_t size);
 int clear_user(void *dest, size_t size);
 int uaccess_fixup(uint64_t *rip);

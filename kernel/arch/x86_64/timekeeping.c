@@ -6,6 +6,7 @@
 #include <lebirun/common.h>
 #include <lebirun/mem_map.h>
 #include <lebirun/io.h>
+#include <lebirun/task.h>
 
 static spinlock_t timekeeping_lock;
 static int64_t realtime_offset_ns;
@@ -99,6 +100,7 @@ int timekeeping_set_realtime_ns(uint64_t value) {
     realtime_offset_ns = offset;
     __atomic_store_n(&realtime_initialized, 1, __ATOMIC_RELEASE);
     spin_unlock(&timekeeping_lock);
+    descriptor_ready_notify();
     return 0;
 }
 static uint64_t tsc_freq_hz;

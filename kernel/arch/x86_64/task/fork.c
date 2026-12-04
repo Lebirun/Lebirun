@@ -1,5 +1,7 @@
 #include "task_priv.h"
 
+uint64_t task_vm_fork_generation;
+
 static void task_fork_child_cleanup(task_t *child,
                                     int owns_child_pd, uint64_t child_pd,
                                     uint8_t *kernel_stack_base) {
@@ -212,6 +214,7 @@ static pid_t __attribute__((optimize("Oz"))) task_fork_locked(
         child->vm->user_brk_start = parent->vm->user_brk_start;
         child->vm->mmap_next_addr = parent->vm->mmap_next_addr;
         child->vm->protnone = parent->vm->protnone;
+        child->vm->mmap_node_bits = parent->vm->mmap_node_bits;
     }
     child->console_id = parent->console_id;
     child->running_cpu = -1;
@@ -314,6 +317,7 @@ static pid_t __attribute__((optimize("Oz"))) task_fork_locked(
     child->all_next = all_tasks_head;
     if (all_tasks_head) all_tasks_head->all_prev = child;
     all_tasks_head = child;
+    if (owns_child_pd) task_vm_fork_generation++;
     add_task_to_runqueue(child);
     unlock_scheduler();
     if (share_files) spin_unlock(&task_fd_array_lock);

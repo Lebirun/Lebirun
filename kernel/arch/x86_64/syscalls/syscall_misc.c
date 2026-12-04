@@ -2068,6 +2068,7 @@ static int sys_seccomp(int op, int flags, const void *prog) {
 static int splice_copy(int fd_in, int64_t *off_in, int fd_out,
                        int64_t *off_out, size_t len, int advance_in) {
     task_fd_io_t io __attribute__((cleanup(task_fd_io_end))) = {0};
+    task_fd_io_t append_io __attribute__((cleanup(task_fd_io_end))) = {0};
     task_fd_t *a;
     task_fd_t *b;
     vfs_node_t *na;
@@ -2080,6 +2081,7 @@ static int splice_copy(int fd_in, int64_t *off_in, int fd_out,
     uint64_t want;
     uint64_t got;
     uint64_t put;
+    int append;
 
     if (!current_task) return -ESRCH;
     if (len == 0) return 0;
@@ -2106,11 +2108,16 @@ static int splice_copy(int fd_in, int64_t *off_in, int fd_out,
         if (off < 0) return -EINVAL;
         in_pos = (uint64_t)off;
     }
-    out_pos = b->flags & VFS_O_APPEND ? nb->length : task_fd_position_get(b);
+    append = !off_out && (task_fd_status_flags(b) & VFS_O_APPEND);
+    out_pos = task_fd_position_get(b);
     if (off_out) {
         if (copy_from_user(&off, off_out, sizeof(off)) < 0) return -EFAULT;
         if (off < 0) return -EINVAL;
         out_pos = (uint64_t)off;
+    }
+    if (append) {
+        task_fd_io_begin_node(&append_io, nb);
+        out_pos = nb->length;
     }
     total = 0;
     while (total < len) {
@@ -2128,6 +2135,7 @@ static int splice_copy(int fd_in, int64_t *off_in, int fd_out,
         total += put;
         if (put < got) break;
     }
+    task_fd_io_end(&append_io);
     if (off_in) {
         off = (int64_t)(in_pos + total);
         if (copy_to_user(off_in, &off, sizeof(off)) < 0) return -EFAULT;

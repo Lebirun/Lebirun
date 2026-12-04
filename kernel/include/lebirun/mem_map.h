@@ -26,6 +26,7 @@ int smp_processor_id(void);
 #define VMM_PTE_USER 0x004ULL
 #define VMM_PTE_PWT 0x008ULL
 #define VMM_PTE_PCD 0x010ULL
+#define VMM_PTE_DIRTY 0x040ULL
 #define VMM_PTE_NX 0x8000000000000000ULL
 
 extern uint64_t total_pages_managed;
@@ -138,6 +139,12 @@ void pfa_ref_inc(uint64_t phys_addr);
 int pfa_ref_share(uint64_t phys_addr);
 uint64_t pfa_file_page(uint64_t inode, uint64_t offset, uint64_t new_phys);
 struct vfs_node;
+void pfa_copy_mapped_file(struct vfs_node *node, uint64_t offset,
+                          uint64_t size, uint8_t *buffer, int write);
+int pfa_has_mapped_files(void);
+void pfa_zero_mapped_file_tail(struct vfs_node *node, uint64_t size);
+void pfa_mark_mapped_file_dirty(uint64_t phys);
+int pfa_mapped_file_dirty(uint64_t phys);
 uint64_t pfa_shared_file_page(struct vfs_node *node, uint64_t offset,
                               uint64_t new_phys);
 uint64_t pfa_ref_dec(uint64_t phys_addr);
@@ -251,6 +258,8 @@ int vmm_protect_page_in_pml4(uint64_t pml4_phys, uint64_t virt_addr,
 int vmm_protect_range_in_pml4(uint64_t pml4_phys, uint64_t virt_addr,
                               uint64_t size, uint64_t flags);
 uint64_t vmm_unmap_page_in_pml4(uint64_t pml4_phys, uint64_t virt_addr);
+uint64_t vmm_unmap_page_range_step(uint64_t pml4_phys, uint64_t virt_addr,
+                                    uint64_t *flags_out, uint64_t *next_address);
 uint64_t vmm_unmap_page_in_pml4_flags(uint64_t pml4_phys, uint64_t virt_addr,
                                     uint64_t *flags_out);
 uint64_t *vmm_map_range_in_pml4_tracked(uint64_t pml4_phys, uint64_t virt_addr, uint64_t size, uint64_t flags, uint64_t *out_count);

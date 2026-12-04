@@ -454,6 +454,17 @@ registers_t* interrupt_handler(registers_t* regs, uint64_t fault_addr)
                     return regs;
             }
 
+            if (regs->rflags & (1ULL << 9))
+                __asm__ volatile ("sti" ::: "memory");
+            task_vm_lock(current_task);
+            sig = task_file_mapping_past_eof(current_task, fault_addr) ? 7 : 11;
+            task_vm_unlock(current_task);
+            __asm__ volatile ("cli" ::: "memory");
+            if (sig == 7) {
+                task_user_exception(regs, sig);
+                return schedule_from_irq(regs);
+            }
+
             printf("SEGV pid=%d cpu=%d task=%s maps=%d addr=0x%lX rip=0x%lX err=0x%lX entry_cr3=0x%lX task_cr3=0x%lX\n",
                    current_task->pid, smp_processor_id(), current_task->name,
                    current_task->vm->file_map_count, fault_addr, regs->rip,

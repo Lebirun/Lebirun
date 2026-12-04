@@ -16,6 +16,7 @@
 #define VFS_EMBEDDED    0x20
 #define VFS_NAME_DYNAMIC 0x40
 #define VFS_USER_READ   0x80
+#define VFS_MMAP        0x100
 
 #define VFS_TYPE_MASK   0x07
 #define VFS_GET_TYPE(flags) ((flags) & VFS_TYPE_MASK)
@@ -95,6 +96,7 @@ typedef struct vfs_node_ops {
     chown_type_t chown;
     readdir_next_type_t readdir_next;
     set_times_type_t set_times;
+    write_type_t writeback;
 } vfs_node_ops_t;
 
 typedef struct vfs_node {
@@ -194,6 +196,11 @@ uint64_t vfs_read(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buf
 uint64_t vfs_read_phys_page(vfs_node_t *node, uint64_t offset, uint64_t size,
                             uint64_t phys_addr, uint64_t phys_offset);
 uint64_t vfs_write(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buffer);
+int vfs_truncate(vfs_node_t *node, uint64_t size);
+uint64_t vfs_writeback(vfs_node_t *node, uint64_t offset, uint64_t size,
+                       uint8_t *buffer);
+int vfs_write_mapped(vfs_node_t *node, uint64_t offset, uint64_t size,
+                     uint64_t pml4, uint64_t address, uint8_t **buffer);
 uint64_t vfs_transfer_window_size(vfs_node_t *node);
 int vfs_transfer_reuse_supported(vfs_node_t *node);
 uint64_t vfs_transfer_read(vfs_node_t *node, uint64_t offset, uint64_t size,

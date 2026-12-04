@@ -266,7 +266,6 @@ void task_exit_deferred(uint64_t exit_code) {
     dead_queue_head = task;
     task_finish_death_locked(task);
     unlock_scheduler();
-    pidfd_wake_waiters();
     parent = task->thread ? NULL : task_find_retain(task->ppid);
     if (parent) {
         deliver_signal_to_task(parent, TASK_SIGCHLD);
@@ -329,7 +328,6 @@ static void task_release_exit_resources(task_t *t) {
     t->regs.entry_cr3 = 0;
     t->regs.return_cr3 = 0;
     t->regs.saved_entry_cr3 = 0;
-    pidfd_notify_exit(t->pid);
     event_descriptors_close_task(t->pid);
     task_fd_detach(t);
     socket_close_task(t);
@@ -399,6 +397,7 @@ void reap_dead_tasks(void) {
     while (t && task_ptr_valid(t)) {
         next = t->wait_next;
         t->wait_next = NULL;
+        pidfd_notify_exit(t);
 
         current_on_cpu = task_is_current_on_any_cpu(t);
         if (current_on_cpu || t->join_refs != 0 || t->in_wait_queue ||
@@ -581,7 +580,6 @@ void task_kill(task_t* task, uint64_t exit_code) {
     dead_queue_head = task;
     task_finish_death_locked(task);
     unlock_scheduler();
-    pidfd_wake_waiters();
     parent = task->thread ? NULL : task_find_retain(task->ppid);
     if (parent) {
         deliver_signal_to_task(parent, TASK_SIGCHLD);

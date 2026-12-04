@@ -8,18 +8,20 @@ typedef struct fd_table_head {
     uint64_t id;
     struct fd_table_head *retired;
     uint64_t retire_epoch;
+    uint64_t oldest_reader;
 } fd_table_head_t;
 
 typedef struct {
     int id;
+    uint32_t status;
     uint64_t offset;
 } fd_pos_t;
 
 spinlock_t task_fd_array_lock = {0};
 static spinlock_t fd_pos_lock = {0};
 static mutex_t fd_shared_lock;
-static mutex_t fd_io_lock;
-static task_fd_io_t *fd_io_active;
+static mutex_t fd_io_locks[32];
+static task_fd_io_link_t *fd_io_active[32];
 static fd_pos_t *fd_pos;
 static int fd_pos_count;
 static int fd_pos_capacity;
@@ -44,6 +46,7 @@ static task_fd_t *fd_table_alloc(int cap) {
     head->id = __atomic_add_fetch(&fd_table_identity, 1, __ATOMIC_RELAXED);
     head->retired = NULL;
     head->retire_epoch = 0;
+    head->oldest_reader = 0;
     memset(head + 1, 0, (uint64_t)cap * sizeof(task_fd_t));
     return (task_fd_t *)(head + 1);
 }
@@ -73,20 +76,24 @@ void task_fd_read_leave(task_t *task) {
     fd_table_head_t *retired;
     uint64_t oldest;
     uint64_t epoch;
+    uint64_t leaving;
 
     if (!task->fd_epoch_tracking) return;
-    fds = task->fds;
+    fds = __atomic_load_n(&task->fds, __ATOMIC_ACQUIRE);
+    leaving = __atomic_load_n(&task->fd_reader_epoch, __ATOMIC_RELAXED);
     if (!fds || !__atomic_load_n(&fd_head(fds)->retired, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&task->fd_reader_epoch, 0, __ATOMIC_RELEASE);
         return;
     }
-    retired = NULL;
-    __atomic_store_n(&task->fd_reader_epoch, 0, __ATOMIC_RELEASE);
-    lock_scheduler();
-    if (!spin_trylock(&task_fd_array_lock)) {
-        unlock_scheduler();
+    oldest = __atomic_load_n(&fd_head(fds)->oldest_reader, __ATOMIC_ACQUIRE);
+    if (oldest && leaving > oldest) {
+        __atomic_store_n(&task->fd_reader_epoch, 0, __ATOMIC_RELEASE);
         return;
     }
+    retired = NULL;
+    spin_lock(&task_fd_array_lock);
+    lock_scheduler();
+    __atomic_store_n(&task->fd_reader_epoch, 0, __ATOMIC_RELEASE);
     fds = task->fds;
     if (fds && fd_head(fds)->retired) {
         oldest = UINT64_MAX;
@@ -100,9 +107,11 @@ void task_fd_read_leave(task_t *task) {
         while (*link && (*link)->retire_epoch > oldest) link = &(*link)->retired;
         retired = *link;
         __atomic_store_n(link, NULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&fd_head(fds)->oldest_reader,
+                         fd_head(fds)->retired ? oldest : 0, __ATOMIC_RELEASE);
     }
-    spin_unlock(&task_fd_array_lock);
     unlock_scheduler();
+    spin_unlock(&task_fd_array_lock);
     if (retired) fd_table_free((task_fd_t *)(retired + 1));
 }
 
@@ -150,7 +159,8 @@ void task_init_fds(task_t *task) {
 }
 
 int task_fd_lock(task_t *task) {
-    if (!task || !task->fds || fd_head(task->fds)->refs <= 1) return 0;
+    if (!task || !task->fds || (fd_head(task->fds)->refs <= 1 &&
+                              !epoll_has_inherited_instances())) return 0;
     mutex_lock(&fd_shared_lock);
     return 1;
 }
@@ -190,8 +200,7 @@ static task_fd_t *fd_table_dup(task_t *parent, int *cap_out, int exec) {
     if (count > cap) count = cap;
     if (count) memcpy(fds, src, (uint64_t)count * sizeof(task_fd_t));
     spin_unlock(&task_fd_array_lock);
-    if (src && (epoll_copy_table(fd_head(src)->id, fd_head(fds)->id, exec) < 0 ||
-                eventfd_copy_table(fd_head(src)->id, fd_head(fds)->id, exec) < 0)) {
+    if (src && epoll_copy_table(fd_head(src)->id, fd_head(fds)->id, exec) < 0) {
         epoll_close_table(fd_head(fds)->id);
         fd_table_free(fds);
         task_fd_unlock(locked);
@@ -208,6 +217,7 @@ static task_fd_t *fd_table_dup(task_t *parent, int *cap_out, int exec) {
         if (FD_TYPE_IS_PIPE(fds[i].type) && fds[i].private_data)
             pipe_retain_reference((pipe_t *)fds[i].private_data, fds[i].type);
         if (fds[i].type == FD_TYPE_SOCKET) socket_retain_task_fd(&fds[i]);
+        if (event_descriptor_is_entry(&fds[i])) event_descriptor_retain(&fds[i]);
     }
     task_fd_unlock(locked);
     *cap_out = cap;
@@ -238,6 +248,7 @@ int task_fd_unshare(task_t *task) {
     old_cap = task->fds_capacity;
     refs = fd_head(old)->refs -= fds ? 2 : 1;
     if (fds) {
+        __atomic_store_n(&fd_head(old)->oldest_reader, 0, __ATOMIC_RELEASE);
         task->fds = fds;
         task->fds_capacity = cap;
     }
@@ -275,6 +286,7 @@ void task_fd_detach(task_t *task) {
     spin_lock(&task_fd_array_lock);
     if (task->fds && fd_head(task->fds)->refs > 1) {
         fd_head(task->fds)->refs--;
+        __atomic_store_n(&fd_head(task->fds)->oldest_reader, 0, __ATOMIC_RELEASE);
         task->fds = NULL;
         task->fds_capacity = 0;
     }
@@ -425,6 +437,37 @@ task_fd_t *task_fd_get(task_t *task, int fd) {
     return &fds[fd];
 }
 
+int task_fd_lookup_identity(uint64_t identity, pid_t owner, int fd,
+                            task_fd_t *entry) {
+    task_t *peer;
+    int i;
+    int found;
+
+    found = 0;
+    spin_lock(&task_fd_array_lock);
+    lock_scheduler();
+    peer = task_find(owner);
+    if (peer && peer->fds && fd >= 0 && fd < peer->fds_capacity &&
+        peer->fds[fd].in_use && peer->fds[fd].identity == identity) {
+        *entry = peer->fds[fd];
+        found = 1;
+    }
+    for (peer = all_tasks_head; peer && task_ptr_valid(peer) && !found;
+         peer = peer->all_next) {
+        if (!peer->fds || peer == current_task) continue;
+        for (i = 0; i < peer->fds_capacity; i++) {
+            if (!peer->fds[i].in_use || peer->fds[i].identity != identity)
+                continue;
+            *entry = peer->fds[i];
+            found = 1;
+            break;
+        }
+    }
+    unlock_scheduler();
+    spin_unlock(&task_fd_array_lock);
+    return found;
+}
+
 static task_fd_t *fd_position_descriptor_locked(task_fd_t *fd) {
     task_fd_t *fds;
     task_fd_t *entry;
@@ -458,8 +501,70 @@ static uint64_t fd_io_identity(const task_fd_t *fd) {
     return type == VFS_FILE || type == VFS_DIRECTORY ? fd->identity : 0;
 }
 
+static unsigned int fd_io_bucket(uint64_t identity) {
+    identity ^= identity >> 21;
+    identity ^= identity >> 7;
+    return identity % (sizeof(fd_io_locks) / sizeof(*fd_io_locks));
+}
+
+static task_fd_io_link_t *fd_io_conflict(unsigned int bucket, uint64_t identity,
+                                        task_t *task) {
+    task_fd_io_link_t *link;
+
+    for (link = fd_io_active[bucket]; link; link = link->next) {
+        if (link->identity == identity && link->io->owner != task) break;
+    }
+    return link;
+}
+
+static void fd_io_claim(task_fd_io_t *io, uint64_t first, uint64_t second) {
+    task_fd_io_link_t *link;
+    task_t *task;
+    uint64_t swap;
+    unsigned int bucket[2];
+    int i;
+
+    task = current_task;
+    if (!task || (!first && !second)) return;
+    if (!first || (second && fd_io_bucket(first) > fd_io_bucket(second))) {
+        swap = first;
+        first = second;
+        second = swap;
+    }
+    if (second == first) second = 0;
+    bucket[0] = fd_io_bucket(first);
+    bucket[1] = second ? fd_io_bucket(second) : bucket[0];
+    for (;;) {
+        mutex_lock(&fd_io_locks[bucket[0]]);
+        if (bucket[1] != bucket[0]) mutex_lock(&fd_io_locks[bucket[1]]);
+        link = fd_io_conflict(bucket[0], first, task);
+        if (!link && second) link = fd_io_conflict(bucket[1], second, task);
+        if (link) {
+            waitq_add(&link->io->waiters, task);
+        } else {
+            io->owner = task;
+            io->links[0].identity = first;
+            io->links[1].identity = second;
+            for (i = 0; i < 2 && io->links[i].identity; i++) {
+                link = &io->links[i];
+                link->io = io;
+                link->prev = &fd_io_active[bucket[i]];
+                link->next = *link->prev;
+                if (link->next) link->next->prev = &link->next;
+                *link->prev = link;
+            }
+        }
+        if (bucket[1] != bucket[0]) mutex_unlock(&fd_io_locks[bucket[1]]);
+        mutex_unlock(&fd_io_locks[bucket[0]]);
+        if (io->owner) return;
+        schedule();
+        lock_scheduler();
+        task_remove_wait_locked(task);
+        unlock_scheduler();
+    }
+}
+
 void task_fd_io_begin(task_fd_io_t *io, task_fd_t *first, task_fd_t *second) {
-    task_fd_io_t *active;
     uint64_t a;
     uint64_t b;
     task_t *task;
@@ -477,45 +582,39 @@ void task_fd_io_begin(task_fd_io_t *io, task_fd_t *first, task_fd_t *second) {
     b = fd_io_identity(second);
     if (task->fd_epoch_tracking) spin_unlock(&task_fd_array_lock);
     task_fd_unlock(locked);
-    if (!a && !b) return;
-    if (!a) {
-        a = b;
-        b = 0;
-    }
-    for (;;) {
-        mutex_lock(&fd_io_lock);
-        for (active = fd_io_active; active; active = active->next) {
-            if (active->owner == task) continue;
-            if (active->first == a || active->second == a ||
-                (b && (active->first == b || active->second == b))) break;
-        }
-        if (!active) {
-            io->owner = task;
-            io->first = a;
-            io->second = b;
-            io->next = fd_io_active;
-            io->prev = &fd_io_active;
-            if (io->next) io->next->prev = &io->next;
-            fd_io_active = io;
-            mutex_unlock(&fd_io_lock);
-            return;
-        }
-        waitq_add(&active->waiters, task);
-        mutex_unlock(&fd_io_lock);
-        schedule();
-        lock_scheduler();
-        task_remove_wait_locked(task);
-        unlock_scheduler();
-    }
+    fd_io_claim(io, a, b);
+}
+
+void task_fd_io_begin_node(task_fd_io_t *io, vfs_node_t *node) {
+    if (node && VFS_GET_TYPE(node->flags) == VFS_FILE)
+        fd_io_claim(io, (uint64_t)(uintptr_t)node, 0);
+}
+
+void task_fd_io_begin_node_access(task_fd_io_t *io, vfs_node_t *node) {
+    if (node && VFS_GET_TYPE(node->flags) == VFS_FILE)
+        fd_io_claim(io, (uint64_t)(uintptr_t)node | 1, 0);
 }
 
 void task_fd_io_end(task_fd_io_t *io) {
+    task_fd_io_link_t *link;
+    unsigned int first;
+    unsigned int second;
+    int i;
+
     if (!io->owner) return;
-    mutex_lock(&fd_io_lock);
-    *io->prev = io->next;
-    if (io->next) io->next->prev = io->prev;
+    first = fd_io_bucket(io->links[0].identity);
+    second = io->links[1].identity ? fd_io_bucket(io->links[1].identity) : first;
+    mutex_lock(&fd_io_locks[first]);
+    if (second != first) mutex_lock(&fd_io_locks[second]);
+    for (i = 0; i < 2 && io->links[i].identity; i++) {
+        link = &io->links[i];
+        *link->prev = link->next;
+        if (link->next) link->next->prev = link->prev;
+    }
+    io->owner = NULL;
     if (io->waiters.head) waitq_wake_all(&io->waiters);
-    mutex_unlock(&fd_io_lock);
+    if (second != first) mutex_unlock(&fd_io_locks[second]);
+    mutex_unlock(&fd_io_locks[first]);
 }
 
 static int fd_pos_find(int id) {
@@ -562,8 +661,8 @@ static void fd_pos_sweep_locked(void) {
     spin_unlock(&task_fd_array_lock);
     for (i = count = 0; i < fd_pos_count; i++) {
         if (!(fd_pos[i].offset & FD_POS_MARK)) continue;
-        fd_pos[count].id = fd_pos[i].id;
-        fd_pos[count++].offset = fd_pos[i].offset & ~FD_POS_MARK;
+        fd_pos[count] = fd_pos[i];
+        fd_pos[count++].offset &= ~FD_POS_MARK;
     }
     fd_pos_count = count;
     fd_pos_live = count > 4 ? count : 4;
@@ -612,11 +711,41 @@ static int fd_pos_group(task_fd_t *source) {
             (uint64_t)(fd_pos_count - i) * sizeof(fd_pos_t));
     fd_pos[i].id = fd_pos_seq;
     fd_pos[i].offset = source->offset;
+    fd_pos[i].status = source->flags & (VFS_O_APPEND | VFS_O_NONBLOCK);
     fd_pos_count++;
     source->ref_count = fd_pos_seq;
     id = fd_pos_seq;
     spin_unlock(&fd_pos_lock);
     return id;
+}
+
+uint64_t task_fd_status_flags(task_fd_t *fd) {
+    fd_pos_t *entry;
+    uint64_t flags;
+
+    if (!fd) return 0;
+    flags = fd->flags;
+    if (fd->type != FD_TYPE_FILE || fd->ref_count <= 1) return flags;
+    spin_lock(&fd_pos_lock);
+    entry = fd_pos_lookup(fd->ref_count);
+    if (entry)
+        flags = (flags & ~(uint64_t)(VFS_O_APPEND | VFS_O_NONBLOCK)) |
+                entry->status;
+    spin_unlock(&fd_pos_lock);
+    return flags;
+}
+
+void task_fd_set_status_flags(task_fd_t *fd, uint64_t flags) {
+    fd_pos_t *entry;
+
+    flags &= VFS_O_APPEND | VFS_O_NONBLOCK;
+    spin_lock(&fd_pos_lock);
+    fd->flags = (fd->flags & ~(uint64_t)(VFS_O_APPEND | VFS_O_NONBLOCK)) | flags;
+    if (fd->type == FD_TYPE_FILE && fd->ref_count > 1) {
+        entry = fd_pos_lookup(fd->ref_count);
+        if (entry) entry->status = flags;
+    }
+    spin_unlock(&fd_pos_lock);
 }
 
 static uint64_t fd_position_raw(task_fd_t *fd) {
@@ -705,15 +834,19 @@ void task_fd_position_mark_eof(task_fd_t *fd) {
 void task_fd_close_all(task_t *task) {
     int i;
     int endpoint;
+    int locked;
     task_fd_t *tfd;
     pipe_t *p;
     
     if (!task || !task->fds) return;
+    locked = task_fd_lock(task);
     epoll_close_table(task_fd_table_id(task));
     for (i = 0; i < task->fds_capacity; i++) {
         tfd = &task->fds[i];
         if (!tfd->in_use) continue;
-        if (FD_TYPE_IS_PIPE(tfd->type)) {
+        if (event_descriptor_is_entry(tfd)) {
+            event_descriptor_release(tfd);
+        } else if (FD_TYPE_IS_PIPE(tfd->type)) {
             p = (pipe_t *)tfd->private_data;
             if (p) {
                 if (pipe_release_reference(p, tfd->type)) {
@@ -736,6 +869,7 @@ void task_fd_close_all(task_t *task) {
         tfd->flags = 0;
         tfd->private_data = NULL;
     }
+    task_fd_unlock(locked);
 }
 
 void task_fd_close_cloexec(task_t *task) {
@@ -745,16 +879,23 @@ void task_fd_close_cloexec(task_t *task) {
     task_fd_t *tfd;
     pipe_t *p;
     int endpoint;
+    int locked;
 
     if (!task) return;
+    locked = task_fd_lock(task);
     socket_close_cloexec(task);
     event_descriptors_close_cloexec(task->pid);
-    if (!task->fds) return;
-    for (i = 3; i < task->fds_capacity; i++) {
+    if (!task->fds) {
+        task_fd_unlock(locked);
+        return;
+    }
+    for (i = 0; i < task->fds_capacity; i++) {
         tfd = &task->fds[i];
         if (!tfd->in_use) continue;
         if (!(tfd->flags & VFS_O_CLOEXEC)) continue;
-        if (FD_TYPE_IS_PIPE(tfd->type)) {
+        if (event_descriptor_is_entry(tfd)) {
+            event_descriptor_release(tfd);
+        } else if (FD_TYPE_IS_PIPE(tfd->type)) {
             p = (pipe_t *)tfd->private_data;
             if (p) {
                 if (pipe_release_reference(p, tfd->type)) {
@@ -794,4 +935,5 @@ void task_fd_close_cloexec(task_t *task) {
         tfd->private_data = NULL;
     }
     task_fd_reclaim_unused(task);
+    task_fd_unlock(locked);
 }

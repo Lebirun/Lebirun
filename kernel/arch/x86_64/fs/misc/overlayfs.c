@@ -298,10 +298,14 @@ static int overlay_vfs_truncate(vfs_node_t *node, uint64_t length);
 static int overlay_vfs_chmod(vfs_node_t *node, uint64_t mode);
 static int overlay_vfs_chown(vfs_node_t *node, uint64_t uid, uint64_t gid);
 
+static uint64_t overlay_vfs_writeback(vfs_node_t *node, uint64_t offset,
+                                      uint64_t size, uint8_t *buffer);
+
 static const vfs_node_ops_t overlay_file_ops = {
     .truncate = overlay_vfs_truncate,
     .chmod = overlay_vfs_chmod,
-    .chown = overlay_vfs_chown
+    .chown = overlay_vfs_chown,
+    .writeback = overlay_vfs_writeback,
 };
 
 static const vfs_node_ops_t overlay_dir_ops = {
@@ -450,7 +454,7 @@ static vfs_node_t *overlay_wrap_node(vfs_node_t *lower, vfs_node_t *upper, const
         return NULL;
     }
     
-    onode->vfs.flags = effective->flags & ~(VFS_DYNAMIC | VFS_NAME_DYNAMIC);
+    onode->vfs.flags = effective->flags & ~(VFS_DYNAMIC | VFS_NAME_DYNAMIC | VFS_MMAP);
     onode->vfs.mask = effective->mask;
     onode->vfs.uid = effective->uid;
     onode->vfs.gid = effective->gid;
@@ -543,7 +547,8 @@ static uint64_t overlay_vfs_read(vfs_node_t *node, uint64_t offset, uint64_t siz
     return vfs_read(effective, offset, size, buffer);
 }
 
-static uint64_t overlay_vfs_write(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buffer) {
+static uint64_t overlay_vfs_write_data(vfs_node_t *node, uint64_t offset,
+                                        uint64_t size, uint8_t *buffer, int writeback) {
     overlay_node_t *onode;
     char *path;
     uint64_t written;
@@ -565,11 +570,22 @@ static uint64_t overlay_vfs_write(vfs_node_t *node, uint64_t offset, uint64_t si
     
     if (!onode->upper_node) return 0;
     
-    written = vfs_write(onode->upper_node, offset, size, buffer);
+    written = writeback ? vfs_writeback(onode->upper_node, offset, size, buffer) :
+                          vfs_write(onode->upper_node, offset, size, buffer);
     if (written > 0) {
         node->length = onode->upper_node->length;
     }
     return written;
+}
+
+static uint64_t overlay_vfs_write(vfs_node_t *node, uint64_t offset,
+                                   uint64_t size, uint8_t *buffer) {
+    return overlay_vfs_write_data(node, offset, size, buffer, 0);
+}
+
+static uint64_t overlay_vfs_writeback(vfs_node_t *node, uint64_t offset,
+                                      uint64_t size, uint8_t *buffer) {
+    return overlay_vfs_write_data(node, offset, size, buffer, 1);
 }
 
 static void overlay_vfs_open(vfs_node_t *node, uint64_t flags) {

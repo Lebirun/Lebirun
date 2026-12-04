@@ -413,6 +413,11 @@ static void fd_release_entry(task_fd_t *tfd) {
     int pty_type;
 
     if (!tfd || !tfd->in_use) return;
+    if (event_descriptor_is_entry(tfd)) {
+        event_descriptor_release(tfd);
+        memset(tfd, 0, sizeof(*tfd));
+        return;
+    }
 
     if (tfd->type == FD_TYPE_SOCKET) {
         socket_release_task_fd(tfd);
@@ -476,6 +481,10 @@ static void fd_retain_entry(task_fd_t *tfd) {
     vfs_node_t *node;
 
     if (!tfd || !tfd->in_use) return;
+    if (event_descriptor_is_entry(tfd)) {
+        event_descriptor_retain(tfd);
+        return;
+    }
     if (tfd->type == FD_TYPE_SOCKET) {
         socket_retain_task_fd(tfd);
         return;
@@ -1595,6 +1604,15 @@ static int sys_fcntl(int fd, const char *cmd_ptr, uint64_t arg_value) {
     if (!current_task) return -ESRCH;
     if (is_socket_fd(fd)) return socket_fcntl(fd, cmd, arg);
     if (fd < 0 || fd >= current_task->fds_capacity || !fd_table[fd].in_use) return -EBADF;
+    if (cmd == F_GETFL || cmd == F_SETFL) {
+        locked = task_fd_lock(current_task);
+        if (event_descriptor_is_entry(task_fd_get(current_task, fd))) {
+            result = event_descriptor_status(&fd_table[fd], cmd == F_SETFL ? &arg : NULL);
+            task_fd_unlock(locked);
+            return cmd == F_SETFL ? 0 : result;
+        }
+        task_fd_unlock(locked);
+    }
     switch (cmd) {
         case F_DUPFD:
         case F_DUPFD_CLOEXEC:
@@ -1624,13 +1642,17 @@ static int sys_fcntl(int fd, const char *cmd_ptr, uint64_t arg_value) {
                 fd_table[fd].flags &= ~(uint64_t)VFS_O_CLOEXEC;
             return 0;
         case F_GETFL:
-            return (int)(fd_table[fd].flags & ~(uint64_t)(VFS_O_CLOEXEC |
+            return (int)(task_fd_status_flags(&fd_table[fd]) & ~(uint64_t)(VFS_O_CLOEXEC |
                 VFS_O_CREAT | VFS_O_EXCL | VFS_O_NOCTTY | VFS_O_TRUNC));
         case F_SETFL:
-            fd_table[fd].flags = (fd_table[fd].flags &
-                ~(uint64_t)(VFS_O_APPEND | VFS_O_NONBLOCK)) |
-                ((uint64_t)arg & (VFS_O_APPEND | VFS_O_NONBLOCK));
-            return 0;
+            locked = task_fd_lock(current_task);
+            result = -EBADF;
+            if (task_fd_get(current_task, fd)) {
+                task_fd_set_status_flags(&fd_table[fd], (uint64_t)arg);
+                result = 0;
+            }
+            task_fd_unlock(locked);
+            return result;
         case F_GETLK:
         case F_SETLK:
         case F_SETLKW:
@@ -1720,7 +1742,7 @@ static int sys_truncate(uint64_t path_ptr, const char *len_ptr, int unused) {
     result = vfs_check_perm(node, VFS_PERM_WRITE);
     if (result == 0) {
         if (node->ops && node->ops->truncate)
-            result = node->ops->truncate(node, length);
+            result = vfs_truncate(node, length);
         else
             result = -EINVAL;
     }
@@ -1746,7 +1768,7 @@ static int sys_ftruncate(int fd, const char *len_ptr, int unused) {
     if (VFS_GET_TYPE(node->flags) == VFS_DIRECTORY) return -EISDIR;
     if (vfs_get_mount_flags_for_node(node) & VFS_MS_RDONLY) return -EROFS;
     if (node->ops && node->ops->truncate)
-        return node->ops->truncate(node, length);
+        return vfs_truncate(node, length);
     return -EINVAL;
 }
 
@@ -1789,7 +1811,7 @@ static int sys_fallocate(int fd, const char *mode_ptr, int64_t offset,
     if (end <= node->length) return 0;
     if (mode & FALLOC_FL_KEEP_SIZE) return 0;
     if (!node->ops || !node->ops->truncate) return -EOPNOTSUPP;
-    return node->ops->truncate(node, end);
+    return vfs_truncate(node, end);
 }
 
 static int sys_umask(int mask, const char *unused1, int unused2) {
@@ -2153,59 +2175,91 @@ static int sys_flock(int fd, int operation) {
                          FILE_LOCK_FLOCK, !(operation & 4));
 }
 
-static int sys_pread64(int fd, void *buf, size_t count, long long offset) {
+static int positional_file_io(int fd, void *buffer, size_t count,
+                              long long offset, int write) {
+    task_fd_io_t append_io __attribute__((cleanup(task_fd_io_end))) = {0};
+    uint8_t stack_buffer[512];
+    uint8_t *data;
     vfs_node_t *node;
     task_fd_t *tfd;
+    uint64_t position;
+    uint64_t transferred;
+    size_t total;
+    size_t chunk;
+    size_t capacity;
+    int append;
+    int error;
 
     if (!current_task) return -ESRCH;
-    if (fd < 0 || fd >= current_task->fds_capacity || !fd_table[fd].in_use) return -EBADF;
-    tfd = &fd_table[fd];
+    tfd = task_fd_get(current_task, fd);
+    if (!tfd) return -EBADF;
     if (FD_TYPE_IS_PIPE(tfd->type) || FD_TYPE_IS_PTY(tfd->type) ||
         tfd->type == FD_TYPE_STDIN || tfd->type == FD_TYPE_STDOUT ||
         tfd->type == FD_TYPE_STDERR) return -ESPIPE;
     if (tfd->type != FD_TYPE_FILE ||
-        (tfd->flags & 3) == VFS_O_WRONLY) return -EBADF;
-    if (!buf) return -EFAULT;
+        (tfd->flags & 3) == (write ? VFS_O_RDONLY : VFS_O_WRONLY)) return -EBADF;
+    if (!buffer) return -EFAULT;
     if (offset < 0) return -EINVAL;
-    node = (vfs_node_t *)tfd->node;
+    node = tfd->node;
     if (!node) return -EBADF;
     if (VFS_GET_TYPE(node->flags) == VFS_DIRECTORY) return -EISDIR;
     if (count > INT32_MAX) count = INT32_MAX;
-    if (node->length > 0) {
-        if ((uint64_t)offset >= node->length) return 0;
-        if (count > node->length - (uint64_t)offset)
-            count = node->length - (uint64_t)offset;
-    }
-    if (!user_access_ok(buf, count, UACCESS_WRITE)) return -EFAULT;
-    user_access_begin();
-    count = vfs_read(node, (uint64_t)offset, count, buf);
+    if (!user_access_ok(buffer, count, write ? UACCESS_READ : UACCESS_WRITE))
+        return -EFAULT;
     user_access_end();
-    return (int)count;
+    append = write && (task_fd_status_flags(tfd) & VFS_O_APPEND);
+    data = stack_buffer;
+    capacity = sizeof(stack_buffer);
+    if (count > capacity) {
+        data = slab_page_alloc(PAGE_SIZE);
+        if (data) capacity = PAGE_SIZE;
+        else data = stack_buffer;
+    }
+    if (append) {
+        task_fd_io_begin_node(&append_io, node);
+        offset = (long long)node->length;
+    }
+    error = 0;
+    for (total = 0; total < count; total += transferred) {
+        chunk = count - total;
+        if (chunk > capacity) chunk = capacity;
+        position = (uint64_t)offset + total;
+        if (!write) {
+            transferred = vfs_read(node, position, chunk, data);
+            if (transferred && transferred <= chunk &&
+                copy_to_user((uint8_t *)buffer + total, data, transferred) < 0) {
+                error = -EFAULT;
+                break;
+            }
+        } else {
+            error = append ?
+                    copy_from_user_nofault(data, (uint8_t *)buffer + total, chunk) :
+                    copy_from_user(data, (uint8_t *)buffer + total, chunk);
+            if (error < 0) {
+                error = -EFAULT;
+                break;
+            }
+            transferred = vfs_write(node, position, chunk, data);
+        }
+        if (transferred > chunk) {
+            error = (int64_t)transferred < 0 ? (int)transferred : -EIO;
+            break;
+        }
+        if (transferred < chunk) {
+            total += transferred;
+            break;
+        }
+    }
+    if (data != stack_buffer) slab_page_free(data, PAGE_SIZE);
+    return total ? (int)total : error;
+}
+
+static int sys_pread64(int fd, void *buf, size_t count, long long offset) {
+    return positional_file_io(fd, buf, count, offset, 0);
 }
 
 static int sys_pwrite64(int fd, const void *buf, size_t count, long long offset) {
-    vfs_node_t *node;
-    task_fd_t *tfd;
-
-    if (!current_task) return -ESRCH;
-    if (fd < 0 || fd >= current_task->fds_capacity || !fd_table[fd].in_use) return -EBADF;
-    tfd = &fd_table[fd];
-    if (FD_TYPE_IS_PIPE(tfd->type) || FD_TYPE_IS_PTY(tfd->type) ||
-        tfd->type == FD_TYPE_STDIN || tfd->type == FD_TYPE_STDOUT ||
-        tfd->type == FD_TYPE_STDERR) return -ESPIPE;
-    if (tfd->type != FD_TYPE_FILE ||
-        (tfd->flags & 3) == VFS_O_RDONLY) return -EBADF;
-    if (!buf) return -EFAULT;
-    if (offset < 0) return -EINVAL;
-    node = (vfs_node_t *)tfd->node;
-    if (!node) return -EBADF;
-    if (VFS_GET_TYPE(node->flags) == VFS_DIRECTORY) return -EISDIR;
-    if (count > INT32_MAX) count = INT32_MAX;
-    if (!user_access_ok(buf, count, UACCESS_READ)) return -EFAULT;
-    user_access_begin();
-    count = vfs_write(node, (uint64_t)offset, count, (uint8_t *)buf);
-    user_access_end();
-    return (int)count;
+    return positional_file_io(fd, (void *)buf, count, offset, 1);
 }
 
 static int sys_copy_file_range(int fd_in, uint64_t off_in_ptr, int fd_out,
@@ -2250,7 +2304,7 @@ static int sys_copy_file_range(int fd_in, uint64_t off_in_ptr, int fd_out,
     if (!input_fd->node || !output_fd->node) return -EBADF;
     if ((input_fd->flags & 3) == VFS_O_WRONLY) return -EBADF;
     if ((output_fd->flags & 3) == VFS_O_RDONLY) return -EBADF;
-    if (output_fd->flags & VFS_O_APPEND) return -EBADF;
+    if (task_fd_status_flags(output_fd) & VFS_O_APPEND) return -EBADF;
     input_node = (vfs_node_t *)input_fd->node;
     output_node = (vfs_node_t *)output_fd->node;
     if (VFS_GET_TYPE(input_node->flags) != VFS_FILE ||

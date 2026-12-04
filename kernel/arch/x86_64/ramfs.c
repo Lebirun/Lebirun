@@ -233,7 +233,7 @@ static void ramfs_dispose_removed_node_locked(ramfs_node_t *node) {
     node->next_sibling = NULL;
     if (vn) {
         vn->parent = NULL;
-        vn->flags |= VFS_EMBEDDED;
+        __atomic_fetch_or(&vn->flags, VFS_EMBEDDED, __ATOMIC_RELAXED);
     }
     refs = vn ? __atomic_load_n(&vn->ref_count, __ATOMIC_ACQUIRE) : 0;
     if (!refs) ramfs_destroy_entry_locked(node);

@@ -1,12 +1,137 @@
 #include "task_priv.h"
 
+void task_release_user_range(task_t *task, uint64_t base, uint64_t end) {
+    uint64_t batch[64];
+    uint64_t page;
+    uint64_t next;
+    uint64_t phys;
+    uint64_t flags;
+    size_t count;
+    size_t i;
+    int changed;
+
+    count = 0;
+    changed = 0;
+    for (page = base; page < end; page = next) {
+        phys = vmm_unmap_page_range_step(task->pml4_phys, page, &flags, &next);
+        if (!phys) continue;
+        changed = 1;
+        task_untrack_user_page(task, phys);
+        if (!(flags & VMM_PTE_NOFREE)) batch[count++] = phys;
+        if (count == sizeof(batch) / sizeof(*batch)) {
+            vmm_user_tlb_sync(task->pml4_phys);
+            for (i = 0; i < count; i++) pfa_cow_release64(batch[i]);
+            count = 0;
+            changed = 0;
+        }
+    }
+    if (changed) {
+        vmm_user_tlb_sync(task->pml4_phys);
+        for (i = 0; i < count; i++) pfa_cow_release64(batch[i]);
+    }
+    vmm_prune_user_range(task->pml4_phys, base, end - base);
+}
+
+static uint16_t task_mmap_node_bit(vfs_node_t *node) {
+    uintptr_t address;
+
+    address = (uintptr_t)node;
+    return (uint16_t)(1U << (((address >> 4) ^ (address >> 12)) & 15));
+}
+
+static void task_invalidate_file_range(task_t *task, vfs_node_t *node,
+                                       uint64_t first_invalid) {
+    task_file_map_t *area;
+    uint64_t start;
+    uint64_t skip;
+    int i;
+
+    for (i = 0; i < task->vm->file_map_count; i++) {
+        area = &task->vm->file_maps[i];
+        if (area->node != node || !(area->map_flags & TASK_VMA_MMAP_FILE))
+            continue;
+        skip = first_invalid > area->offset ? first_invalid - area->offset : 0;
+        if (skip >= area->memsz) continue;
+        start = area->vaddr + skip;
+        task_release_user_range(task, start, area->vaddr + area->memsz);
+    }
+}
+
+void task_invalidate_file_mappings(vfs_node_t *node, uint64_t size) {
+    task_t *task;
+    task_t *next;
+    task_vm_t *vm;
+    uint64_t first_invalid;
+    uint64_t generation;
+    int complete;
+    uint16_t bit;
+
+    if (size > UINT64_MAX - (PAGE_SIZE - 1)) return;
+    first_invalid = (size + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    bit = task_mmap_node_bit(node);
+    do {
+        lock_scheduler();
+        generation = task_vm_fork_generation;
+        task = all_tasks_head;
+        if (task) task->refs++;
+        unlock_scheduler();
+        while (task) {
+            lock_scheduler();
+            vm = task->is_user && task->state != TASK_DEAD && task->pml4_phys ?
+                 task->vm : NULL;
+            if (vm && !(__atomic_load_n(&vm->mmap_node_bits, __ATOMIC_ACQUIRE) & bit))
+                vm = NULL;
+            if (vm && !mutex_trylock(&vm->lock)) {
+                unlock_scheduler();
+                schedule();
+                continue;
+            }
+            unlock_scheduler();
+            if (vm) {
+                task_invalidate_file_range(task, node, first_invalid);
+                mutex_unlock(&vm->lock);
+            }
+            lock_scheduler();
+            next = task->all_next;
+            if (next) next->refs++;
+            task->refs--;
+            task = next;
+            unlock_scheduler();
+        }
+        lock_scheduler();
+        complete = generation == task_vm_fork_generation;
+        unlock_scheduler();
+    } while (!complete);
+}
+
+int task_sync_file_mapping(task_t *task, task_file_map_t *area, uint64_t start,
+                           uint64_t finish, uint8_t **buffer) {
+    uint64_t position;
+    uint64_t phys;
+    uint64_t flags;
+    uint64_t chunk;
+    int result;
+
+    if (!(area->map_flags & TASK_VMA_MAYWRITE)) return 0;
+    for (position = start; position < finish; position += chunk) {
+        chunk = finish - position;
+        if (chunk > PAGE_SIZE) chunk = PAGE_SIZE;
+        flags = vmm_get_flags_in_pml4(task->pml4_phys, position);
+        if (!(flags & VMM_PTE_PRESENT)) continue;
+        if (!(flags & VMM_PTE_DIRTY)) {
+            phys = vmm_get_phys_in_pml4(task->pml4_phys, position);
+            if (!phys || pfa_mapped_file_dirty(phys) <= 0) continue;
+        }
+        result = vfs_write_mapped(area->node, area->offset + position - area->vaddr,
+                                  chunk, task->pml4_phys, position, buffer);
+        if (result < 0) return result;
+    }
+    return 0;
+}
+
 void task_clear_file_mappings(task_t *t) {
     uint8_t *buffer;
-    uint64_t position;
-    uint64_t end;
-    uint64_t chunk;
-    uint64_t file_position;
-    uint64_t written;
+    task_file_map_t *area;
     int i;
 
     if (!t) return;
@@ -17,37 +142,17 @@ void task_clear_file_mappings(task_t *t) {
     }
     buffer = NULL;
     for (i = 0; i < t->vm->file_map_count; i++) {
-        if (t->pml4_phys && t->vm->file_maps[i].node &&
-            (t->vm->file_maps[i].map_flags &
-             (TASK_VMA_SHARED | TASK_VMA_FILE | TASK_VMA_MAYWRITE)) ==
+        area = &t->vm->file_maps[i];
+        if (!area->node) continue;
+        if (t->pml4_phys &&
+            (area->map_flags & (TASK_VMA_SHARED | TASK_VMA_FILE | TASK_VMA_MAYWRITE)) ==
             (TASK_VMA_SHARED | TASK_VMA_FILE | TASK_VMA_MAYWRITE)) {
-            position = t->vm->file_maps[i].vaddr;
-            end = position + t->vm->file_maps[i].filesz;
-            while (position < end) {
-                chunk = end - position;
-                if (chunk > PAGE_SIZE) chunk = PAGE_SIZE;
-                if (!vmm_get_phys_in_pml4(t->pml4_phys, position)) {
-                    position += chunk;
-                    continue;
-                }
-                if (!buffer) {
-                    buffer = (uint8_t *)slab_page_alloc(PAGE_SIZE);
-                    if (!buffer) break;
-                }
-                vmm_read_from_pml4(t->pml4_phys, position, buffer, chunk);
-                file_position = t->vm->file_maps[i].offset + position -
-                                t->vm->file_maps[i].vaddr;
-                written = vfs_write(t->vm->file_maps[i].node, file_position,
-                                    chunk, buffer);
-                if (written != chunk) break;
-                position += chunk;
-            }
-            vfs_sync_node(t->vm->file_maps[i].node, 0);
+            task_sync_file_mapping(t, area, area->vaddr,
+                                   area->vaddr + area->filesz, &buffer);
+            vfs_sync_node(area->node, 0);
         }
-        if (t->vm->file_maps[i].node) {
-            vfs_close(t->vm->file_maps[i].node);
-            t->vm->file_maps[i].node = NULL;
-        }
+        vfs_close(area->node);
+        area->node = NULL;
     }
     if (buffer) slab_page_free(buffer, PAGE_SIZE);
     kfree(t->vm->file_maps);
@@ -66,12 +171,6 @@ void task_release_file_mappings(task_file_map_t *maps, int count) {
         }
     }
     kfree(maps);
-}
-
-void task_exec_abort_vm(task_t *t, task_vm_t *old_vm) {
-    task_clear_file_mappings(t);
-    kfree(t->vm);
-    t->vm = old_vm;
 }
 
 int task_track_user_page(task_t *task, uint64_t phys) {
@@ -191,6 +290,11 @@ int task_add_vm_area(task_t *task, vfs_node_t *node, uint64_t vaddr,
     area->offset = offset;
     area->flags = flags;
     area->map_flags = map_flags;
+    if (node && (map_flags & TASK_VMA_MMAP_FILE)) {
+        __atomic_fetch_or(&task->vm->mmap_node_bits, task_mmap_node_bit(node),
+                          __ATOMIC_RELEASE);
+        __atomic_fetch_or(&node->flags, VFS_MMAP, __ATOMIC_RELEASE);
+    }
     if (node && !(flags & VMM_PTE_WRITE))
         area->map_flags |= TASK_VMA_CLEAN;
     if (node) vfs_open(node, 0);

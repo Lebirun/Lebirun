@@ -132,7 +132,8 @@ static int user_copy_page(uint64_t address, uint8_t *kbuf, uint64_t size,
                               write);
 }
 
-static int user_copy(uint64_t address, void *buf, size_t size, int access) {
+static int user_copy(uint64_t address, void *buf, size_t size, int access,
+                      int fault_in) {
     uint8_t *kbuf;
     uint64_t chunk;
     size_t left;
@@ -153,7 +154,7 @@ static int user_copy(uint64_t address, void *buf, size_t size, int access) {
         chunk = PAGE_SIZE - (address & (PAGE_SIZE - 1));
         if (chunk > size) chunk = size;
         if (user_copy_page(address, kbuf, chunk, write) < 0 &&
-            (!user_page_access_ok(address & ~(PAGE_SIZE - 1), access) ||
+            (!fault_in || !user_page_access_ok(address & ~(PAGE_SIZE - 1), access) ||
              user_copy_page(address, kbuf, chunk, write) < 0))
             return -1;
         address += chunk;
@@ -165,17 +166,22 @@ static int user_copy(uint64_t address, void *buf, size_t size, int access) {
 
 int copy_from_user(void *dest, const void *src, size_t size) {
     if (!dest) return -1;
-    return user_copy((uint64_t)(uintptr_t)src, dest, size, UACCESS_READ);
+    return user_copy((uint64_t)(uintptr_t)src, dest, size, UACCESS_READ, 1);
+}
+
+int copy_from_user_nofault(void *dest, const void *src, size_t size) {
+    if (!dest) return -1;
+    return user_copy((uint64_t)(uintptr_t)src, dest, size, UACCESS_READ, 0);
 }
 
 int copy_to_user(void *dest, const void *src, size_t size) {
     if (!src) return -1;
     return user_copy((uint64_t)(uintptr_t)dest, (void *)src, size,
-                     UACCESS_WRITE);
+                     UACCESS_WRITE, 1);
 }
 
 int clear_user(void *dest, size_t size) {
-    return user_copy((uint64_t)(uintptr_t)dest, NULL, size, UACCESS_WRITE);
+    return user_copy((uint64_t)(uintptr_t)dest, NULL, size, UACCESS_WRITE, 1);
 }
 
 int strnlen_user(const char *src, size_t max_size, size_t *length) {

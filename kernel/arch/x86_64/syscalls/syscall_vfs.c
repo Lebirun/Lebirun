@@ -344,7 +344,7 @@ int syscall_vfs_open_resolved(char *path, int flags, int mode) {    uint64_t cre
     }
 
     if ((flags & VFS_O_TRUNC) && node->ops && node->ops->truncate) {
-        ret = node->ops->truncate(node, 0);
+        ret = vfs_truncate(node, 0);
         if (ret != 0) {
             vfs_release(node);
             return ret < 0 ? ret : -EIO;
@@ -450,6 +450,12 @@ static int vfs_close_fd(int fd) {
     if (!current_task->fds[fd].in_use) return -EBADF;
 
     tfd = &current_task->fds[fd];
+    if (event_descriptor_is_entry(tfd)) {
+        event_descriptor_release(tfd);
+        memset(tfd, 0, sizeof(*tfd));
+        task_fd_reclaim_unused(current_task);
+        return 0;
+    }
     p = NULL;
     node = NULL;
     release_flock = 1;

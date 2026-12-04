@@ -292,7 +292,7 @@ static void free_socket(int idx, int graceful);
 int is_socket_fd(int fd);
 extern int task_has_pending_signals(void);
 
-static int socket_descriptor_index(task_fd_t *descriptor) {
+static int socket_descriptor_index(const task_fd_t *descriptor) {
     uintptr_t encoded;
 
     if (!descriptor || !descriptor->in_use ||
@@ -559,9 +559,11 @@ static void socket_reclaim_storage(void) {
 
 void socket_close_task(task_t *task) {
     int i;
+    int locked;
     int idx;
 
     if (!task || !task->fds) return;
+    locked = task_fd_lock(task);
     spin_lock(&socket_table_lock);
     for (i = 0; i < task->fds_capacity; i++) {
         if (!task->fds[i].in_use || task->fds[i].type != FD_TYPE_SOCKET)
@@ -572,6 +574,7 @@ void socket_close_task(task_t *task) {
     }
     socket_reclaim_storage();
     spin_unlock(&socket_table_lock);
+    task_fd_unlock(locked);
     descriptor_ready_notify();
 }
 
@@ -2916,14 +2919,17 @@ static int sys_shutdown(int sockfd, const char *how_ptr, int unused) {
     return 0;
 }
 
-void socket_poll_sequence(int fd, uint64_t *input, uint64_t *output) {
+void socket_poll_sequence_entry(const task_fd_t *entry, uint64_t *input, uint64_t *output) {
     socket_t *sock;
     socket_t *peer;
+    int index;
 
     *input = 0;
     *output = 0;
     spin_lock(&socket_table_lock);
-    sock = get_socket(fd);
+    index = socket_descriptor_index(entry);
+    sock = index >= 0 && index < socket_capacity && sockets[index].in_use ?
+           &sockets[index] : NULL;
     if (sock) {
         *input = sock->read_sequence;
         if (sock->tcp) {
@@ -2939,28 +2945,30 @@ void socket_poll_sequence(int fd, uint64_t *input, uint64_t *output) {
     spin_unlock(&socket_table_lock);
 }
 
-int socket_poll_events(int fd) {
+int socket_poll_events_entry(const task_fd_t *entry) {
     int events;
     int readable;
     int writable;
+    int index;
     socket_t *sock;
     socket_t *peer;
 
     spin_lock(&socket_table_lock);
-    sock = get_socket(fd);
-    if (!sock) {
+    index = socket_descriptor_index(entry);
+    if (index < 0 || index >= socket_capacity || !sockets[index].in_use) {
         spin_unlock(&socket_table_lock);
         return 0;
     }
+    sock = &sockets[index];
     if (sock->domain == AF_INET) {
         spin_unlock(&socket_table_lock);
         netif_poll_all();
         spin_lock(&socket_table_lock);
-        sock = get_socket(fd);
-        if (!sock) {
+        if (index >= socket_capacity || !sockets[index].in_use) {
             spin_unlock(&socket_table_lock);
             return 0;
         }
+        sock = &sockets[index];
     }
     
     events = 0;
@@ -2984,10 +2992,11 @@ int socket_poll_events(int fd) {
     if (sock->tcp && sock->tcp->recv_buffer_head != sock->tcp->recv_buffer_tail) {
         events |= 0x01;
     }
-    if (sock->tcp && sock->tcp->recv_buffer_head == sock->tcp->recv_buffer_tail &&
-        (sock->tcp->state == TCP_STATE_CLOSE_WAIT ||
-         sock->tcp->state == TCP_STATE_CLOSED)) {
-        events |= 0x11;
+    if (sock->tcp && (sock->tcp->state == TCP_STATE_CLOSE_WAIT ||
+                     sock->tcp->state == TCP_STATE_CLOSED)) {
+        events |= 0x2001;
+        if (sock->tcp->recv_buffer_head == sock->tcp->recv_buffer_tail)
+            events |= 0x10;
     }
     if (sock->udp && sock->udp->has_data) events |= 0x01;
     
@@ -3021,11 +3030,16 @@ int socket_poll_events(int fd) {
     if (sock->shut_rd) {
         events |= 0x10;
     }
-    if (sock->domain == AF_UNIX && sock->state == SOCKSTATE_CONNECTED &&
-        (sock->peer_socket < 0 || sock->peer_write_closed))
-        events |= 0x11;
+    if (sock->domain == AF_UNIX && sock->state == SOCKSTATE_CONNECTED) {
+        if (sock->peer_write_closed || sock->peer_socket < 0) events |= 0x2001;
+        if (sock->peer_socket < 0) events |= 0x10;
+    }
     spin_unlock(&socket_table_lock);
     return events;
+}
+
+int socket_poll_events(int fd) {
+    return socket_poll_events_entry(task_fd_get(current_task, fd));
 }
 
 int is_socket_fd(int fd) {

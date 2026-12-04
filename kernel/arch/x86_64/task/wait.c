@@ -69,6 +69,7 @@ typedef struct descriptor_wait_filter {
     task_t *task;
     const uint64_t *keys;
     int count;
+    int owned;
     struct descriptor_wait_filter *next;
 } descriptor_wait_filter_t;
 
@@ -80,7 +81,7 @@ static void descriptor_filter_remove_locked(task_t *task) {
     link = &descriptor_wait_filters;
     while (*link) {
         if ((*link)->task == task) {
-            kfree((void *)(*link)->keys);
+            if ((*link)->owned) kfree((void *)(*link)->keys);
             *link = (*link)->next;
             return;
         }
@@ -296,30 +297,31 @@ void descriptor_ready_try_drain_irq(void) {
 
 static int descriptor_ready_wait_keys(uint64_t generation, uint64_t timeout_ticks,
                                       const uint64_t *keys, int count,
-                                      int interruptible) {
+                                      int interruptible, int owned) {
     uint64_t wake_deadline_ns;
     int changed;
     descriptor_wait_filter_t filter;
 
     if (!current_task) {
-        kfree((void *)keys);
+        if (owned) kfree((void *)keys);
         return 0;
     }
     lock_scheduler();
     if (descriptor_ready_generation() != generation) {
         unlock_scheduler();
-        kfree((void *)keys);
+        if (owned) kfree((void *)keys);
         return 1;
     }
     if (timeout_ticks == 0 || current_task->in_wait_queue ||
         current_task->waiting_queue) {
         unlock_scheduler();
-        kfree((void *)keys);
+        if (owned) kfree((void *)keys);
         return 0;
     }
     filter.task = current_task;
     filter.keys = keys;
     filter.count = count;
+    filter.owned = owned;
     filter.next = descriptor_wait_filters;
     descriptor_wait_filters = &filter;
     current_task->wait_next = descriptor_ready_waitq.head;
@@ -353,7 +355,12 @@ static int descriptor_ready_wait_keys(uint64_t generation, uint64_t timeout_tick
 
 int descriptor_ready_wait_owned_keys(uint64_t generation, uint64_t timeout_ticks,
                                      const uint64_t *keys, int count) {
-    return descriptor_ready_wait_keys(generation, timeout_ticks, keys, count, 1);
+    return descriptor_ready_wait_keys(generation, timeout_ticks, keys, count, 1, 1);
+}
+
+int descriptor_ready_wait_key(uint64_t generation, uint64_t timeout_ticks,
+                              uint64_t key) {
+    return descriptor_ready_wait_keys(generation, timeout_ticks, &key, 1, 1, 0);
 }
 
 int waitq_wait_cond(wait_queue_t *q, int (*cond)(void *), void *arg,
@@ -392,7 +399,7 @@ int waitq_wait_cond(wait_queue_t *q, int (*cond)(void *), void *arg,
 }
 
 int descriptor_ready_wait(uint64_t generation, uint64_t timeout_ticks) {
-    return descriptor_ready_wait_keys(generation, timeout_ticks, NULL, 0, 0);
+    return descriptor_ready_wait_keys(generation, timeout_ticks, NULL, 0, 0, 0);
 }
 
 void sleep_ticks(uint64_t ticks) {

@@ -12,6 +12,7 @@
 #include <lebirun/squashfs.h>
 #include <string.h>
 #include <stddef.h>
+#include <errno.h>
 
 extern void overlay_flush_cache(void);
 extern void squashfs_flush_cache(void);
@@ -154,7 +155,7 @@ int vfs_node_set_name_n(vfs_node_t *node, const char *name, size_t length) {
     vfs_node_release_name(node);
     if (copy) {
         node->dynamic_name = copy;
-        node->flags |= VFS_NAME_DYNAMIC;
+        __atomic_fetch_or(&node->flags, VFS_NAME_DYNAMIC, __ATOMIC_RELAXED);
     } else {
         memcpy(node->name, name, length);
         node->name[length] = '\0';
@@ -167,7 +168,7 @@ void vfs_node_release_name(vfs_node_t *node) {
     if (node->flags & VFS_NAME_DYNAMIC) {
         if (node->dynamic_name) kfree(node->dynamic_name);
         node->dynamic_name = NULL;
-        node->flags &= ~VFS_NAME_DYNAMIC;
+        __atomic_fetch_and(&node->flags, ~VFS_NAME_DYNAMIC, __ATOMIC_RELAXED);
     }
     node->name[0] = '\0';
 }
@@ -689,13 +690,13 @@ int KERNEL_INIT vfs_remove_mount(const char *mountpoint) {
 }
 
 uint64_t vfs_read(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buffer) {
-    if (!node || !buffer) return 0;
-    
-    if (node->read) {
-        return node->read(node, offset, size, buffer);
-    }
-    
-    return 0;
+    uint64_t read;
+
+    if (!node || !buffer || !node->read) return 0;
+    read = node->read(node, offset, size, buffer);
+    if (read <= size && VFS_GET_TYPE(node->flags) == VFS_FILE)
+        pfa_copy_mapped_file(node, offset, read, buffer, 0);
+    return read;
 }
 
 uint64_t vfs_read_phys_page(vfs_node_t *node, uint64_t offset, uint64_t size,
@@ -730,15 +731,78 @@ uint64_t vfs_read_phys_page(vfs_node_t *node, uint64_t offset, uint64_t size,
 }
 
 uint64_t vfs_write(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buffer) {
+    task_fd_io_t io __attribute__((cleanup(task_fd_io_end))) = {0};
+    task_fd_io_t access __attribute__((cleanup(task_fd_io_end))) = {0};
+    uint64_t written;
+    int nested;
+
+    if (!node || !buffer || !node->write) return 0;
+    task_fd_io_begin_node(&io, node);
+    nested = node->ops && node->ops->writeback;
+    if (!nested) task_fd_io_begin_node_access(&access, node);
+    written = node->write(node, offset, size, buffer);
+    if (written && written <= size) {
+        if (nested) task_fd_io_begin_node_access(&access, node);
+        if (VFS_GET_TYPE(node->flags) == VFS_FILE)
+            pfa_copy_mapped_file(node, offset, written, buffer, 1);
+        inotify_notify(node, 0x00000002U, NULL);
+    }
+    return written;
+}
+
+int vfs_truncate(vfs_node_t *node, uint64_t size) {
+    task_fd_io_t io __attribute__((cleanup(task_fd_io_end))) = {0};
+    task_fd_io_t access __attribute__((cleanup(task_fd_io_end))) = {0};
+    uint64_t previous;
+    uint64_t length;
+    int result;
+
+    if (!node || !node->ops || !node->ops->truncate) return -EOPNOTSUPP;
+    task_fd_io_begin_node(&io, node);
+    task_fd_io_begin_node_access(&access, node);
+    previous = node->length;
+    result = node->ops->truncate(node, size);
+    length = node->length;
+    if (length < previous &&
+        (__atomic_load_n(&node->flags, __ATOMIC_ACQUIRE) & VFS_MMAP)) {
+        pfa_zero_mapped_file_tail(node, length);
+        task_fd_io_end(&access);
+        task_invalidate_file_mappings(node, length);
+        task_fd_io_end(&io);
+        pfa_collect_file_pages();
+    }
+    return result;
+}
+
+uint64_t vfs_writeback(vfs_node_t *node, uint64_t offset, uint64_t size,
+                       uint8_t *buffer) {
+    task_fd_io_t access __attribute__((cleanup(task_fd_io_end))) = {0};
+    write_type_t write;
     uint64_t written;
 
-    if (!node || !buffer) return 0;
-    if (node->write) {
-        written = node->write(node, offset, size, buffer);
-        if (written) inotify_notify(node, 0x00000002U, NULL);
-        return written;
+    task_fd_io_begin_node_access(&access, node);
+    if (offset >= node->length) return 0;
+    if (size > node->length - offset) size = node->length - offset;
+    write = node->ops && node->ops->writeback ? node->ops->writeback : node->write;
+    if (!write) return (uint64_t)-EIO;
+    written = write(node, offset, size, buffer);
+    if (written && written <= size) inotify_notify(node, 0x00000002U, NULL);
+    return written;
+}
+
+int vfs_write_mapped(vfs_node_t *node, uint64_t offset, uint64_t size,
+                     uint64_t pml4, uint64_t address, uint8_t **buffer) {
+    task_fd_io_t access __attribute__((cleanup(task_fd_io_end))) = {0};
+
+    task_fd_io_begin_node_access(&access, node);
+    if (offset >= node->length) return 0;
+    if (size > node->length - offset) size = node->length - offset;
+    if (!*buffer) {
+        *buffer = slab_page_alloc(PAGE_SIZE);
+        if (!*buffer) return -ENOMEM;
     }
-    return 0;
+    vmm_read_from_pml4(pml4, address, *buffer, size);
+    return vfs_writeback(node, offset, size, *buffer) == size ? 0 : -EIO;
 }
 
 uint64_t vfs_transfer_window_size(vfs_node_t *node) {
@@ -797,15 +861,23 @@ uint64_t vfs_transfer_read_view(vfs_node_t *node, uint64_t offset,
 uint64_t vfs_transfer_write(vfs_node_t *node, uint64_t offset, uint64_t size,
                             uint8_t *buffer, uint8_t *scratch,
                             uint64_t scratch_capacity) {
+    task_fd_io_t io __attribute__((cleanup(task_fd_io_end))) = {0};
+    task_fd_io_t access __attribute__((cleanup(task_fd_io_end))) = {0};
     uint64_t written;
 
     if (!node || !buffer) return 0;
+    task_fd_io_begin_node(&io, node);
+    task_fd_io_begin_node_access(&access, node);
     written = ext4_transfer_write(node, offset, size, buffer, scratch,
                                   scratch_capacity);
     if (written != UINT64_MAX) {
-        if (written) inotify_notify(node, 0x00000002U, NULL);
+        if (written && written <= size) {
+            pfa_copy_mapped_file(node, offset, written, buffer, 1);
+            inotify_notify(node, 0x00000002U, NULL);
+        }
         return written;
     }
+    task_fd_io_end(&access);
     return vfs_write(node, offset, size, buffer);
 }
 

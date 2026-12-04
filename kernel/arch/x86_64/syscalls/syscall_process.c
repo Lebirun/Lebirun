@@ -386,6 +386,8 @@ typedef struct {
     pid_t pid;
     pid_t owner_pid;
     int flags;
+    int target_next;
+    task_t *target;
 } pidfd_entry_t;
 
 static pidfd_entry_t *pidfds;
@@ -420,7 +422,6 @@ static int sys_pidfd_open(int pid, unsigned int flags) {
         mutex_unlock(&pidfd_lock);
         return -ESRCH;
     }
-    task_release_ref(target);
     idx = -1;
     for (i = 0; i < pidfd_capacity; i++) {
         if (!pidfds[i].in_use) {
@@ -431,16 +432,28 @@ static int sys_pidfd_open(int pid, unsigned int flags) {
     if (idx < 0) {
         if (pidfd_capacity >= PIDFD_END_FD - PIDFD_BASE_FD ||
             pidfd_grow() < 0) {
+            task_release_ref(target);
             mutex_unlock(&pidfd_lock);
             return -EMFILE;
         }
         idx = pidfd_capacity / 2;
+    }
+    lock_scheduler();
+    if (target->state == TASK_DEAD) {
+        unlock_scheduler();
+        task_release_ref(target);
+        mutex_unlock(&pidfd_lock);
+        return -ESRCH;
     }
     memset(&pidfds[idx], 0, sizeof(pidfd_entry_t));
     pidfds[idx].in_use = 1;
     pidfds[idx].pid = (pid_t)pid;
     pidfds[idx].owner_pid = current_task->pid;
     pidfds[idx].flags = (int)flags;
+    pidfds[idx].target = target;
+    pidfds[idx].target_next = target->pidfd_head;
+    __atomic_store_n(&target->pidfd_head, idx + 1, __ATOMIC_RELEASE);
+    unlock_scheduler();
     mutex_unlock(&pidfd_lock);
     return PIDFD_BASE_FD + idx;
 }
@@ -479,7 +492,7 @@ int pidfd_is_fd(int fd) {
 }
 
 int pidfd_poll_events(int fd) {
-    task_t *target;
+    pidfd_entry_t *entry;
     int index;
     int events;
 
@@ -489,36 +502,44 @@ int pidfd_poll_events(int fd) {
     mutex_lock(&pidfd_lock);
     if (index < pidfd_capacity && pidfds[index].in_use && current_task &&
         pidfds[index].owner_pid == current_task->pid) {
-        if (!pidfds[index].exited) {
-            target = task_find_retain(pidfds[index].pid);
-            if (!target || target->state == TASK_DEAD) pidfds[index].exited = 1;
-            task_release_ref(target);
-        }
-        events = pidfds[index].exited ? 0x001 : 0;
+        entry = &pidfds[index];
+        events = entry->exited || (entry->target && entry->target->state == TASK_DEAD) ?
+                 0x001 : 0;
     }
     mutex_unlock(&pidfd_lock);
     return events;
 }
 
-void pidfd_notify_exit(pid_t pid) {
-    int i;
-    int changed;
+void pidfd_notify_exit(task_t *task) {
+    int index;
 
-    changed = 0;
+    if (!__atomic_load_n(&task->pidfd_head, __ATOMIC_ACQUIRE)) return;
     mutex_lock(&pidfd_lock);
-    for (i = 0; i < pidfd_capacity; i++) {
-        if (!pidfds[i].in_use || pidfds[i].pid != pid || pidfds[i].exited)
-            continue;
-        pidfds[i].exited = 1;
-        changed = 1;
+    while (task->pidfd_head) {
+        index = task->pidfd_head - 1;
+        __atomic_store_n(&task->pidfd_head, pidfds[index].target_next,
+                         __ATOMIC_RELEASE);
+        pidfds[index].target_next = 0;
+        pidfds[index].target = NULL;
+        pidfds[index].exited = 1;
+        task_release_ref(task);
+        descriptor_ready_notify_key((uint64_t)(PIDFD_BASE_FD + index));
     }
     mutex_unlock(&pidfd_lock);
-    if (changed) descriptor_ready_notify();
 }
 
-void pidfd_wake_waiters(void) {
-    if (__atomic_load_n(&pidfd_capacity, __ATOMIC_RELAXED))
-        descriptor_ready_notify_irq();
+static void pidfd_clear(int index) {
+    task_t *target;
+    int *link;
+
+    target = pidfds[index].target;
+    if (target) {
+        link = &target->pidfd_head;
+        while (*link != index + 1) link = &pidfds[*link - 1].target_next;
+        __atomic_store_n(link, pidfds[index].target_next, __ATOMIC_RELEASE);
+        task_release_ref(target);
+    }
+    memset(&pidfds[index], 0, sizeof(pidfd_entry_t));
 }
 
 int pidfd_close_fd(int fd) {
@@ -534,7 +555,7 @@ int pidfd_close_fd(int fd) {
         mutex_unlock(&pidfd_lock);
         return -EBADF;
     }
-    memset(&pidfds[idx], 0, sizeof(pidfd_entry_t));
+    pidfd_clear(idx);
     any = 0;
     for (i = 0; i < pidfd_capacity; i++) {
         if (pidfds[i].in_use) {
@@ -603,7 +624,7 @@ void pidfd_close_task(pid_t pid) {
     any = 0;
     for (i = 0; i < pidfd_capacity; i++) {
         if (pidfds[i].in_use && pidfds[i].owner_pid == pid)
-            memset(&pidfds[i], 0, sizeof(pidfd_entry_t));
+            pidfd_clear(i);
         if (pidfds[i].in_use) any = 1;
     }
     if (!any) {

@@ -372,6 +372,7 @@ static int task_exec_with_args_common(
     int argv_table_index;
     int envp_table_index;
     task_vm_t *old_vm;
+    task_vm_t *new_vm;
     task_t *leader;
     int load_errno;
     uint64_t new_user_brk;
@@ -486,10 +487,9 @@ static int task_exec_with_args_common(
     old_pd = current_task->pml4_phys;
     old_vm = current_task->vm;
     new_pd = vmm_create_pml4();
-    current_task->vm = new_pd ? task_vm_alloc() : NULL;
-    if (!current_task->vm) {
+    new_vm = new_pd ? task_vm_alloc() : NULL;
+    if (!new_vm) {
         task_error("task_exec_with_args: failed to create page directory\n");
-        current_task->vm = old_vm;
         if (new_pd) vmm_free_pml4(new_pd);
         task_free_owned_exec_args(argc, k_argv, envc, k_envp);
         if (kernel_bin) kfree(kernel_bin);
@@ -521,7 +521,7 @@ static int task_exec_with_args_common(
                      KERR_ENOMEM : KERR_ENOEXEC;
         task_error("task_exec_with_args: ELF loading failed code=%d\n", load_result);
         task_file_map_list_release(&new_file_maps);
-        task_exec_abort_vm(current_task, old_vm);
+        kfree(new_vm);
         if (elf_pages) kfree(elf_pages);
         vmm_free_pml4(new_pd);
         task_free_owned_exec_args(argc, k_argv, envc, k_envp);
@@ -529,7 +529,6 @@ static int task_exec_with_args_common(
         task_set_exec_state(current_task, 0);
         return -load_errno;
     }
-    if (use_node) task_file_map_list_adopt(current_task, &new_file_maps);
 
     if (kernel_bin) kfree(kernel_bin);
 
@@ -537,7 +536,8 @@ static int task_exec_with_args_common(
     stack_pages = vmm_map_range_in_pml4_tracked(new_pd, stack_top - USER_STACK_GAP - stack_size, stack_size, 0x7 | VMM_PTE_NX, &stack_page_count);
     if (!stack_pages) {
         task_error("task_exec_with_args: failed to map stack\n");
-        task_exec_abort_vm(current_task, old_vm);
+        task_file_map_list_release(&new_file_maps);
+        kfree(new_vm);
         if (elf_pages) kfree(elf_pages);
         vmm_free_pml4(new_pd);
         task_free_owned_exec_args(argc, k_argv, envc, k_envp);
@@ -553,7 +553,8 @@ static int task_exec_with_args_common(
     if (elf_page_count > UINT64_MAX - stack_page_count ||
         total_pages == 0 || total_pages > SIZE_MAX / sizeof(uint64_t)) {
         task_error("task_exec_with_args: invalid total_pages=%u\n", total_pages);
-        task_exec_abort_vm(current_task, old_vm);
+        task_file_map_list_release(&new_file_maps);
+        kfree(new_vm);
         kfree(elf_pages);
         kfree(stack_pages);
         task_free_owned_exec_args(argc, k_argv, envc, k_envp);
@@ -564,7 +565,8 @@ static int task_exec_with_args_common(
 
     if (total_pages > UINT64_MAX / PAGE_SIZE ||
         !task_memory_total_allows(current_task, total_pages * PAGE_SIZE)) {
-        task_exec_abort_vm(current_task, old_vm);
+        task_file_map_list_release(&new_file_maps);
+        kfree(new_vm);
         kfree(elf_pages);
         kfree(stack_pages);
         task_free_owned_exec_args(argc, k_argv, envc, k_envp);
@@ -591,7 +593,8 @@ static int task_exec_with_args_common(
         tbl_heap = 1;
     }
     if (!tbl_buf) {
-        task_exec_abort_vm(current_task, old_vm);
+        task_file_map_list_release(&new_file_maps);
+        kfree(new_vm);
         vmm_free_pml4(new_pd);
         task_free_owned_exec_args(argc, k_argv, envc, k_envp);
         task_set_exec_state(current_task, 0);
@@ -695,7 +698,8 @@ static int task_exec_with_args_common(
                                                elf_info.entry_point;
     if (entry_to_use >= 0x0000800000000000ULL ||
         (!use_node && !vmm_get_phys_in_pml4(new_pd, entry_to_use & ~0xFFFULL))) {
-        task_exec_abort_vm(current_task, old_vm);
+        task_file_map_list_release(&new_file_maps);
+        kfree(new_vm);
         vmm_free_pml4(new_pd);
         task_free_owned_exec_args(argc, k_argv, envc, k_envp);
         task_set_exec_state(current_task, 0);
@@ -703,7 +707,8 @@ static int task_exec_with_args_common(
     }
 
     if (task_fd_unshare(current_task) < 0) {
-        task_exec_abort_vm(current_task, old_vm);
+        task_file_map_list_release(&new_file_maps);
+        kfree(new_vm);
         vmm_free_pml4(new_pd);
         task_free_owned_exec_args(argc, k_argv, envc, k_envp);
         task_set_exec_state(current_task, 0);
@@ -758,13 +763,19 @@ static int task_exec_with_args_common(
         task_reset_signals_on_exec();
     }
 
-    current_task->vm->user_pages_count = total_pages;
-    current_task->vm->user_brk = new_user_brk;
-    current_task->vm->user_brk_start = new_user_brk;
-    current_task->vm->mmap_next_addr = task_random_mmap_base();
+    new_vm->user_pages_count = total_pages;
+    new_vm->user_brk = new_user_brk;
+    new_vm->user_brk_start = new_user_brk;
+    new_vm->mmap_next_addr = task_random_mmap_base();
+    mutex_lock(&old_vm->lock);
+    lock_scheduler();
+    current_task->vm = new_vm;
+    task_file_map_list_adopt(current_task, &new_file_maps);
     current_task->stack_size = stack_size;
     current_task->pml4_phys = new_pd;
     current_task->cr3 = new_pd;
+    unlock_scheduler();
+    mutex_unlock(&old_vm->lock);
     regs->entry_cr3 = new_pd;
     regs->return_cr3 = new_pd;
     regs->saved_entry_cr3 = new_pd;
