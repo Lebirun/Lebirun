@@ -14,13 +14,15 @@
 #define LEBTLS_SUITE_AES_128_GCM_SHA256 0x1301
 
 #define LEBTLS_HS_CLIENT_HELLO 1
+#define LEBTLS_SIG_MLDSA87 0x0906
+
+#define LEBTLS_KEY_RSA 1
+#define LEBTLS_KEY_EC 2
+#define LEBTLS_KEY_MLDSA87 3
 
 struct tls_conn {
     tcp_socket_t *tcp;
     char *host;
-    uint8_t *transcript;
-    uint64_t transcript_len;
-    uint64_t transcript_cap;
     uint8_t *stash;
     uint64_t stash_len;
     uint64_t stash_cap;
@@ -39,11 +41,9 @@ struct tls_conn {
     uint64_t hs_write_seq;
     uint64_t app_read_seq;
     uint64_t app_write_seq;
-    uint8_t eph_priv[32];
     int handshake_done;
 };
 
-int lebtls_transcript_append(tls_conn_t *conn, const uint8_t *data, uint64_t len);
 void lebtls_conn_free(tls_conn_t *conn);
 
 int lebtls_rec_send(tcp_socket_t *tcp, uint8_t type, const uint8_t *data, uint64_t len);
@@ -84,7 +84,8 @@ int lebtls_verify_server_certs(const uint8_t *cert_msg, size_t cert_msg_len,
                                int *ec_bits_out,
                                uint8_t **n_out, size_t *n_len_out,
                                uint8_t **e_out, size_t *e_len_out,
-                               uint8_t qx_out[48], uint8_t qy_out[48]);
+                               uint8_t qx_out[48], uint8_t qy_out[48],
+                               uint8_t **mldsa_out);
 
 void bn_from_bin(uint32_t *r, const uint8_t *bin, size_t len, size_t limbs);
 int bn_cmp(const uint32_t *a, const uint32_t *b, size_t limbs);
@@ -104,7 +105,19 @@ int lebtls_ecdsa384_verify(const uint8_t qx[48], const uint8_t qy[48],
                            const uint8_t r_bin[48], const uint8_t s_bin[48]);
 int lebtls_p384_selftest(void);
 
-uint8_t *lebtls_load_ca(uint64_t *len_out);
+#define LEBTLS_CA_CHUNK_SIZE 2048
+
+typedef struct {
+    struct vfs_node *node;
+    uint8_t *buf;
+    uint8_t *der;
+    size_t der_cap;
+    uint64_t offset;
+    size_t pos;
+    size_t len;
+} lebtls_ca_reader_t;
+
+int lebtls_ca_next(lebtls_ca_reader_t *reader, size_t *len_out);
 
 int lebtls_traffic_seal(uint64_t *seq_io, const uint8_t *key, const uint8_t *iv,
                         uint8_t outer_type, const uint8_t *in, uint64_t in_len,

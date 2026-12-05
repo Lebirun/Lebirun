@@ -28,7 +28,7 @@ int lebtls_rec_send(tcp_socket_t *tcp, uint8_t type, const uint8_t *data, uint64
     rec[4] = (uint8_t)(len & 0xFF);
     if (len > 0)
         memcpy(rec + LEBTLS_REC_HEADER_LEN, data, (size_t)len);
-    if (tcp_send(tcp, rec, total) < 0) {
+    if (tcp_send(tcp, rec, total) != (int)total) {
         kfree(rec);
         return -1;
     }

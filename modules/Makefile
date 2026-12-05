@@ -102,8 +102,15 @@ LEBTLS_OBJS = $(patsubst %.c,$(OUTDIR)/%.o,$(notdir $(LEBTLS_SRC)))
 $(OUTDIR)/%.o: lebtls/%.c
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 
-$(OUTDIR)/lebtls.lke: $(LEBTLS_OBJS)
-	$(LD) -r -o $@ $(LEBTLS_OBJS)
+LEBTLS_PQC_OBJS = $(addprefix $(OUTDIR)/lebtls-pqc-,fips202.o mlkem.o mldsa.o)
+
+$(OUTDIR)/lebtls-pqc-%.o: lebtls/pqc/%.c | $(OUTDIR)
+	$(CC) -MMD -MP $(CFLAGS) -fno-asynchronous-unwind-tables -fno-unwind-tables $(CPPFLAGS) -c $< -o $@
+
+-include $(LEBTLS_PQC_OBJS:.o=.d)
+
+$(OUTDIR)/lebtls.lke: $(LEBTLS_OBJS) $(LEBTLS_PQC_OBJS)
+	$(LD) -r -o $@ $^
 
 $(DRV)/%.o: $(KERNEL_ARCH)/%.c $(CONFIG_FILE)
 	@mkdir -p $(dir $@)

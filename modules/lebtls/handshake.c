@@ -4,12 +4,14 @@
 #include <lebirun/task.h>
 #include <string.h>
 #include "tls_int.h"
+#include "pqc/fips202.h"
+#include "pqc/pqc.h"
 
 static const uint8_t hrr_random[32] = {
-    0xCF, 0x21, 0xAD, 0x74, 0xC3, 0xFD, 0x77, 0x49,
-    0x20, 0x6D, 0x5D, 0x60, 0x1D, 0xF2, 0xEE, 0xF7,
-    0x07, 0xD0, 0x42, 0xA9, 0x37, 0x8E, 0xCD, 0x1F,
-    0x38, 0x29, 0xB3, 0x73, 0x0B, 0x37, 0x8E, 0x3E
+    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11,
+    0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+    0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E,
+    0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C
 };
 
 static const uint8_t empty_hash[32] = {
@@ -18,38 +20,6 @@ static const uint8_t empty_hash[32] = {
     0x27, 0xAE, 0x41, 0xE4, 0x64, 0x9B, 0x93, 0x4C,
     0xA4, 0x95, 0x99, 0x1B, 0x78, 0x52, 0xB8, 0x55
 };
-
-int lebtls_transcript_append(tls_conn_t *conn, const uint8_t *data, uint64_t len) {
-    uint8_t *grown;
-    uint64_t need;
-    uint64_t cap;
-
-    if (!conn)
-        return -1;
-    if (len == 0)
-        return 0;
-    if (!data)
-        return -1;
-    need = conn->transcript_len + len;
-    if (need < conn->transcript_len)
-        return -1;
-    if (need > conn->transcript_cap) {
-        cap = conn->transcript_cap ? conn->transcript_cap : 4096;
-        while (cap < need) {
-            if (cap > UINT64_MAX / 2)
-                return -1;
-            cap *= 2;
-        }
-        grown = krealloc(conn->transcript, (size_t)cap);
-        if (!grown)
-            return -1;
-        conn->transcript = grown;
-        conn->transcript_cap = cap;
-    }
-    memcpy(conn->transcript + conn->transcript_len, data, (size_t)len);
-    conn->transcript_len = need;
-    return 0;
-}
 
 typedef struct {
     uint8_t *buf;
@@ -91,21 +61,6 @@ static int hs_reserve(hs_buf_t *b, uint64_t extra) {
     return 0;
 }
 
-static int hs_u8(hs_buf_t *b, uint8_t v) {
-    if (hs_reserve(b, 1) < 0)
-        return -1;
-    b->buf[b->len++] = v;
-    return 0;
-}
-
-static int hs_u16(hs_buf_t *b, uint16_t v) {
-    if (hs_reserve(b, 2) < 0)
-        return -1;
-    b->buf[b->len++] = (uint8_t)((v >> 8) & 0xFF);
-    b->buf[b->len++] = (uint8_t)(v & 0xFF);
-    return 0;
-}
-
 static int hs_bytes(hs_buf_t *b, const uint8_t *data, uint64_t len) {
     if (len > 0 && !data)
         return -1;
@@ -117,233 +72,365 @@ static int hs_bytes(hs_buf_t *b, const uint8_t *data, uint64_t len) {
     return 0;
 }
 
-static int hs_drain(hs_buf_t *b, uint64_t len) {
-    if (len > b->len)
-        return -1;
-    if (len == b->len) {
-        memset(b->buf, 0, b->len);
-        b->len = 0;
-        return 0;
-    }
-    memmove(b->buf, b->buf + len, (size_t)(b->len - len));
-    b->len -= len;
-    return 0;
+#define LEBTLS_GROUP_X25519 0x001d
+#define LEBTLS_GROUP_X25519_MLKEM768 0x11ec
+#define LEBTLS_GROUP_MLKEM1024 0x0202
+
+#define LEBTLS_EXT_SERVER_NAME 0
+#define LEBTLS_EXT_SUPPORTED_GROUPS 10
+#define LEBTLS_EXT_SIGNATURE_ALGORITHMS 13
+#define LEBTLS_EXT_SUPPORTED_VERSIONS 43
+#define LEBTLS_EXT_COOKIE 44
+#define LEBTLS_EXT_KEY_SHARE 51
+
+#define LEBTLS_ALERT_FATAL 2
+#define LEBTLS_ALERT_ILLEGAL_PARAMETER 47
+#define LEBTLS_ALERT_INTERNAL_ERROR 80
+
+static uint16_t get_u16(const uint8_t *p) {
+    return (uint16_t)((p[0] << 8) | p[1]);
 }
 
-static int lebtls_build_client_hello(tls_conn_t *conn, hs_buf_t *out) {
-    hs_buf_t body;
-    hs_buf_t ext;
-    hs_buf_t entry;
-    uint8_t share[32];
-    uint8_t rnd[32];
-    size_t host_len;
-    unsigned int i;
-    int k;
+static uint8_t *put_u16(uint8_t *p, uint16_t value) {
+    p[0] = (uint8_t)(value >> 8);
+    p[1] = (uint8_t)value;
+    return p + 2;
+}
 
-    memset(&body, 0, sizeof(body));
-    memset(&ext, 0, sizeof(ext));
-    memset(&entry, 0, sizeof(entry));
-    memset(out, 0, sizeof(*out));
+static int send_client_hello(tls_conn_t *conn, sha256_ctx_t *transcript,
+                             const uint8_t rnd[32], const uint8_t xpriv[32],
+                             uint8_t *kem_priv, const uint8_t *cookie,
+                             size_t cookie_len, int retry) {
+    static const uint16_t groups[] = {
+        LEBTLS_GROUP_X25519_MLKEM768, LEBTLS_GROUP_MLKEM1024, LEBTLS_GROUP_X25519
+    };
+    static const uint16_t signatures[] = {
+        LEBTLS_SIG_MLDSA87, 0x0804, 0x0403, 0x0503
+    };
+    uint8_t *msg;
+    uint8_t *p;
+    const uint8_t *share;
+    size_t host_len;
+    size_t share_len;
+    size_t ext_len;
+    size_t msg_len;
+    size_t off;
+    size_t len;
+    size_t i;
+    int rc;
+
     host_len = strlen(conn->host);
     if (host_len == 0 || host_len > 253)
-        goto fail;
-    for (i = 0; i < 32; i += 8) {
-        uint64_t r = rng_get_u64();
+        return -1;
+    share_len = retry ? 4 + MLKEM1024_PUBLIC_KEY_SIZE :
+                       8 + MLKEM768_PUBLIC_KEY_SIZE + 64;
+    ext_len = 9 + host_len + 7 + 6 + sizeof(groups) + 6 + sizeof(signatures) + 6 + share_len;
+    if (cookie_len)
+        ext_len += 4 + cookie_len;
+    if (ext_len > UINT16_MAX)
+        return -1;
+    msg_len = 47 + ext_len;
+    msg = kmalloc(msg_len);
+    if (!msg)
+        return -1;
+    rc = -1;
+    msg[0] = LEBTLS_HS_CLIENT_HELLO;
+    msg[1] = (uint8_t)((msg_len - 4) >> 16);
+    p = put_u16(msg + 2, (uint16_t)(msg_len - 4));
+    p = put_u16(p, 0x0303);
+    memcpy(p, rnd, 32);
+    p += 32;
+    *p++ = 0;
+    p = put_u16(p, 2);
+    p = put_u16(p, LEBTLS_SUITE_AES_128_GCM_SHA256);
+    *p++ = 1;
+    *p++ = 0;
+    p = put_u16(p, (uint16_t)ext_len);
 
-        for (k = 0; k < 8; k++) {
-            conn->eph_priv[i + (size_t)k] = (uint8_t)(r & 0xFF);
-            r >>= 8;
-        }
+    p = put_u16(p, LEBTLS_EXT_SERVER_NAME);
+    p = put_u16(p, (uint16_t)(host_len + 5));
+    p = put_u16(p, (uint16_t)(host_len + 3));
+    *p++ = 0;
+    p = put_u16(p, (uint16_t)host_len);
+    memcpy(p, conn->host, host_len);
+    p += host_len;
+
+    p = put_u16(p, LEBTLS_EXT_SUPPORTED_VERSIONS);
+    p = put_u16(p, 3);
+    *p++ = 2;
+    p = put_u16(p, 0x0304);
+
+    p = put_u16(p, LEBTLS_EXT_SIGNATURE_ALGORITHMS);
+    p = put_u16(p, 2 + sizeof(signatures));
+    p = put_u16(p, sizeof(signatures));
+    for (i = 0; i < sizeof(signatures) / sizeof(signatures[0]); i++)
+        p = put_u16(p, signatures[i]);
+
+    p = put_u16(p, LEBTLS_EXT_SUPPORTED_GROUPS);
+    p = put_u16(p, 2 + sizeof(groups));
+    p = put_u16(p, sizeof(groups));
+    for (i = 0; i < sizeof(groups) / sizeof(groups[0]); i++)
+        p = put_u16(p, groups[i]);
+
+    if (cookie_len) {
+        p = put_u16(p, LEBTLS_EXT_COOKIE);
+        p = put_u16(p, (uint16_t)cookie_len);
+        memcpy(p, cookie, cookie_len);
+        p += cookie_len;
     }
-    for (i = 0; i < 32; i += 8) {
-        uint64_t r = rng_get_u64();
 
-        for (k = 0; k < 8; k++) {
-            rnd[i + (size_t)k] = (uint8_t)(r & 0xFF);
-            r >>= 8;
-        }
+    p = put_u16(p, LEBTLS_EXT_KEY_SHARE);
+    p = put_u16(p, (uint16_t)(2 + share_len));
+    p = put_u16(p, (uint16_t)share_len);
+    if (retry) {
+        p = put_u16(p, LEBTLS_GROUP_MLKEM1024);
+        p = put_u16(p, MLKEM1024_PUBLIC_KEY_SIZE);
+        if (mlkem1024_keypair(p, kem_priv) != 0)
+            goto out;
+    } else {
+        p = put_u16(p, LEBTLS_GROUP_X25519_MLKEM768);
+        p = put_u16(p, MLKEM768_PUBLIC_KEY_SIZE + 32);
+        if (mlkem768_keypair(p, kem_priv) != 0)
+            goto out;
+        p += MLKEM768_PUBLIC_KEY_SIZE;
+        if (lebtls_x25519_pub(xpriv, p) < 0)
+            goto out;
+        share = p;
+        p = put_u16(p + 32, LEBTLS_GROUP_X25519);
+        p = put_u16(p, 32);
+        memcpy(p, share, 32);
     }
-    if (lebtls_x25519_pub(conn->eph_priv, share) < 0)
-        goto fail;
 
-    if (hs_u16(&body, 0x0303) < 0)
-        goto fail;
-    if (hs_bytes(&body, rnd, sizeof(rnd)) < 0)
-        goto fail;
-    if (hs_u8(&body, 0) < 0)
-        goto fail;
-    if (hs_u16(&body, 2) < 0 || hs_u16(&body, LEBTLS_SUITE_AES_128_GCM_SHA256) < 0)
-        goto fail;
-    if (hs_u8(&body, 1) < 0 || hs_u8(&body, 0) < 0)
-        goto fail;
+    sha256_update(transcript, msg, msg_len);
+    for (off = 0; off < msg_len; off += len) {
+        len = msg_len - off;
+        if (len > 16384)
+            len = 16384;
+        if (lebtls_rec_send(conn->tcp, LEBTLS_RT_HANDSHAKE, msg + off, len) < 0)
+            goto out;
+    }
+    rc = 0;
 
-    if (hs_u8(&entry, 0) < 0 || hs_u16(&entry, (uint16_t)host_len) < 0)
-        goto fail;
-    if (hs_bytes(&entry, (const uint8_t *)conn->host, host_len) < 0)
-        goto fail;
-    if (hs_u16(&ext, 0) < 0)
-        goto fail;
-    if (hs_u16(&ext, (uint16_t)(entry.len + 2)) < 0)
-        goto fail;
-    if (hs_u16(&ext, (uint16_t)entry.len) < 0)
-        goto fail;
-    if (hs_bytes(&ext, entry.buf, entry.len) < 0)
-        goto fail;
-
-    if (hs_u16(&ext, 43) < 0 || hs_u16(&ext, 3) < 0)
-        goto fail;
-    if (hs_u8(&ext, 2) < 0 || hs_u16(&ext, 0x0304) < 0)
-        goto fail;
-
-    if (hs_u16(&ext, 13) < 0 || hs_u16(&ext, 8) < 0)
-        goto fail;
-    if (hs_u16(&ext, 6) < 0 || hs_u16(&ext, 0x0804) < 0 ||
-        hs_u16(&ext, 0x0403) < 0 || hs_u16(&ext, 0x0503) < 0)
-        goto fail;
-
-    if (hs_u16(&ext, 10) < 0 || hs_u16(&ext, 4) < 0)
-        goto fail;
-    if (hs_u16(&ext, 2) < 0 || hs_u16(&ext, 0x001D) < 0)
-        goto fail;
-
-    if (hs_u16(&ext, 51) < 0)
-        goto fail;
-    if (hs_u16(&ext, 38) < 0)
-        goto fail;
-    if (hs_u16(&ext, 36) < 0)
-        goto fail;
-    if (hs_u16(&ext, 0x001D) < 0 || hs_u16(&ext, 32) < 0)
-        goto fail;
-    if (hs_bytes(&ext, share, sizeof(share)) < 0)
-        goto fail;
-
-    if (ext.len > 0xFFFF)
-        goto fail;
-    if (hs_u16(&body, (uint16_t)ext.len) < 0)
-        goto fail;
-    if (hs_bytes(&body, ext.buf, ext.len) < 0)
-        goto fail;
-
-    if (body.len > 0xFFFFFF)
-        goto fail;
-    if (hs_u8(out, LEBTLS_HS_CLIENT_HELLO) < 0)
-        goto fail;
-    if (hs_u8(out, (uint8_t)((body.len >> 16) & 0xFF)) < 0)
-        goto fail;
-    if (hs_u16(out, (uint16_t)(body.len & 0xFFFF)) < 0)
-        goto fail;
-    if (hs_bytes(out, body.buf, body.len) < 0)
-        goto fail;
-
-    memset(share, 0, sizeof(share));
-    memset(rnd, 0, sizeof(rnd));
-    hs_free(&body);
-    hs_free(&ext);
-    hs_free(&entry);
-    return 0;
-
-fail:
-    memset(share, 0, sizeof(share));
-    memset(rnd, 0, sizeof(rnd));
-    hs_free(&body);
-    hs_free(&ext);
-    hs_free(&entry);
-    hs_free(out);
-    return -1;
+out:
+    kfree(msg);
+    return rc;
 }
 
-static int transcript_hash(tls_conn_t *conn, uint8_t out[32]) {
-    if (!conn || !out)
-        return -1;
-    if (conn->transcript_len > 0 && !conn->transcript)
-        return -1;
-    sha256_hash(conn->transcript ? conn->transcript : (const uint8_t *)"",
-                (size_t)conn->transcript_len, out);
-    return 0;
+static void transcript_hash(const sha256_ctx_t *transcript, uint8_t out[32]) {
+    sha256_ctx_t snapshot;
+
+    snapshot = *transcript;
+    sha256_final(&snapshot, out);
 }
 
-static int transcript_hash_n(tls_conn_t *conn, uint64_t n, uint8_t out[32]) {
-    if (!conn || !out)
-        return -1;
-    if (n > conn->transcript_len)
-        return -1;
-    if (n > 0 && !conn->transcript)
-        return -1;
-    sha256_hash(conn->transcript ? conn->transcript : (const uint8_t *)"",
-                (size_t)n, out);
-    return 0;
-}
-
-static int parse_server_hello(const uint8_t *msg, uint64_t len,
-                              uint8_t peer_key[32]) {
-    const uint8_t *body;
-    uint64_t blen;
-    uint64_t off;
-    uint64_t slen;
-    uint64_t elen;
-    uint64_t eoff;
-    int saw_share;
+static int parse_server_hello(const uint8_t *msg, size_t len, int retry,
+                              uint16_t *group, const uint8_t **share,
+                              const uint8_t **cookie, size_t *cookie_len) {
+    const uint8_t *p;
+    const uint8_t *end;
+    size_t ext_len;
+    uint16_t ext_type;
     int saw_ver;
+    int hrr;
 
-    if (!msg || len < 4 || !peer_key)
+    if (len < 44 || msg[0] != 2 ||
+        (((size_t)msg[1] << 16) | get_u16(msg + 2)) != len - 4 ||
+        get_u16(msg + 4) != 0x0303 || msg[38] != 0 ||
+        get_u16(msg + 39) != LEBTLS_SUITE_AES_128_GCM_SHA256 || msg[41] != 0 ||
+        get_u16(msg + 42) != len - 44)
         return -1;
-    if (msg[0] != 2)
+    hrr = crypto_constant_compare(msg + 6, hrr_random, sizeof(hrr_random)) == 0;
+    if (hrr && retry)
         return -1;
-    blen = ((uint64_t)msg[1] << 16) | ((uint64_t)msg[2] << 8) | msg[3];
-    if (blen + 4 != len)
-        return -1;
-    body = msg + 4;
-    if (blen < 2 + 32 + 1 + 2 + 1 + 2)
-        return -1;
-    if (body[0] != 0x03 || body[1] != 0x03)
-        return -1;
-    if (crypto_constant_compare(body + 2, hrr_random, 32) == 0)
-        return -1;
-    off = 2 + 32;
-    slen = body[off];
-    off += 1 + slen;
-    if (off + 2 + 1 + 2 > blen)
-        return -1;
-    if (body[off] != 0x13 || body[off + 1] != 0x01)
-        return -1;
-    off += 2;
-    if (body[off] != 0x00)
-        return -1;
-    off += 1;
-    if (off + 2 > blen)
-        return -1;
-    elen = ((uint64_t)body[off] << 8) | body[off + 1];
-    off += 2;
-    if (elen > blen - off)
-        return -1;
-    saw_share = 0;
+    *group = 0;
+    *share = NULL;
+    *cookie = NULL;
+    *cookie_len = 0;
     saw_ver = 0;
-    eoff = 0;
-    while (eoff + 4 <= elen) {
-        uint16_t et = (uint16_t)((body[off + eoff] << 8) | body[off + eoff + 1]);
-        uint16_t el = (uint16_t)((body[off + eoff + 2] << 8) | body[off + eoff + 3]);
-        const uint8_t *ed;
-
-        if (el > elen - eoff - 4)
+    p = msg + 44;
+    end = msg + len;
+    while ((size_t)(end - p) >= 4) {
+        ext_type = get_u16(p);
+        ext_len = get_u16(p + 2);
+        p += 4;
+        if (ext_len > (size_t)(end - p))
             return -1;
-        ed = body + off + eoff + 4;
-        if (et == 51 && el == 36) {
-            if (ed[0] != 0x00 || ed[1] != 0x1D)
-                return -1;
-            if (ed[2] != 0x00 || ed[3] != 0x20)
-                return -1;
-            memcpy(peer_key, ed + 4, 32);
-            saw_share = 1;
-        } else if (et == 43 && el == 2) {
-            if (ed[0] != 0x03 || ed[1] != 0x04)
+        switch (ext_type) {
+        case LEBTLS_EXT_SUPPORTED_VERSIONS:
+            if (saw_ver || ext_len != 2 || get_u16(p) != 0x0304)
                 return -1;
             saw_ver = 1;
+            break;
+        case LEBTLS_EXT_KEY_SHARE:
+            if (*group || ext_len < 2)
+                return -1;
+            *group = get_u16(p);
+            if (hrr) {
+                if (ext_len != 2 || *group != LEBTLS_GROUP_MLKEM1024)
+                    return -1;
+                break;
+            }
+            if (ext_len < 4 || get_u16(p + 2) != ext_len - 4)
+                return -1;
+            if (retry) {
+                if (*group != LEBTLS_GROUP_MLKEM1024 || ext_len != 4 + MLKEM1024_CIPHERTEXT_SIZE)
+                    return -1;
+            } else if (*group == LEBTLS_GROUP_X25519_MLKEM768) {
+                if (ext_len != 4 + MLKEM768_CIPHERTEXT_SIZE + 32)
+                    return -1;
+            } else if (*group != LEBTLS_GROUP_X25519 || ext_len != 4 + 32) {
+                return -1;
+            }
+            *share = p + 4;
+            break;
+        case LEBTLS_EXT_COOKIE:
+            if (!hrr || *cookie || ext_len < 3 || get_u16(p) != ext_len - 2)
+                return -1;
+            *cookie = p;
+            *cookie_len = ext_len;
+            break;
+        default:
+            return -1;
         }
-        eoff += 4 + el;
+        p += ext_len;
     }
-    if (eoff != elen || !saw_share || !saw_ver)
+    if (p != end || !saw_ver || !*group)
         return -1;
-    return 0;
+    return hrr;
+}
+
+static int recv_server_hello(tls_conn_t *conn, hs_buf_t *hello, int retry) {
+    uint8_t type;
+    uint8_t *rec;
+    uint64_t len;
+    size_t expected;
+    int rc;
+
+    for (;;) {
+        if (lebtls_rec_recv(conn, &type, &rec, &len, 15000) <= 0)
+            return -1;
+        if (retry && hello->len == 0 && type == 20 && len == 1 && rec[0] == 1) {
+            kfree(rec);
+            continue;
+        }
+        if (type != LEBTLS_RT_HANDSHAKE || len == 0) {
+            kfree(rec);
+            return -1;
+        }
+        if (hello->len == 0) {
+            hello->buf = rec;
+            hello->len = len;
+            hello->cap = len;
+        } else {
+            rc = hs_bytes(hello, rec, len);
+            kfree(rec);
+            if (rc < 0)
+                return -1;
+        }
+        if (hello->buf[0] != 2)
+            return -1;
+        if (hello->len < 4)
+            continue;
+        expected = 4 + (((size_t)hello->buf[1] << 16) | get_u16(hello->buf + 2));
+        if (expected > 44 + UINT16_MAX || hello->len > expected)
+            return -1;
+        if (hello->len == expected)
+            return 0;
+    }
+}
+
+static int exchange_keys(tls_conn_t *conn, sha256_ctx_t *transcript,
+                          uint8_t shared[64]) {
+    hs_buf_t hello;
+    uint8_t rnd[32];
+    uint8_t xpriv[32];
+    uint8_t message_hash[36];
+    uint8_t alert[2];
+    uint8_t *kem_priv;
+    size_t kem_priv_len;
+    const uint8_t *share;
+    const uint8_t *cookie;
+    size_t cookie_len;
+    uint16_t group;
+    int retry;
+    int rc;
+
+    memset(&hello, 0, sizeof(hello));
+    rng_fill(rnd, sizeof(rnd));
+    rng_fill(xpriv, sizeof(xpriv));
+    kem_priv_len = MLKEM768_SECRET_KEY_SIZE;
+    kem_priv = kmalloc(kem_priv_len);
+    alert[0] = LEBTLS_ALERT_FATAL;
+    alert[1] = 0;
+    rc = -1;
+    if (!kem_priv || send_client_hello(conn, transcript, rnd, xpriv, kem_priv,
+                                      NULL, 0, 0) < 0 ||
+        recv_server_hello(conn, &hello, 0) < 0)
+        goto out;
+    retry = parse_server_hello(hello.buf, hello.len, 0, &group, &share, &cookie, &cookie_len);
+    if (retry < 0) {
+        alert[1] = LEBTLS_ALERT_ILLEGAL_PARAMETER;
+        goto out;
+    }
+    if (retry) {
+        message_hash[0] = 254;
+        message_hash[1] = 0;
+        put_u16(message_hash + 2, 32);
+        sha256_final(transcript, message_hash + 4);
+        sha256_init(transcript);
+        sha256_update(transcript, message_hash, sizeof(message_hash));
+        sha256_update(transcript, hello.buf, hello.len);
+        pqc_wipe(kem_priv, kem_priv_len);
+        kfree(kem_priv);
+        kem_priv_len = MLKEM1024_SECRET_KEY_SIZE;
+        kem_priv = kmalloc(kem_priv_len);
+        if (!kem_priv || send_client_hello(conn, transcript, rnd, xpriv, kem_priv,
+                                          cookie, cookie_len, 1) < 0)
+            goto out;
+        hs_free(&hello);
+        if (recv_server_hello(conn, &hello, 1) < 0)
+            goto out;
+        if (parse_server_hello(hello.buf, hello.len, 1, &group, &share, &cookie, &cookie_len) < 0) {
+            alert[1] = LEBTLS_ALERT_ILLEGAL_PARAMETER;
+            goto out;
+        }
+    }
+
+    if (group == LEBTLS_GROUP_X25519_MLKEM768) {
+        if (mlkem768_dec(shared, share, kem_priv) != 0) {
+            alert[1] = LEBTLS_ALERT_INTERNAL_ERROR;
+            goto out;
+        }
+        if (lebtls_x25519_shared(xpriv, share + MLKEM768_CIPHERTEXT_SIZE, shared + MLKEM_SHARED_SIZE) < 0) {
+            alert[1] = LEBTLS_ALERT_ILLEGAL_PARAMETER;
+            goto out;
+        }
+        rc = 64;
+    } else if (group == LEBTLS_GROUP_MLKEM1024) {
+        if (mlkem1024_dec(shared, share, kem_priv) != 0) {
+            alert[1] = LEBTLS_ALERT_INTERNAL_ERROR;
+            goto out;
+        }
+        rc = MLKEM_SHARED_SIZE;
+    } else {
+        if (lebtls_x25519_shared(xpriv, share, shared) < 0) {
+            alert[1] = LEBTLS_ALERT_ILLEGAL_PARAMETER;
+            goto out;
+        }
+        rc = 32;
+    }
+    sha256_update(transcript, hello.buf, hello.len);
+
+out:
+    if (kem_priv) {
+        pqc_wipe(kem_priv, kem_priv_len);
+        kfree(kem_priv);
+    }
+    pqc_wipe(xpriv, sizeof(xpriv));
+    hs_free(&hello);
+    if (alert[1])
+        lebtls_rec_send(conn->tcp, LEBTLS_RT_ALERT, alert, sizeof(alert));
+    return rc;
 }
 
 static int hs_next_message(hs_buf_t *stream, uint8_t *type_out,
@@ -356,8 +443,6 @@ static int hs_next_message(hs_buf_t *stream, uint8_t *type_out,
         return 1;
     blen = ((uint64_t)stream->buf[1] << 16) |
            ((uint64_t)stream->buf[2] << 8) | stream->buf[3];
-    if (blen > 16384)
-        return -1;
     if (stream->len < 4 + blen)
         return 1;
     *type_out = stream->buf[0];
@@ -366,15 +451,16 @@ static int hs_next_message(hs_buf_t *stream, uint8_t *type_out,
     return 0;
 }
 
-static int hs_consume(hs_buf_t *stream, uint64_t msg_len) {
-    return hs_drain(stream, 4 + msg_len);
-}
+static void hs_consume(sha256_ctx_t *transcript, hs_buf_t *stream, uint64_t msg_len) {
+    uint64_t len;
 
-static int hs_append_record(tls_conn_t *conn, hs_buf_t *stream,
-                            const uint8_t *rec, uint64_t rec_len) {
-    if (lebtls_transcript_append(conn, rec, rec_len) < 0)
-        return -1;
-    return hs_bytes(stream, rec, rec_len);
+    len = 4 + msg_len;
+    sha256_update(transcript, stream->buf, len);
+    stream->len -= len;
+    if (stream->len)
+        memmove(stream->buf, stream->buf + len, (size_t)stream->len);
+    else
+        hs_free(stream);
 }
 
 static const char cert_verify_ctx[] = "TLS 1.3, server CertificateVerify";
@@ -402,13 +488,13 @@ int lebtls_skip_post_handshake(const uint8_t *pt, uint64_t pt_len) {
 }
 
 int lebtls_handshake(tls_conn_t *conn) {
-    hs_buf_t hello;
+    sha256_ctx_t transcript;
     hs_buf_t stream;
     uint8_t type;
     uint8_t *rec;
     uint64_t rec_len;
-    uint8_t peer_key[32];
-    uint8_t shared[32];
+    uint8_t shared[64];
+    size_t shared_len;
     uint8_t early[32];
     uint8_t derived[32];
     uint8_t hs_secret[32];
@@ -421,6 +507,7 @@ int lebtls_handshake(tls_conn_t *conn) {
     uint8_t *leaf_n;
     size_t leaf_n_len;
     uint8_t *leaf_e;
+    uint8_t *leaf_mldsa;
     size_t leaf_e_len;
     int leaf_type;
     int leaf_bits;
@@ -432,59 +519,24 @@ int lebtls_handshake(tls_conn_t *conn) {
 
     if (!conn)
         return -1;
-    memset(&hello, 0, sizeof(hello));
+    sha256_init(&transcript);
     memset(&stream, 0, sizeof(stream));
     leaf_n = NULL;
     leaf_e = NULL;
+    leaf_mldsa = NULL;
     leaf_n_len = 0;
     leaf_e_len = 0;
     leaf_type = 0;
     leaf_bits = 0;
     memset(leaf_qx, 0, sizeof(leaf_qx));
     memset(leaf_qy, 0, sizeof(leaf_qy));
-    memset(shared, 0, sizeof(shared));
+    pqc_wipe(shared, sizeof(shared));
     stage = 0;
 
-    if (lebtls_build_client_hello(conn, &hello) < 0)
+    r = exchange_keys(conn, &transcript, shared);
+    if (r < 0)
         goto fail;
-    if (lebtls_transcript_append(conn, hello.buf, hello.len) < 0)
-        goto fail;
-    if (lebtls_rec_send(conn->tcp, LEBTLS_RT_HANDSHAKE, hello.buf,
-                        hello.len) < 0)
-        goto fail;
-    hs_free(&hello);
-
-    r = lebtls_rec_recv(conn, &type, &rec, &rec_len, 15000);
-    if (r <= 0)
-        goto fail;
-    if (type != LEBTLS_RT_HANDSHAKE) {
-        kfree(rec);
-        goto fail;
-    }
-    if (rec_len < 4 || rec[0] != 2) {
-        kfree(rec);
-        goto fail;
-    }
-    {
-        uint64_t sh_len = ((uint64_t)rec[1] << 16) |
-                          ((uint64_t)rec[2] << 8) | rec[3];
-        if (4 + sh_len != rec_len) {
-            kfree(rec);
-            goto fail;
-        }
-        if (parse_server_hello(rec, rec_len, peer_key) < 0) {
-            kfree(rec);
-            goto fail;
-        }
-        if (lebtls_transcript_append(conn, rec, rec_len) < 0) {
-            kfree(rec);
-            goto fail;
-        }
-        kfree(rec);
-    }
-    if (lebtls_x25519_shared(conn->eph_priv, peer_key, shared) < 0)
-        goto fail;
-    memset(peer_key, 0, sizeof(peer_key));
+    shared_len = (size_t)r;
 
     memset(zeros, 0, sizeof(zeros));
     if (lebtls_hkdf_extract(NULL, 0, zeros, sizeof(zeros), early) < 0)
@@ -493,12 +545,11 @@ int lebtls_handshake(tls_conn_t *conn) {
                           derived, 32) < 0)
         goto fail;
     if (lebtls_hkdf_extract(derived, sizeof(derived), shared,
-                            sizeof(shared), hs_secret) < 0)
+                            shared_len, hs_secret) < 0)
         goto fail;
-    memset(shared, 0, sizeof(shared));
+    pqc_wipe(shared, sizeof(shared));
     memset(derived, 0, sizeof(derived));
-    if (transcript_hash(conn, th) < 0)
-        goto fail;
+    transcript_hash(&transcript, th);
     {
         uint8_t secret[32];
 
@@ -537,7 +588,6 @@ int lebtls_handshake(tls_conn_t *conn) {
         }
         memset(secret, 0, sizeof(secret));
     }
-    memset(conn->eph_priv, 0, sizeof(conn->eph_priv));
 
     rounds = 0;
     stage = 0;
@@ -587,13 +637,17 @@ int lebtls_handshake(tls_conn_t *conn) {
                 kfree(pt);
             goto fail;
         }
-        if (hs_append_record(conn, &stream, pt, pt_len) < 0) {
-            if (pt)
-                kfree(pt);
-            goto fail;
-        }
-        if (pt)
+        if (!stream.len) {
+            hs_free(&stream);
+            stream.buf = pt;
+            stream.len = pt_len;
+            stream.cap = pt_len;
+        } else {
+            r = hs_bytes(&stream, pt, pt_len);
             kfree(pt);
+            if (r < 0)
+                goto fail;
+        }
         for (;;) {
             r = hs_next_message(&stream, &type, &msg_body, &msg_len);
             if (r < 0)
@@ -611,8 +665,7 @@ int lebtls_handshake(tls_conn_t *conn) {
             if (stage > 3)
                 goto fail;
             if (stage == 0) {
-                if (hs_consume(&stream, msg_len) < 0)
-                    goto fail;
+                hs_consume(&transcript, &stream, msg_len);
                 stage = 1;
                 continue;
             }
@@ -622,53 +675,40 @@ int lebtls_handshake(tls_conn_t *conn) {
                                                &leaf_bits, &leaf_n,
                                                &leaf_n_len, &leaf_e,
                                                &leaf_e_len, leaf_qx,
-                                               leaf_qy) < 0)
+                                               leaf_qy, &leaf_mldsa) < 0)
                     goto fail;
-                if (hs_consume(&stream, msg_len) < 0)
-                    goto fail;
+                hs_consume(&transcript, &stream, msg_len);
                 stage = 2;
                 continue;
             }
             if (stage == 2) {
-                uint8_t *content;
-                size_t content_len;
-                uint8_t cvhash[32];
-                uint8_t *sig;
+                uint8_t content[64 + sizeof(cert_verify_ctx) + 32];
+                const uint8_t *sig;
                 uint64_t sig_len;
                 uint16_t cv_alg;
 
                 if (msg_len < 4)
                     goto fail;
                 cv_alg = (uint16_t)(((uint16_t)msg_body[0] << 8) | msg_body[1]);
-                if (cv_alg != 0x0804 && cv_alg != 0x0403 && cv_alg != 0x0503)
+                if (cv_alg != LEBTLS_SIG_MLDSA87 && cv_alg != 0x0804 &&
+                    cv_alg != 0x0403 && cv_alg != 0x0503)
                     goto fail;
                 sig_len = ((uint64_t)msg_body[2] << 8) | msg_body[3];
                 if (sig_len + 4 != msg_len)
                     goto fail;
-                sig = (uint8_t *)msg_body + 4;
-                if (conn->transcript_len < stream.len ||
-                    transcript_hash_n(conn, conn->transcript_len - stream.len,
-                                      cvhash) < 0)
-                    goto fail;
-                content_len = 64 + sizeof(cert_verify_ctx) - 1 + 1 + 32;
-                content = kmalloc(content_len);
-                if (!content)
-                    goto fail;
+                sig = msg_body + 4;
                 memset(content, 0x20, 64);
-                memcpy(content + 64, cert_verify_ctx,
-                       sizeof(cert_verify_ctx) - 1);
-                content[64 + sizeof(cert_verify_ctx) - 1] = 0x00;
-                memcpy(content + 64 + sizeof(cert_verify_ctx), cvhash, 32);
-                memset(cvhash, 0, sizeof(cvhash));
-                if (cv_alg == 0x0804) {
-                    if (leaf_type != 1) {
-                        memset(content, 0, content_len);
-                        kfree(content);
+                memcpy(content + 64, cert_verify_ctx, sizeof(cert_verify_ctx));
+                transcript_hash(&transcript, content + 64 + sizeof(cert_verify_ctx));
+                if (cv_alg == LEBTLS_SIG_MLDSA87) {
+                    r = leaf_type == LEBTLS_KEY_MLDSA87 ?
+                        mldsa87_verify(leaf_mldsa, content, sizeof(content), sig, (size_t)sig_len) : -1;
+                } else if (cv_alg == 0x0804) {
+                    if (leaf_type != LEBTLS_KEY_RSA)
                         goto fail;
-                    }
                     r = lebtls_rsa_pss_verify_msg(leaf_n, leaf_n_len, leaf_e,
                                                   leaf_e_len, content,
-                                                  content_len, sig,
+                                                  sizeof(content), sig,
                                                   (size_t)sig_len);
                 } else {
                     uint8_t rr[48];
@@ -676,7 +716,7 @@ int lebtls_handshake(tls_conn_t *conn) {
                     size_t coord;
                     int ec_ok;
 
-                    ec_ok = leaf_type == 2 &&
+                    ec_ok = leaf_type == LEBTLS_KEY_EC &&
                             ((cv_alg == 0x0403 && leaf_bits == 256) ||
                              (cv_alg == 0x0503 && leaf_bits == 384));
                     if (ec_ok) {
@@ -687,13 +727,13 @@ int lebtls_handshake(tls_conn_t *conn) {
                                                    ss, coord);
                         if (r == 0) {
                             if (leaf_bits == 384) {
-                                sha384_hash(content, content_len, digest);
+                                sha384_hash(content, sizeof(content), digest);
                                 r = lebtls_ecdsa384_verify(leaf_qx, leaf_qy,
                                                            digest,
                                                            sizeof(digest), rr,
                                                            ss);
                             } else {
-                                sha256_hash(content, content_len, digest);
+                                sha256_hash(content, sizeof(content), digest);
                                 r = lebtls_ecdsa_verify(leaf_qx, leaf_qy,
                                                         digest, 32, rr, ss);
                             }
@@ -705,8 +745,6 @@ int lebtls_handshake(tls_conn_t *conn) {
                     memset(rr, 0, sizeof(rr));
                     memset(ss, 0, sizeof(ss));
                 }
-                memset(content, 0, content_len);
-                kfree(content);
                 if (r < 0)
                     goto fail;
                 if (leaf_n) {
@@ -719,10 +757,11 @@ int lebtls_handshake(tls_conn_t *conn) {
                     kfree(leaf_e);
                     leaf_e = NULL;
                 }
+                kfree(leaf_mldsa);
+                leaf_mldsa = NULL;
                 memset(leaf_qx, 0, sizeof(leaf_qx));
                 memset(leaf_qy, 0, sizeof(leaf_qy));
-                if (hs_consume(&stream, msg_len) < 0)
-                    goto fail;
+                hs_consume(&transcript, &stream, msg_len);
                 stage = 3;
                 continue;
             }
@@ -732,10 +771,7 @@ int lebtls_handshake(tls_conn_t *conn) {
 
                 if (msg_len != 32)
                     goto fail;
-                if (conn->transcript_len < stream.len ||
-                    transcript_hash_n(conn, conn->transcript_len - stream.len,
-                                      fh) < 0)
-                    goto fail;
+                transcript_hash(&transcript, fh);
                 hmac_sha256(fin_key, sizeof(fin_key), fh, sizeof(fh), expect);
                 memset(fh, 0, sizeof(fh));
                 if (crypto_constant_compare(expect, msg_body, 32) != 0) {
@@ -743,8 +779,7 @@ int lebtls_handshake(tls_conn_t *conn) {
                     goto fail;
                 }
                 memset(expect, 0, sizeof(expect));
-                if (hs_consume(&stream, msg_len) < 0)
-                    goto fail;
+                hs_consume(&transcript, &stream, msg_len);
                 stage = 4;
                 break;
             }
@@ -754,21 +789,16 @@ int lebtls_handshake(tls_conn_t *conn) {
     }
     }
     {
-        uint64_t fin_end;
-
-        if (conn->transcript_len < stream.len)
-            goto fail;
-        fin_end = conn->transcript_len - stream.len;
-        hs_free(&stream);
-        if (transcript_hash_n(conn, fin_end, th) < 0)
-            goto fail;
-        uint8_t cf[32];
+        uint8_t finished[36];
         uint8_t secret[32];
         uint8_t master[32];
         uint8_t *fin;
         uint64_t fin_len;
-        hs_buf_t fm;
 
+        if (stream.len != 0)
+            goto fail;
+        hs_free(&stream);
+        transcript_hash(&transcript, th);
         if (lebtls_hkdf_label(hs_secret, "derived", empty_hash,
                               sizeof(empty_hash), derived, 32) < 0)
             goto fail;
@@ -803,32 +833,19 @@ int lebtls_handshake(tls_conn_t *conn) {
         }
         memset(secret, 0, sizeof(secret));
 
-        hmac_sha256(cfin_key, sizeof(cfin_key), th, sizeof(th), cf);
+        finished[0] = 20;
+        finished[1] = 0;
+        put_u16(finished + 2, 32);
+        hmac_sha256(cfin_key, sizeof(cfin_key), th, sizeof(th), finished + 4);
         memset(cfin_key, 0, sizeof(cfin_key));
-        memset(&fm, 0, sizeof(fm));
-        if (hs_u8(&fm, 20) < 0 || hs_u8(&fm, 0) < 0 ||
-            hs_u8(&fm, 0) < 0 || hs_u8(&fm, 32) < 0 ||
-            hs_bytes(&fm, cf, sizeof(cf)) < 0) {
-            memset(cf, 0, sizeof(cf));
-            hs_free(&fm);
-            goto fail;
-        }
-        memset(cf, 0, sizeof(cf));
         fin = NULL;
         fin_len = 0;
         if (lebtls_traffic_seal(&conn->hs_write_seq, conn->hs_key_tx,
                                 conn->hs_iv_tx, LEBTLS_RT_HANDSHAKE,
-                                fm.buf, fm.len, &fin, &fin_len) < 0) {
-            hs_free(&fm);
+                                finished, sizeof(finished), &fin, &fin_len) < 0)
             goto fail;
-        }
-        if (lebtls_transcript_append(conn, fm.buf, fm.len) < 0) {
-            hs_free(&fm);
-            kfree(fin);
-            goto fail;
-        }
-        hs_free(&fm);
-        if (tcp_send(conn->tcp, fin, fin_len) < 0) {
+        memset(finished, 0, sizeof(finished));
+        if (tcp_send(conn->tcp, fin, fin_len) != (int)fin_len) {
             kfree(fin);
             goto fail;
         }
@@ -843,13 +860,6 @@ int lebtls_handshake(tls_conn_t *conn) {
     memset(zeros, 0, sizeof(zeros));
     memset(th, 0, sizeof(th));
     memset(cfin_key, 0, sizeof(cfin_key));
-    if (conn->transcript) {
-        memset(conn->transcript, 0, conn->transcript_len);
-        kfree(conn->transcript);
-        conn->transcript = NULL;
-        conn->transcript_len = 0;
-        conn->transcript_cap = 0;
-    }
     if (conn->host) {
         kfree(conn->host);
         conn->host = NULL;
@@ -858,8 +868,8 @@ int lebtls_handshake(tls_conn_t *conn) {
     return 0;
 
 fail:
-    hs_free(&hello);
     hs_free(&stream);
+    kfree(leaf_mldsa);
     if (leaf_n) {
         memset(leaf_n, 0, leaf_n_len);
         kfree(leaf_n);
@@ -870,7 +880,7 @@ fail:
     }
     memset(leaf_qx, 0, sizeof(leaf_qx));
     memset(leaf_qy, 0, sizeof(leaf_qy));
-    memset(shared, 0, sizeof(shared));
+    pqc_wipe(shared, sizeof(shared));
     memset(early, 0, sizeof(early));
     memset(derived, 0, sizeof(derived));
     memset(hs_secret, 0, sizeof(hs_secret));
@@ -882,6 +892,5 @@ fail:
     memset(conn->hs_key_rx, 0, sizeof(conn->hs_key_rx));
     memset(conn->hs_iv_tx, 0, sizeof(conn->hs_iv_tx));
     memset(conn->hs_iv_rx, 0, sizeof(conn->hs_iv_rx));
-    memset(conn->eph_priv, 0, sizeof(conn->eph_priv));
     return -1;
 }

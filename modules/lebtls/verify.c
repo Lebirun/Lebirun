@@ -1,8 +1,10 @@
 #include <lebirun/mem_map.h>
 #include <lebirun/crypto.h>
 #include <lebirun/rtc.h>
+#include <lebirun/vfs.h>
 #include <string.h>
 #include "tls_int.h"
+#include "pqc/pqc.h"
 
 #define LEBTLS_RSA_MAX_LIMBS 128
 #define LEBTLS_RSA_MAX_BYTES (LEBTLS_RSA_MAX_LIMBS * 4)
@@ -99,8 +101,11 @@ static const uint8_t oid_secp256r1[] = { 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x0
 static const uint8_t oid_secp384r1[] = { 0x2B, 0x81, 0x04, 0x00, 0x22 };
 static const uint8_t oid_ecdsa_sha256[] = { 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02 };
 static const uint8_t oid_ecdsa_sha384[] = { 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03 };
+static const uint8_t oid_mldsa87[] = { 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13 };
 static const uint8_t oid_sha256[] = { 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01 };
 static const uint8_t oid_mgf1[] = { 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x08 };
+static const uint8_t oid_basic_constraints[] = { 0x55, 0x1D, 0x13 };
+static const uint8_t oid_key_usage[] = { 0x55, 0x1D, 0x0F };
 static const uint8_t oid_san[] = { 0x55, 0x1D, 0x11 };
 static const uint8_t oid_cn[] = { 0x55, 0x04, 0x03 };
 
@@ -563,6 +568,11 @@ typedef struct {
     const uint8_t *subject;
     uint64_t subject_len;
     int key_type;
+    const uint8_t *spki;
+    uint64_t spki_len;
+    const uint8_t *mldsa;
+    int is_ca;
+    int cannot_sign_certs;
     const uint8_t *n;
     uint64_t n_len;
     const uint8_t *e;
@@ -582,8 +592,9 @@ static int parse_sig_alg(const uint8_t *seq, uint64_t len, int *kind_out) {
     uint8_t tag;
     const uint8_t *oid;
     uint64_t oid_len;
+    uint64_t oid_total;
 
-    if (der_child_at(seq, len, 0, &tag, &oid, &oid_len, NULL) < 0)
+    if (der_child_at(seq, len, 0, &tag, &oid, &oid_len, &oid_total) < 0)
         return -1;
     if (tag != 0x06)
         return -1;
@@ -603,7 +614,32 @@ static int parse_sig_alg(const uint8_t *seq, uint64_t len, int *kind_out) {
         *kind_out = 4;
         return 0;
     }
+    if (oid_total == len && der_is_oid(oid, oid_len, oid_mldsa87, sizeof(oid_mldsa87))) {
+        *kind_out = 5;
+        return 0;
+    }
     return -1;
+}
+
+static int parse_mldsa87_key(const uint8_t *spki, uint64_t len, const uint8_t **pub) {
+    uint8_t tag;
+    const uint8_t *alg;
+    const uint8_t *bits;
+    uint64_t alg_len;
+    uint64_t alg_total;
+    uint64_t bits_len;
+    uint64_t bits_total;
+    int kind;
+
+    if (der_child_at(spki, len, 0, &tag, &alg, &alg_len, &alg_total) < 0 ||
+        tag != 0x30 || parse_sig_alg(alg, alg_len, &kind) < 0 || kind != 5)
+        return -1;
+    if (der_child_at(spki, len, 1, &tag, &bits, &bits_len, &bits_total) < 0 ||
+        tag != 0x03 || bits_len != 1 + MLDSA87_PUBLIC_KEY_SIZE || bits[0] != 0 ||
+        bits_total != len - alg_total)
+        return -1;
+    *pub = bits + 1;
+    return 0;
 }
 
 static int parse_ec_key(const uint8_t *spki, uint64_t spki_len,
@@ -945,6 +981,9 @@ static int parse_cert(const uint8_t *der, uint64_t der_len, cert_info_t *out) {
         return -1;
     if (tag == 0xA0)
         shift = 1;
+    if (der_child_at(tbs, tbs_len, 1 + shift, &tag, &v, &vl, NULL) < 0 ||
+        tag != 0x30 || vl != sigalg_len || memcmp(v, sigalg, (size_t)vl) != 0)
+        return -1;
     if (der_child_at(tbs, tbs_len, 2 + shift, &tag, &out->issuer, &out->issuer_len, NULL) < 0)
         return -1;
     if (tag != 0x30)
@@ -977,12 +1016,14 @@ static int parse_cert(const uint8_t *der, uint64_t der_len, cert_info_t *out) {
         return -1;
     if (tag != 0x30)
         return -1;
-    out->key_type = 0;
-    out->ec_bits = 0;
+    out->spki = v;
+    out->spki_len = vl;
     if (parse_rsa_key(v, vl, &out->n, &out->n_len, &out->e, &out->e_len) == 0) {
-        out->key_type = 1;
+        out->key_type = LEBTLS_KEY_RSA;
     } else if (parse_ec_key(v, vl, &out->ec_bits, out->qx, out->qy) == 0) {
-        out->key_type = 2;
+        out->key_type = LEBTLS_KEY_EC;
+    } else if (parse_mldsa87_key(v, vl, &out->mldsa) == 0) {
+        out->key_type = LEBTLS_KEY_MLDSA87;
     } else {
         return -1;
     }
@@ -998,7 +1039,7 @@ static int parse_cert(const uint8_t *der, uint64_t der_len, cert_info_t *out) {
 
         if (der_child_at(tbs, tbs_len, (int)i, &et, &ev, &el, NULL) < 0)
             break;
-        if (et != 0xA0)
+        if (et != 0xA3)
             continue;
         if (der_child_at(ev, el, 0, &it, &iv, &il, NULL) < 0)
             continue;
@@ -1013,15 +1054,17 @@ static int parse_cert(const uint8_t *der, uint64_t der_len, cert_info_t *out) {
             uint8_t ot;
             const uint8_t *ov;
             uint64_t ol;
+            const uint8_t *oid;
+            uint64_t oid_len;
+            const uint8_t *value;
+            uint64_t value_len;
 
             if (der_tlv(iv + off, il - off, &xt, &xv, &xl, &xh) < 0)
                 break;
             off += xh + xl;
             if (xt != 0x30)
                 continue;
-            if (der_child_at(xv, xl, 0, &ot, &ov, &ol, NULL) < 0)
-                continue;
-            if (ot != 0x06 || !der_is_oid(ov, ol, oid_san, sizeof(oid_san)))
+            if (der_child_at(xv, xl, 0, &ot, &oid, &oid_len, NULL) < 0 || ot != 0x06)
                 continue;
             if (der_child_at(xv, xl, 2, &ot, &ov, &ol, NULL) < 0) {
                 if (der_child_at(xv, xl, 1, &ot, &ov, &ol, NULL) < 0)
@@ -1029,8 +1072,20 @@ static int parse_cert(const uint8_t *der, uint64_t der_len, cert_info_t *out) {
             }
             if (ot != 0x04)
                 continue;
-            out->san = ov;
-            out->san_len = ol;
+            if (der_is_oid(oid, oid_len, oid_san, sizeof(oid_san))) {
+                out->san = ov;
+                out->san_len = ol;
+            } else if (der_is_oid(oid, oid_len, oid_basic_constraints, sizeof(oid_basic_constraints))) {
+                if (der_tlv(ov, ol, &ot, &value, &value_len, NULL) < 0 || ot != 0x30)
+                    return -1;
+                out->is_ca = value_len >= 3 && value[0] == 0x01 &&
+                             value[1] == 1 && value[2] == 0xff;
+            } else if (der_is_oid(oid, oid_len, oid_key_usage, sizeof(oid_key_usage))) {
+                if (der_tlv(ov, ol, &ot, &value, &value_len, NULL) < 0 ||
+                    ot != 0x03 || value_len < 2 || value[0] > 7)
+                    return -1;
+                out->cannot_sign_certs = (value[1] & 0x04) == 0;
+            }
         }
     }
     if (find_cn(out->subject, out->subject_len, &out->cn, &out->cn_len) < 0) {
@@ -1040,7 +1095,7 @@ static int parse_cert(const uint8_t *der, uint64_t der_len, cert_info_t *out) {
     return 0;
 }
 
-static int sig_verify(cert_info_t *cert, const cert_info_t *issuer) {
+static int sig_verify(const cert_info_t *cert, const cert_info_t *issuer) {
     int kind;
     const uint8_t *tbs_full;
     size_t tbs_full_len;
@@ -1053,12 +1108,17 @@ static int sig_verify(cert_info_t *cert, const cert_info_t *issuer) {
         return -1;
     tbs_full = cert->tbs - cert->tbs_hdr_len;
     tbs_full_len = (size_t)(cert->tbs_len + cert->tbs_hdr_len);
-    if ((kind == 1 || kind == 2) && issuer->key_type != 1)
+    if ((kind == 1 || kind == 2) && issuer->key_type != LEBTLS_KEY_RSA)
         return -1;
-    if (kind == 3 && (issuer->key_type != 2 || issuer->ec_bits != 256))
+    if (kind == 3 && (issuer->key_type != LEBTLS_KEY_EC || issuer->ec_bits != 256))
         return -1;
-    if (kind == 4 && (issuer->key_type != 2 || issuer->ec_bits != 384))
+    if (kind == 4 && (issuer->key_type != LEBTLS_KEY_EC || issuer->ec_bits != 384))
         return -1;
+    if (kind == 5) {
+        if (issuer->key_type != LEBTLS_KEY_MLDSA87)
+            return -1;
+        return mldsa87_verify(issuer->mldsa, tbs_full, tbs_full_len, cert->sig, cert->sig_len);
+    }
     if (kind == 1) {
         return rsa_verify_pkcs1(issuer->n, issuer->n_len, issuer->e,
                                 issuer->e_len, tbs_full, tbs_full_len,
@@ -1205,123 +1265,44 @@ static int name_equal(const uint8_t *a, uint64_t a_len,
     return crypto_constant_compare(a, b, (size_t)a_len) == 0;
 }
 
-static int b64_val(uint8_t c) {
-    if (c >= 'A' && c <= 'Z')
-        return c - 'A';
-    if (c >= 'a' && c <= 'z')
-        return c - 'a' + 26;
-    if (c >= '0' && c <= '9')
-        return c - '0' + 52;
-    if (c == '+')
-        return 62;
-    if (c == '/')
-        return 63;
-    return -1;
-}
-
-static const char pem_begin[] = "-----BEGIN CERTIFICATE-----";
-
-static int pem_next(const uint8_t *bundle, uint64_t bundle_len, uint64_t *off,
-                    uint8_t **der_out, uint64_t *der_len_out) {
-    uint64_t i;
-    uint64_t start;
-    uint64_t digits;
-    uint8_t *der;
-    uint64_t dlen;
-    uint64_t v;
-    int bits;
-    int k;
-
-    i = *off;
-    while (i + sizeof(pem_begin) - 1 <= bundle_len) {
-        if (memcmp(bundle + i, pem_begin, sizeof(pem_begin) - 1) == 0)
-            break;
-        i++;
-    }
-    if (i + sizeof(pem_begin) - 1 > bundle_len)
-        return -1;
-    i += sizeof(pem_begin) - 1;
-    while (i < bundle_len && bundle[i] != '\n')
-        i++;
-    start = i;
-    digits = 0;
-    for (k = 0; (uint64_t)k + start < bundle_len; k++) {
-        uint8_t c = bundle[start + k];
-        if (c == '-')
-            break;
-        if (b64_val(c) >= 0 || c == '=')
-            digits++;
-        else if (c != '\n' && c != '\r' && c != ' ' && c != '\t')
-            break;
-    }
-    dlen = digits / 4 * 3;
-    if (dlen == 0)
-        return -1;
-    der = kmalloc((size_t)dlen + 3);
-    if (!der)
-        return -1;
-    dlen = 0;
-    v = 0;
-    bits = 0;
-    for (k = 0; start + (uint64_t)k < bundle_len; k++) {
-        uint8_t c = bundle[start + (uint64_t)k];
-        int b;
-
-        if (c == '-')
-            break;
-        if (c == '=')
-            break;
-        b = b64_val(c);
-        if (b < 0)
-            continue;
-        v = (v << 6) | (uint64_t)b;
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            der[dlen++] = (uint8_t)((v >> bits) & 0xFF);
-        }
-    }
-    *off = start + (uint64_t)k;
-    *der_out = der;
-    *der_len_out = dlen;
-    return 0;
-}
-
-
-static int anchor_key_for(const uint8_t *bundle, uint64_t bundle_len,
-                          const uint8_t *issuer, uint64_t issuer_len,
-                          cert_info_t *key_out, uint8_t **keep_out) {
-    uint64_t off;
-    uint8_t *der;
-    uint64_t der_len;
+static int certs_trusted(cert_info_t *certs, size_t count) {
+    lebtls_ca_reader_t reader;
     cert_info_t anchor;
-    int found;
+    const cert_info_t *cert;
+    size_t der_len;
+    size_t i;
+    int rc;
 
-    off = 0;
-    found = -1;
-    *keep_out = NULL;
-    memset(key_out, 0, sizeof(*key_out));
-    while (pem_next(bundle, bundle_len, &off, &der, &der_len) == 0) {
-        if (parse_cert(der, der_len, &anchor) == 0) {
-            if (name_equal(anchor.subject, anchor.subject_len, issuer, issuer_len)) {
-                key_out->key_type = anchor.key_type;
-                key_out->ec_bits = anchor.ec_bits;
-                key_out->n = anchor.n;
-                key_out->n_len = anchor.n_len;
-                key_out->e = anchor.e;
-                key_out->e_len = anchor.e_len;
-                memcpy(key_out->qx, anchor.qx, sizeof(key_out->qx));
-                memcpy(key_out->qy, anchor.qy, sizeof(key_out->qy));
-                *keep_out = der;
-                found = 0;
-                break;
+    memset(&reader, 0, sizeof(reader));
+    reader.node = vfs_namei(LEBTLS_CA_PATH);
+    if (!reader.node)
+        return -1;
+    reader.buf = kmalloc(LEBTLS_CA_CHUNK_SIZE);
+    rc = -1;
+    while (reader.buf && lebtls_ca_next(&reader, &der_len) == 0) {
+        if (parse_cert(reader.der, der_len, &anchor) == 0) {
+            for (i = count; i-- > 0;) {
+                cert = &certs[i];
+                if (name_equal(anchor.subject, anchor.subject_len, cert->subject, cert->subject_len) &&
+                    anchor.spki_len == cert->spki_len &&
+                    memcmp(anchor.spki, cert->spki, (size_t)cert->spki_len) == 0) {
+                    rc = 0;
+                    break;
+                }
+                if (name_equal(anchor.subject, anchor.subject_len, cert->issuer, cert->issuer_len) &&
+                    sig_verify(cert, &anchor) == 0) {
+                    rc = 0;
+                    break;
+                }
             }
         }
-        kfree(der);
-        if (off >= bundle_len)
+        if (rc == 0)
             break;
     }
-    return found;
+    kfree(reader.der);
+    kfree(reader.buf);
+    vfs_release(reader.node);
+    return rc;
 }
 
 int lebtls_rsa_pss_verify_msg(const uint8_t *n, size_t n_len,
@@ -1377,23 +1358,26 @@ int lebtls_verify_server_certs(const uint8_t *cert_msg, size_t cert_msg_len,
                                int *ec_bits_out,
                                uint8_t **n_out, size_t *n_len_out,
                                uint8_t **e_out, size_t *e_len_out,
-                               uint8_t qx_out[48], uint8_t qy_out[48]) {
+                               uint8_t qx_out[48], uint8_t qy_out[48],
+                               uint8_t **mldsa_out) {
     uint64_t count;
     uint64_t off;
     cert_info_t *certs;
-    uint8_t *bundle;
-    uint64_t bundle_len;
     uint64_t now;
     uint64_t i;
-    cert_info_t anchor_key;
-    uint8_t *keep;
     uint8_t *ln;
     uint8_t *le;
+    uint8_t *mldsa;
+    uint64_t list_len;
     int rc;
 
     if (!cert_msg || cert_msg_len < 4 || !host || !type_out || !ec_bits_out ||
-        !n_out || !n_len_out || !e_out || !e_len_out || !qx_out || !qy_out)
+        !n_out || !n_len_out || !e_out || !e_len_out || !qx_out || !qy_out || !mldsa_out)
         return -1;
+    list_len = ((uint64_t)cert_msg[1] << 16) | ((uint64_t)cert_msg[2] << 8) | cert_msg[3];
+    if (cert_msg[0] != 0 || list_len != cert_msg_len - 4)
+        return -1;
+    *mldsa_out = NULL;
     *type_out = 0;
     *ec_bits_out = 0;
     *n_out = NULL;
@@ -1404,7 +1388,7 @@ int lebtls_verify_server_certs(const uint8_t *cert_msg, size_t cert_msg_len,
     memset(qy_out, 0, 48);
     count = 0;
     off = 4;
-    while (off + 3 <= cert_msg_len) {
+    while (off + 5 <= cert_msg_len) {
         uint64_t clen = ((uint64_t)cert_msg[off] << 16) |
                         ((uint64_t)cert_msg[off + 1] << 8) | cert_msg[off + 2];
         uint64_t elen;
@@ -1419,8 +1403,6 @@ int lebtls_verify_server_certs(const uint8_t *cert_msg, size_t cert_msg_len,
             return -1;
         off += 2 + elen;
         count++;
-        if (count > cert_msg_len / 4 + 1)
-            return -1;
     }
     if (count == 0 || off != cert_msg_len)
         return -1;
@@ -1453,7 +1435,8 @@ int lebtls_verify_server_certs(const uint8_t *cert_msg, size_t cert_msg_len,
         return -1;
     }
     for (i = 0; i + 1 < count; i++) {
-        if (!name_equal(certs[i].issuer, certs[i].issuer_len,
+        if (!certs[i + 1].is_ca || certs[i + 1].cannot_sign_certs ||
+            !name_equal(certs[i].issuer, certs[i].issuer_len,
                         certs[i + 1].subject, certs[i + 1].subject_len)) {
             kfree(certs);
             return -1;
@@ -1463,51 +1446,13 @@ int lebtls_verify_server_certs(const uint8_t *cert_msg, size_t cert_msg_len,
             return -1;
         }
     }
-    bundle = lebtls_load_ca(&bundle_len);
-    if (!bundle) {
-        kfree(certs);
-        return -1;
-    }
-    rc = -1;
-    keep = NULL;
-    memset(&anchor_key, 0, sizeof(anchor_key));
-    for (i = count; i-- > 0;) {
-        if (name_equal(certs[i].subject, certs[i].subject_len,
-                       certs[i].issuer, certs[i].issuer_len)) {
-            if (anchor_key_for(bundle, bundle_len, certs[i].subject,
-                               certs[i].subject_len, &anchor_key,
-                               &keep) == 0) {
-                rc = 0;
-                break;
-            }
-        } else if (anchor_key_for(bundle, bundle_len, certs[i].issuer,
-                                  certs[i].issuer_len, &anchor_key,
-                                  &keep) == 0) {
-            if (sig_verify(&certs[i], &anchor_key) == 0) {
-                rc = 0;
-                break;
-            }
-            if (keep) {
-                kfree(keep);
-                keep = NULL;
-            }
-            memset(&anchor_key, 0, sizeof(anchor_key));
-        }
-        if (keep) {
-            kfree(keep);
-            keep = NULL;
-        }
-        memset(&anchor_key, 0, sizeof(anchor_key));
-    }
-    if (keep)
-        kfree(keep);
-    kfree(bundle);
+    rc = certs_trusted(certs, (size_t)count);
     if (rc < 0) {
         kfree(certs);
         return -1;
     }
     *type_out = certs[0].key_type;
-    if (certs[0].key_type == 1) {
+    if (certs[0].key_type == LEBTLS_KEY_RSA) {
         ln = kmalloc(certs[0].n_len);
         le = kmalloc(certs[0].e_len);
         if (!ln || !le) {
@@ -1524,7 +1469,7 @@ int lebtls_verify_server_certs(const uint8_t *cert_msg, size_t cert_msg_len,
         *n_len_out = certs[0].n_len;
         *e_out = le;
         *e_len_out = certs[0].e_len;
-    } else if (certs[0].key_type == 2) {
+    } else if (certs[0].key_type == LEBTLS_KEY_EC) {
         size_t coord;
 
         *n_out = NULL;
@@ -1535,6 +1480,14 @@ int lebtls_verify_server_certs(const uint8_t *cert_msg, size_t cert_msg_len,
         coord = certs[0].ec_bits == 384 ? 48 : 32;
         memcpy(qx_out, certs[0].qx, coord);
         memcpy(qy_out, certs[0].qy, coord);
+    } else if (certs[0].key_type == LEBTLS_KEY_MLDSA87) {
+        mldsa = kmalloc(MLDSA87_PUBLIC_KEY_SIZE);
+        if (!mldsa) {
+            kfree(certs);
+            return -1;
+        }
+        memcpy(mldsa, certs[0].mldsa, MLDSA87_PUBLIC_KEY_SIZE);
+        *mldsa_out = mldsa;
     } else {
         kfree(certs);
         return -1;

@@ -20,11 +20,6 @@ void lebtls_conn_free(tls_conn_t *conn) {
     memset(conn->app_key_rx, 0, sizeof(conn->app_key_rx));
     memset(conn->app_iv_tx, 0, sizeof(conn->app_iv_tx));
     memset(conn->app_iv_rx, 0, sizeof(conn->app_iv_rx));
-    memset(conn->eph_priv, 0, sizeof(conn->eph_priv));
-    if (conn->transcript) {
-        memset(conn->transcript, 0, conn->transcript_len);
-        kfree(conn->transcript);
-    }
     if (conn->stash) {
         memset(conn->stash, 0, conn->stash_len);
         kfree(conn->stash);
