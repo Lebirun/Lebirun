@@ -686,12 +686,12 @@ void virtio_gpu_mark_dirty(uint64_t x, uint64_t y, uint64_t width, uint64_t heig
     x2 = width > gpu.width - x ? gpu.width : x + width;
     y2 = height > gpu.height - y ? gpu.height : y + height;
     lock_flags = gpu_lock_acquire(&gpu.dirty_lock);
-    if (!gpu.dirty_valid) {
+    if (!__atomic_load_n(&gpu.dirty_valid, __ATOMIC_RELAXED)) {
         gpu.dirty_x1 = (uint32_t)x;
         gpu.dirty_y1 = (uint32_t)y;
         gpu.dirty_x2 = (uint32_t)x2;
         gpu.dirty_y2 = (uint32_t)y2;
-        gpu.dirty_valid = 1;
+        __atomic_store_n(&gpu.dirty_valid, 1, __ATOMIC_RELEASE);
     } else {
         if (x < gpu.dirty_x1) gpu.dirty_x1 = (uint32_t)x;
         if (y < gpu.dirty_y1) gpu.dirty_y1 = (uint32_t)y;
@@ -702,7 +702,7 @@ void virtio_gpu_mark_dirty(uint64_t x, uint64_t y, uint64_t width, uint64_t heig
 }
 
 int virtio_gpu_dirty(void) {
-    return gpu.active && gpu.dirty_valid;
+    return gpu.active && __atomic_load_n(&gpu.dirty_valid, __ATOMIC_ACQUIRE);
 }
 
 void virtio_gpu_flush(void) {
@@ -716,7 +716,7 @@ void virtio_gpu_flush(void) {
 
     if (!gpu.active) return;
     lock_flags = gpu_lock_acquire(&gpu.dirty_lock);
-    if (!gpu.dirty_valid) {
+    if (!__atomic_load_n(&gpu.dirty_valid, __ATOMIC_RELAXED)) {
         gpu_lock_release(&gpu.dirty_lock, lock_flags);
         return;
     }
@@ -724,7 +724,7 @@ void virtio_gpu_flush(void) {
     y = gpu.dirty_y1;
     width = gpu.dirty_x2 - gpu.dirty_x1;
     height = gpu.dirty_y2 - gpu.dirty_y1;
-    gpu.dirty_valid = 0;
+    __atomic_store_n(&gpu.dirty_valid, 0, __ATOMIC_RELAXED);
     gpu_lock_release(&gpu.dirty_lock, lock_flags);
     memset(&transfer, 0, sizeof(transfer));
     transfer.hdr.type = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D;

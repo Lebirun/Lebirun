@@ -1,4 +1,5 @@
 #include "syscall_defs.h"
+#include <lebirun/inotify.h>
 #include <lebirun/common.h>
 #include <lebirun/mem_map.h>
 #include <lebirun/cmdline.h>
@@ -13,7 +14,6 @@ extern int task_has_pending_signals(void);
 extern int is_socket_fd(int fd);
 extern int socket_write(int fd, const void *buf, int len);
 extern int socket_read(int fd, void *buf, int len);
-extern int is_epoll_special_fd(int fd);
 extern int event_descriptor_write(int fd, const void *buffer, int length);
 extern int event_descriptor_read(int fd, void *buffer, int length);
 
@@ -474,9 +474,10 @@ static int syscall_core_console_write_user(const char *buf, int len) {
     uint64_t chunk;
     uint64_t done;
     uint64_t i;
-    uint8_t stack_buf[SYS_RW_STACK_BUF];
+    uint8_t stack_buf[64];
     int con_id;
     int term_chunk;
+    int written;
     framebuffer_t *fb;
 
     buf_addr = (uint64_t)buf;
@@ -499,14 +500,17 @@ static int syscall_core_console_write_user(const char *buf, int len) {
                 return total ? (int)total : -EINTR;
         }
         chunk = remaining;
-        if (chunk > SYS_RW_STACK_BUF) chunk = SYS_RW_STACK_BUF;
-        if (copy_from_user(stack_buf, (const void *)(buf_addr + total),
-                           (size_t)chunk) != 0) {
-            return total ? (int)total : -EFAULT;
-        }
         if (fb && (fb->font || fb->cols) && console_is_initialized()) {
-            console_write_to(con_id, (const char *)stack_buf, (size_t)chunk);
+            if (chunk > PAGE_SIZE) chunk = PAGE_SIZE;
+            written = console_write_from_user(con_id, (const char *)(buf_addr + total),
+                                              (size_t)chunk);
+            if (written < 0) return total ? (int)total : -EFAULT;
+            chunk = (size_t)written;
         } else {
+            if (chunk > sizeof(stack_buf)) chunk = sizeof(stack_buf);
+            if (copy_from_user(stack_buf, (const void *)(buf_addr + total),
+                               (size_t)chunk) != 0)
+                return total ? (int)total : -EFAULT;
             done = 0;
             while (done < chunk) {
                 term_chunk = (int)(chunk - done);
@@ -521,6 +525,7 @@ static int syscall_core_console_write_user(const char *buf, int len) {
         }
         total += chunk;
         remaining -= chunk;
+        if (remaining && chunk == PAGE_SIZE) yield();
     }
     return len;
 }
@@ -575,8 +580,35 @@ static int pipe_resize_buffer(pipe_t *pipe, uint64_t required) {
     return 0;
 }
 
+struct iovec {
+    void *iov_base;
+    uint64_t iov_len;
+};
+
+static int pipe_copy_vectors(const struct iovec *vectors, int count,
+                             uint8_t *buffer, size_t length, int write) {
+    struct iovec vector;
+    size_t done;
+    size_t chunk;
+    int result;
+    int i;
+
+    for (done = 0, i = 0; i < count && done < length; i++, done += chunk) {
+        if (copy_from_user(&vector, &vectors[i], sizeof(vector)) < 0)
+            return done ? (int)done : -EFAULT;
+        chunk = vector.iov_len;
+        if (chunk > length - done) chunk = length - done;
+        if (!chunk) continue;
+        result = write ? copy_from_user(buffer + done, vector.iov_base, chunk) :
+                         copy_to_user(vector.iov_base, buffer + done, chunk);
+        if (result < 0) return done ? (int)done : -EFAULT;
+    }
+    return (int)done;
+}
+
 static int __attribute__((optimize("Oz"))) sys_write_impl(
-        int fd, const char *buf, int len, const task_fd_t *append_fd) {
+        int fd, const char *buf, int len, const task_fd_t *append_fd,
+        const struct iovec *vectors, int vector_count) {
     uint64_t buf_addr;
     uint64_t work_size;
     uint64_t remaining;
@@ -602,15 +634,18 @@ static int __attribute__((optimize("Oz"))) sys_write_impl(
     uint8_t kernel_stage;
 
     if (len == 0) return 0;
-    if (!buf) return -EFAULT;
+    if (!buf && !vectors) return -EFAULT;
     if (len < 0) return -EINVAL;
     buf_addr = (uint64_t)buf;
-    if (buf_addr >= KERNEL_VMA || buf_addr < 0x1000) return -EFAULT;
-    if (buf_addr + (uint64_t)len < buf_addr || buf_addr + (uint64_t)len >= KERNEL_VMA) return -EFAULT;
+    if (!vectors && (buf_addr >= KERNEL_VMA || buf_addr < 0x1000 ||
+        buf_addr + (uint64_t)len < buf_addr || buf_addr + (uint64_t)len >= KERNEL_VMA))
+        return -EFAULT;
     tfd = task_fd_get(current_task, fd);
+    if (vectors && (!tfd || tfd->type == FD_TYPE_PIPE_R ||
+                    !FD_TYPE_IS_PIPE(tfd->type))) return -EBADF;
     if (append_fd && (!tfd || tfd->identity != append_fd->identity ||
                       tfd->node != append_fd->node)) return -EBADF;
-    if (event_descriptor_is_entry(tfd) || is_epoll_special_fd(fd))
+    if (event_descriptor_is_entry(tfd) || inotify_is_fd(fd))
         return event_descriptor_write(fd, buf, len);
     console_output = syscall_core_fd_is_console_output(fd, tfd);
 
@@ -702,7 +737,9 @@ static int __attribute__((optimize("Oz"))) sys_write_impl(
             while (remaining > 0) {
                 chunk = remaining;
                 if (chunk > work_size) chunk = work_size;
-                if (copy_from_user(kbuf, (const void *)(buf_addr + total), chunk) < 0) {
+                result = vectors ? pipe_copy_vectors(vectors, vector_count, kbuf, chunk, 1) :
+                                   copy_from_user(kbuf, (const void *)(buf_addr + total), chunk);
+                if (result < 0 || (vectors && (uint64_t)result != chunk)) {
                     if (heap_buf) sys_rw_free(kbuf, work_size);
                     if (total > 0) return (int)total;
                     return -EFAULT;
@@ -721,7 +758,8 @@ static int __attribute__((optimize("Oz"))) sys_write_impl(
                     bytes = bytes > PIPE_CAPACITY - p->count ? PIPE_CAPACITY :
                             p->count + bytes;
                     if (bytes > p->buf_size &&
-                        pipe_resize_buffer(p, bytes) < 0 && p->buf_size == 0) {
+                        pipe_resize_buffer(p, bytes) < 0 &&
+                        (!p->buf_size || ((uint64_t)len <= PIPE_BUF_SIZE && p->buf_size < (uint64_t)len))) {
                         pipe_unlock_irqrestore(p, pipe_flags);
                         if (heap_buf) sys_rw_free(kbuf, work_size);
                         if (total > 0 || done > 0) return (int)(total + done);
@@ -735,8 +773,8 @@ static int __attribute__((optimize("Oz"))) sys_write_impl(
                     }
                     space = p->buf_size - p->count;
                     if (space == 0 || ((uint64_t)len <= PIPE_BUF_SIZE &&
-                                       space < (uint64_t)len && p->count)) {
-                        if (tfd->flags & VFS_O_NONBLOCK) {
+                                       space < (uint64_t)len)) {
+                        if (task_fd_status_flags(tfd) & VFS_O_NONBLOCK) {
                             pipe_unlock_irqrestore(p, pipe_flags);
                             if (heap_buf) sys_rw_free(kbuf, work_size);
                             if (total > 0 || done > 0) return (int)(total + done);
@@ -836,12 +874,13 @@ static int __attribute__((optimize("Oz"))) sys_write_impl(
 }
 
 static int sys_write_accounted(int fd, const char *buf, uint64_t len,
-                               const task_fd_t *append_fd) {
+                               const task_fd_t *append_fd,
+                               const struct iovec *vectors, int vector_count) {
     task_fd_t *descriptor;
     int result;
 
     result = sys_write_impl(fd, buf, len > 0x7FFFF000 ? 0x7FFFF000 : (int)len,
-                            append_fd);
+                            append_fd, vectors, vector_count);
     if (!current_task) return result;
     current_task->write_calls++;
     if (result <= 0) return result;
@@ -856,11 +895,11 @@ int syscall_fd_write(int fd, const char *buf, uint64_t len) {
     task_fd_io_t io __attribute__((cleanup(task_fd_io_end))) = {0};
 
     task_fd_io_begin(&io, task_fd_get(current_task, fd), NULL);
-    return sys_write_accounted(fd, buf, len, NULL);
+    return sys_write_accounted(fd, buf, len, NULL, NULL, 0);
 }
 
 static int __attribute__((optimize("Oz"))) sys_read_impl(
-        int fd, char *buf, int len) {
+        int fd, char *buf, int len, const struct iovec *vectors, int vector_count) {
     uint64_t buf_addr;
     uint64_t work_size;
     uint64_t remaining;
@@ -885,16 +924,19 @@ static int __attribute__((optimize("Oz"))) sys_read_impl(
     uint8_t kernel_stage;
 
     if (len == 0) return 0;
-    if (!buf) return -EFAULT;
+    if (!buf && !vectors) return -EFAULT;
     if (len < 0) return -EINVAL;
     buf_addr = (uint64_t)buf;
-    if (buf_addr >= KERNEL_VMA || buf_addr < 0x1000) return -EFAULT;
-    if (buf_addr + (uint64_t)len < buf_addr || buf_addr + (uint64_t)len >= KERNEL_VMA) return -EFAULT;
+    if (!vectors && (buf_addr >= KERNEL_VMA || buf_addr < 0x1000 ||
+        buf_addr + (uint64_t)len < buf_addr || buf_addr + (uint64_t)len >= KERNEL_VMA))
+        return -EFAULT;
+    tfd = task_fd_get(current_task, fd);
+    if (vectors && (!tfd || tfd->type == FD_TYPE_PIPE_W ||
+                    !FD_TYPE_IS_PIPE(tfd->type))) return -EBADF;
     if (event_descriptor_is_entry(task_fd_get(current_task, fd)) ||
-        is_epoll_special_fd(fd))
+        inotify_is_fd(fd))
         return event_descriptor_read(fd, buf, len);
 
-    tfd = task_fd_get(current_task, fd);
     if (tfd) {
         pty_endpoint = FD_TYPE_IS_PTY(tfd->type) ?
             pty_task_endpoint(fd) : -1;
@@ -1011,7 +1053,7 @@ pipe_wait:
                     if (heap_buf) sys_rw_free(kbuf, work_size);
                     return 0;
                 }
-                if (tfd->flags & VFS_O_NONBLOCK) {
+                if (task_fd_status_flags(tfd) & VFS_O_NONBLOCK) {
                     pipe_unlock_irqrestore(p, pipe_flags);
                     if (heap_buf) sys_rw_free(kbuf, work_size);
                     return -EAGAIN;
@@ -1063,12 +1105,11 @@ pipe_wait:
             if (p->write_waitq.head) waitq_wake_all(&p->write_waitq);
             pipe_unlock_irqrestore(p, pipe_flags);
             descriptor_ready_notify_key((uint64_t)(uintptr_t)p);
-            if (copy_to_user((void *)buf_addr, kbuf, to_read) < 0) {
-                if (heap_buf) sys_rw_free(kbuf, work_size);
-                return -EFAULT;
-            }
+            result = vectors ? pipe_copy_vectors(vectors, vector_count, kbuf, to_read, 0) :
+                               copy_to_user((void *)buf_addr, kbuf, to_read);
             if (heap_buf) sys_rw_free(kbuf, work_size);
-            return (int)to_read;
+            if (result < 0) return -EFAULT;
+            return vectors ? result : (int)to_read;
         }
         if (tfd->type == FD_TYPE_FILE && tfd->node) {
             node = (vfs_node_t *)tfd->node;
@@ -1082,8 +1123,7 @@ pipe_wait:
                 return 0;
             }
             if ((task_fd_status_flags(tfd) & VFS_O_NONBLOCK) &&
-                (strcmp(vfs_node_name(node), "event0") == 0 ||
-                 strcmp(vfs_node_name(node), "event1") == 0)) {
+                evdev_is_node(node)) {
                 bytes = evdev_read_nonblocking(node, work_size, kbuf);
                 if (bytes > 0 && copy_to_user((void *)buf_addr, kbuf, bytes) < 0) {
                     if (heap_buf) sys_rw_free(kbuf, work_size);
@@ -1453,13 +1493,15 @@ canonical_ready:
     return initrd_read(fd, (void *)buf_addr, (uint64_t)len);
 }
 
-int syscall_fd_read(int fd, char *buf, uint64_t len) {
+static int sys_read_accounted(int fd, char *buf, uint64_t len,
+                              const struct iovec *vectors, int vector_count) {
     task_fd_io_t io __attribute__((cleanup(task_fd_io_end))) = {0};
     task_fd_t *descriptor;
     int result;
 
     task_fd_io_begin(&io, task_fd_get(current_task, fd), NULL);
-    result = sys_read_impl(fd, buf, len > 0x7FFFF000 ? 0x7FFFF000 : (int)len);
+    result = sys_read_impl(fd, buf, len > 0x7FFFF000 ? 0x7FFFF000 : (int)len,
+                           vectors, vector_count);
     if (!current_task) return result;
     current_task->read_calls++;
     if (result <= 0) return result;
@@ -1470,8 +1512,12 @@ int syscall_fd_read(int fd, char *buf, uint64_t len) {
     return result;
 }
 
-int syscall_core_read_for_readv(int fd, char *buf, int len) {
-    return syscall_fd_read(fd, buf, len);
+int syscall_fd_read(int fd, char *buf, uint64_t len) {
+    return sys_read_accounted(fd, buf, len, NULL, 0);
+}
+
+int syscall_core_read_pipe_vectors(int fd, const void *iov, int count, int len) {
+    return sys_read_accounted(fd, NULL, len, iov, count);
 }
 
 static int sys_read_nb(int fd, char *buf, int len) {
@@ -1496,8 +1542,7 @@ static int sys_read_nb(int fd, char *buf, int len) {
         tfd = &current_task->fds[fd];
     if (tfd && tfd->type == FD_TYPE_FILE && tfd->node) {
         node = (vfs_node_t *)tfd->node;
-        if (strcmp(vfs_node_name(node), "event0") == 0 ||
-            strcmp(vfs_node_name(node), "event1") == 0) {
+        if (evdev_is_node(node)) {
             if (len > SYS_RW_STACK_BUF) len = SYS_RW_STACK_BUF;
             bytes = evdev_read_nonblocking(node, (uint64_t)len, stack_buf);
             if (bytes > 0 && copy_to_user((void *)buf_addr, stack_buf, bytes) < 0)
@@ -1565,11 +1610,6 @@ static int sys_isatty(int fd, const char *unused, int unused2) {
     return 0;
 }
 
-struct iovec {
-    void *iov_base;
-    uint64_t iov_len;
-};
-
 static void close_writev_node(vfs_node_t **node) {
     if (*node) vfs_close(*node);
 }
@@ -1591,6 +1631,7 @@ static int sys_writev(int fd, const char *iov_ptr, int iovcnt) {
     uint64_t vector_len;
     int total;
     int written;
+    int pipe_write;
     int i;
 
     if (!iov_ptr || iovcnt <= 0) return -EINVAL;
@@ -1605,6 +1646,7 @@ static int sys_writev(int fd, const char *iov_ptr, int iovcnt) {
     vectors = (const struct iovec *)(uintptr_t)iov_addr;
     locked = task_fd_lock(current_task);
     descriptor = task_fd_get(current_task, fd);
+    pipe_write = descriptor && FD_TYPE_IS_PIPE(descriptor->type);
     if (descriptor && descriptor->type == FD_TYPE_FILE && descriptor->node &&
         VFS_GET_TYPE(((vfs_node_t *)descriptor->node)->flags) == VFS_FILE &&
         (task_fd_status_flags(descriptor) & VFS_O_APPEND)) {
@@ -1614,6 +1656,17 @@ static int sys_writev(int fd, const char *iov_ptr, int iovcnt) {
     }
     task_fd_unlock(locked);
 
+    if (pipe_write) {
+        total = 0;
+        for (i = 0; i < iovcnt && total <= PIPE_BUF_SIZE; i++) {
+            if (copy_from_user(&iov, &vectors[i], sizeof(iov)) < 0)
+                return -EFAULT;
+            if (iov.iov_len > (uint64_t)(PIPE_BUF_SIZE - total)) break;
+            total += (int)iov.iov_len;
+        }
+        if (i == iovcnt)
+            return sys_write_accounted(fd, NULL, total, NULL, vectors, iovcnt);
+    }
     if (node) {
         total = 0;
         for (i = 0; i < iovcnt && total < INT32_MAX; i++) {
@@ -1648,7 +1701,7 @@ static int sys_writev(int fd, const char *iov_ptr, int iovcnt) {
             len = (uint64_t)(0x7FFFFFFF - total);
         if (len == 0) return total;
         
-        written = node ? sys_write_accounted(fd, (const char *)base, len, &append_fd) :
+        written = node ? sys_write_accounted(fd, (const char *)base, len, &append_fd, NULL, 0) :
                          syscall_fd_write(fd, (const char *)base, len);
         if (written < 0)
             return total > 0 ? total : written;

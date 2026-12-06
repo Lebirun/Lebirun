@@ -1,4 +1,5 @@
 #include "syscall_defs.h"
+#include <lebirun/inotify.h>
 #include <lebirun/creds.h>
 #include <lebirun/ramfs.h>
 #include <lebirun/squashfs.h>
@@ -10,12 +11,9 @@ extern int is_socket_fd(int fd);
 extern int socket_close_fd(int fd);
 extern void socket_close_range(unsigned int first, unsigned int last,
                                int cloexec);
-extern int is_epoll_special_fd(int fd);
-extern int epoll_close_fd(int fd);
 extern void event_descriptors_close_range(unsigned int first,
                                           unsigned int last, int cloexec);
-extern void file_locks_release_process_node(pid_t owner, vfs_node_t *node,
-                                            int release_flock);
+extern void file_locks_release_process_node(pid_t owner, vfs_node_t *node);
 
 #define VFS_BLOCK_IO_CHUNK 65536
 
@@ -221,6 +219,7 @@ int syscall_vfs_open_resolved(char *path, int flags, int mode) {    uint64_t cre
     uint64_t pipe_flags;
     uint64_t mount_flags;
     int created;
+    int locked;
 
     if (!path) return -EFAULT;
     if (!current_task) {
@@ -390,8 +389,10 @@ int syscall_vfs_open_resolved(char *path, int flags, int mode) {    uint64_t cre
             pipe_flags = pipe_lock_irqsave(pipe);
         }
         pipe_unlock_irqrestore(pipe, pipe_flags);
+        locked = task_fd_lock(current_task);
         fd = task_fd_alloc_from(0);
         if (fd < 0) {
+            task_fd_unlock(locked);
             pipe_release_reference(pipe, pipe_type);
             pipe_destroy_if_unused(pipe);
             vfs_release(node);
@@ -401,22 +402,26 @@ int syscall_vfs_open_resolved(char *path, int flags, int mode) {    uint64_t cre
         current_task->fds[fd].node = node;
         current_task->fds[fd].private_data = pipe;
         current_task->fds[fd].flags = (uint64_t)flags;
+        task_fd_unlock(locked);
         vfs_release(node);
         return fd;
     }
 
+    locked = task_fd_lock(current_task);
     fd = task_fd_alloc_from(0);
     if (fd < 0) {
+        task_fd_unlock(locked);
         vfs_release(node);
         return fd;
     }
 
-    vfs_open(node, flags);
+    vfs_open(node, node->ops && node->ops->truncate ? flags & ~VFS_O_TRUNC : flags);
 
     current_task->fds[fd].type = FD_TYPE_FILE;
     current_task->fds[fd].node = node;
     current_task->fds[fd].offset = (flags & VFS_O_APPEND) ? node->length : 0;
     current_task->fds[fd].flags = (uint64_t)flags;
+    task_fd_unlock(locked);
     return fd;
 }
 
@@ -436,14 +441,12 @@ static int vfs_close_fd(int fd) {
     task_fd_t *tfd;
     pipe_t *p;
     vfs_node_t *node;
-    int release_flock;
-    int i;
-    int lock_group;
+    int last;
     int endpoint;
     int pty_type;
 
     if (is_socket_fd(fd)) return socket_close_fd(fd);
-    if (is_epoll_special_fd(fd)) return epoll_close_fd(fd);
+    if (inotify_is_fd(fd)) return inotify_close_fd(fd);
     if (pidfd_is_fd(fd)) return pidfd_close_fd(fd);
     if (!current_task) return -ESRCH;
     if (fd < 0 || fd >= current_task->fds_capacity) return -EBADF;
@@ -458,7 +461,7 @@ static int vfs_close_fd(int fd) {
     }
     p = NULL;
     node = NULL;
-    release_flock = 1;
+    last = task_fd_position_release(tfd);
     if (FD_TYPE_IS_PIPE(tfd->type)) {
         p = (pipe_t *)tfd->private_data;
         if (p) {
@@ -485,20 +488,8 @@ static int vfs_close_fd(int fd) {
 
     if (tfd->type == FD_TYPE_FILE && tfd->node) {
         node = (vfs_node_t *)tfd->node;
-        lock_group = tfd->ref_count;
-        if (lock_group > 1) {
-            for (i = 0; i < current_task->fds_capacity; i++) {
-                if (i == fd || !current_task->fds[i].in_use) continue;
-                if (current_task->fds[i].type == FD_TYPE_FILE &&
-                    current_task->fds[i].node == node &&
-                    current_task->fds[i].ref_count == lock_group) {
-                    release_flock = 0;
-                    break;
-                }
-            }
-        }
-        file_locks_release_process_node(current_task->pid, node,
-                                        release_flock);
+        file_locks_release_process_node(current_task->pid, node);
+        if (last) file_flock_release(tfd->identity, node);
         memset(tfd, 0, sizeof(*tfd));
         vfs_close(node);
         task_fd_reclaim_unused(current_task);
@@ -515,7 +506,7 @@ static int sys_vfs_close(int fd, const char *unused1, int unused2) {
     int ret;
 
     (void)unused1; (void)unused2;
-    locked = task_fd_lock(current_task);
+    locked = task_fd_lock_foreign(current_task);
     ret = vfs_close_fd(fd);
     task_fd_unlock(locked);
     return ret;
@@ -534,8 +525,10 @@ static int sys_close_range(unsigned int first, const char *last_ptr,
     locked = task_fd_lock(current_task);
     socket_close_range(first, last, (flags & 4u) != 0);
     event_descriptors_close_range(first, last, (flags & 4u) != 0);
-    task_fd_unlock(locked);
-    if (first >= (unsigned int)current_task->fds_capacity) return 0;
+    if (first >= (unsigned int)current_task->fds_capacity) {
+        task_fd_unlock(locked);
+        return 0;
+    }
     if (last >= (unsigned int)current_task->fds_capacity)
         last = (unsigned int)current_task->fds_capacity - 1;
     if (flags & 4u) {
@@ -543,8 +536,10 @@ static int sys_close_range(unsigned int first, const char *last_ptr,
             if (current_task->fds[fd].in_use)
                 current_task->fds[fd].flags |= VFS_O_CLOEXEC;
         }
+        task_fd_unlock(locked);
         return 0;
     }
+    task_fd_unlock(locked);
     for (fd = (int)last; fd >= (int)first; fd--) {
         if (fd < current_task->fds_capacity && current_task->fds[fd].in_use)
             sys_vfs_close(fd, NULL, 0);
@@ -1102,6 +1097,7 @@ static int sys_memfd_create(const char *name_ptr, const char *flags_ptr,
     vfs_node_t *node;
     int flags;
     int fd;
+    int locked;
 
     (void)unused;
     if (!current_task) return -ESRCH;
@@ -1114,8 +1110,10 @@ static int sys_memfd_create(const char *name_ptr, const char *flags_ptr,
     node = ramfs_create_memfd(name);
     kfree(name);
     if (!node) return -ENOMEM;
+    locked = task_fd_lock(current_task);
     fd = task_fd_alloc_from(0);
     if (fd < 0) {
+        task_fd_unlock(locked);
         vfs_open(node, VFS_O_RDWR);
         vfs_close(node);
         return fd;
@@ -1126,6 +1124,7 @@ static int sys_memfd_create(const char *name_ptr, const char *flags_ptr,
     current_task->fds[fd].offset = 0;
     current_task->fds[fd].flags = (uint64_t)VFS_O_RDWR |
         (flags & 0x0001 ? VFS_O_CLOEXEC : 0);
+    task_fd_unlock(locked);
     return fd;
 }
 

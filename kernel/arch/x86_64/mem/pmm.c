@@ -1227,7 +1227,8 @@ void pfa_copy_mapped_file(vfs_node_t *node, uint64_t offset, uint64_t size,
     uint64_t flags;
     uint8_t *page;
 
-    if (!pfa_has_mapped_files()) return;
+    if (!(__atomic_load_n(&node->flags, __ATOMIC_ACQUIRE) & VFS_MMAP) ||
+        !pfa_has_mapped_files()) return;
     if ((int64_t)size < 0 || size > UINT64_MAX - offset) return;
     while (size) {
         within = offset & (PAGE_SIZE - 1);
@@ -1238,13 +1239,14 @@ void pfa_copy_mapped_file(vfs_node_t *node, uint64_t offset, uint64_t size,
             __asm__ volatile ("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
             page = (uint8_t *)(uintptr_t)TEMP_SLOT(5);
             temp_map_raw((uint64_t)(uintptr_t)page, phys);
-            if (write) memcpy(page + within, buffer, chunk);
+            if (!buffer) memset(page + within, 0, chunk);
+            else if (write) memcpy(page + within, buffer, chunk);
             else memcpy(buffer, page + within, chunk);
             temp_unmap_raw((uint64_t)(uintptr_t)page);
             if (flags & (1ULL << 9)) __asm__ volatile ("sti" ::: "memory");
             pfa_cow_release64(phys);
         }
-        buffer += chunk;
+        if (buffer) buffer += chunk;
         offset += chunk;
         size -= chunk;
     }

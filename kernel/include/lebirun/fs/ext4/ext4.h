@@ -163,6 +163,7 @@ int ext4_mknod_node(vfs_node_t *parent, const char *name, uint64_t mode);
 int ext4_exchange_nodes(vfs_node_t *old_parent, const char *old_name,
                         vfs_node_t *new_parent, const char *new_name);
 void ext4_reclaim_mounted_caches(uint32_t max_blocks);
+int ext4_inplace_write_range(vfs_node_t *node, uint64_t offset, uint64_t size);
 uint64_t ext4_transfer_write(vfs_node_t *node, uint64_t offset,
                              uint64_t size, uint8_t *buffer,
                              uint8_t *scratch,

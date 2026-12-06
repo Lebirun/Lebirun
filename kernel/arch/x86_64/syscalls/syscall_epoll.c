@@ -10,14 +10,6 @@
 #define EPOLL_INIT_COUNT 1
 
 
-#define SIGNALFD_INIT_COUNT 1
-
-#define EPOLL_BASE_FD    0x40000000
-#define EVENTFD_BASE_FD  0x50000000
-
-#define SIGNALFD_BASE_FD 0x70000000
-#define SIGNALFD_END_FD  0x78000000
-
 #define EPOLL_CTL_ADD 1
 #define EPOLL_CTL_DEL 2
 #define EPOLL_CTL_MOD 3
@@ -64,6 +56,7 @@
 #define EFD_SEMAPHORE 1
 #define EFD_CLOEXEC   0x80000
 #define EFD_NONBLOCK  0x800
+#define EVENT_SIGNAL  0x20000000
 #define EVENT_TIMER   0x40000000
 
 typedef struct {
@@ -91,14 +84,8 @@ typedef struct {
     int *delivery;
 } epoll_fd_entry_t;
 
-typedef struct epoll_binding {
-    uint64_t table;
-    int flags;
-    struct epoll_binding *next;
-} epoll_binding_t;
-
 typedef struct {
-    epoll_binding_t *bindings;
+    int refs;
     epoll_fd_entry_t *fds;
     int fd_count;
     int fd_capacity;
@@ -113,6 +100,7 @@ typedef struct {
     int refs;
     int flags;
     union {
+        uint64_t signal_mask;
         struct {
             uint64_t counter;
             uint64_t read_sequence;
@@ -160,13 +148,6 @@ typedef struct {
 _Static_assert(sizeof(epoll_event_t) == 12, "epoll event ABI");
 _Static_assert(sizeof(event_signalfd_info_t) == 128, "signalfd ABI");
 
-typedef struct {
-    int in_use;
-    pid_t owner_pid;
-    int flags;
-    uint64_t mask;
-} signalfd_instance_t;
-
 static epoll_instance_t *epoll_instances = NULL;
 static int epoll_capacity = 0;
 static int epoll_count;
@@ -175,9 +156,6 @@ static uint64_t epoll_generation;
 static mutex_t epoll_lock;
 
 static mutex_t eventfd_lock;
-static signalfd_instance_t *signalfds = NULL;
-static int signalfd_capacity = 0;
-static mutex_t signalfd_lock;
 
 extern volatile uint64_t tick_count;
 extern uint64_t pit_freq;
@@ -192,29 +170,6 @@ static int epoll_grow(void) {
     epoll_instances = new_arr;
     epoll_capacity = new_cap;
     return 0;
-}
-
-static int signalfd_grow(void) {
-    signalfd_instance_t *new_array;
-    int new_capacity;
-
-    new_array = krealloc_grow_array(signalfds, signalfd_capacity,
-                                    &new_capacity, SIGNALFD_INIT_COUNT,
-                                    sizeof(*new_array));
-    if (!new_array) return -1;
-    signalfds = new_array;
-    signalfd_capacity = new_capacity;
-    return 0;
-}
-
-static int signalfd_allocate(void) {
-    int index;
-
-    for (index = 0; index < signalfd_capacity; index++) {
-        if (!signalfds[index].in_use) return index;
-    }
-    if (signalfd_grow() < 0) return -1;
-    return signalfd_capacity / 2;
 }
 
 static uint64_t timespec_to_ticks(const event_timespec_t *value) {
@@ -295,44 +250,35 @@ uint64_t event_descriptor_wait_timeout(uint64_t timeout_ticks,
     return remaining < timeout_ticks ? remaining : timeout_ticks;
 }
 
-static epoll_binding_t **descriptor_binding(epoll_binding_t **link,
-                                             uint64_t table) {
-    for (; *link; link = &(*link)->next)
-        if ((*link)->table == table) break;
-    return link;
+int epoll_has_inherited_instances(void) {
+    return __atomic_load_n(&epoll_inherited_count, __ATOMIC_ACQUIRE) != 0;
 }
 
-static int descriptor_remove_binding(epoll_binding_t **head, uint64_t table) {
-    epoll_binding_t **link;
-    epoll_binding_t *binding;
-
-    link = descriptor_binding(head, table);
-    binding = *link;
-    if (!binding) return 0;
-    *link = binding->next;
-    kfree(binding);
-    return 1;
-}
-
-static int epoll_remove_binding(epoll_instance_t *ep, uint64_t table) {
-    if (!descriptor_remove_binding(&ep->bindings, table)) return 0;
-    if (!ep->bindings) {
-        if (ep->inherited)
-            __atomic_sub_fetch(&epoll_inherited_count, 1, __ATOMIC_RELEASE);
-        kfree(ep->fds);
-        memset(ep, 0, sizeof(*ep));
-        epoll_count--;
-    }
-    return 1;
+static epoll_instance_t *get_epoll(const task_fd_t *entry) {
+    return entry && entry->type == FD_TYPE_EPOLL ?
+           &epoll_instances[(uintptr_t)entry->private_data] : NULL;
 }
 
 int event_descriptor_is_entry(const task_fd_t *entry) {
-    return entry && (entry->type == FD_TYPE_EVENT || entry->type == FD_TYPE_TIMER);
+    return entry && (entry->type == FD_TYPE_EVENT || entry->type == FD_TYPE_TIMER ||
+                     entry->type == FD_TYPE_SIGNAL || entry->type == FD_TYPE_EPOLL);
 }
 
-void event_descriptor_retain(const task_fd_t *entry) {
+void event_descriptor_retain(const task_fd_t *entry, int cross_table) {
     event_descriptor_t *descriptor;
+    epoll_instance_t *ep;
 
+    if (entry->type == FD_TYPE_EPOLL) {
+        mutex_lock(&epoll_lock);
+        ep = get_epoll(entry);
+        ep->refs++;
+        if (cross_table && !ep->inherited) {
+            ep->inherited = 1;
+            __atomic_add_fetch(&epoll_inherited_count, 1, __ATOMIC_RELEASE);
+        }
+        mutex_unlock(&epoll_lock);
+        return;
+    }
     descriptor = entry->private_data;
     __atomic_add_fetch(&descriptor->refs, 1, __ATOMIC_RELAXED);
 }
@@ -344,7 +290,26 @@ static void event_descriptor_put(event_descriptor_t *descriptor) {
 
 void event_descriptor_release(const task_fd_t *entry) {
     event_descriptor_t *descriptor;
+    epoll_instance_t *ep;
 
+    if (entry->type == FD_TYPE_EPOLL) {
+        mutex_lock(&epoll_lock);
+        ep = get_epoll(entry);
+        if (--ep->refs == 0) {
+            if (ep->inherited)
+                __atomic_sub_fetch(&epoll_inherited_count, 1, __ATOMIC_RELEASE);
+            kfree(ep->fds);
+            memset(ep, 0, sizeof(*ep));
+            if (--epoll_count == 0) {
+                kfree(epoll_instances);
+                epoll_instances = NULL;
+                epoll_capacity = 0;
+            }
+        }
+        mutex_unlock(&epoll_lock);
+        descriptor_ready_notify();
+        return;
+    }
     descriptor = entry->private_data;
     descriptor_ready_notify_key((uint64_t)(uintptr_t)descriptor);
     event_descriptor_put(descriptor);
@@ -358,8 +323,9 @@ static event_descriptor_t *event_descriptor_get(int fd, int type) {
     locked = task_fd_lock(current_task);
     entry = task_fd_get(current_task, fd);
     descriptor = NULL;
-    if (event_descriptor_is_entry(entry) && (type < 0 || entry->type == type)) {
-        event_descriptor_retain(entry);
+    if (event_descriptor_is_entry(entry) && entry->type != FD_TYPE_EPOLL &&
+        (type < 0 || entry->type == type)) {
+        event_descriptor_retain(entry, 0);
         descriptor = entry->private_data;
     }
     task_fd_unlock(locked);
@@ -370,6 +336,7 @@ int event_descriptor_status(const task_fd_t *entry, int *flags) {
     event_descriptor_t *descriptor;
     int result;
 
+    if (entry->type == FD_TYPE_EPOLL) return VFS_O_RDONLY;
     descriptor = entry->private_data;
     mutex_lock(&eventfd_lock);
     if (flags)
@@ -381,94 +348,6 @@ int event_descriptor_status(const task_fd_t *entry, int *flags) {
     return result;
 }
 
-static void epoll_release_empty_array(void) {
-    if (epoll_count) return;
-    kfree(epoll_instances);
-    epoll_instances = NULL;
-    epoll_capacity = 0;
-}
-
-int epoll_copy_table(uint64_t source, uint64_t target, int exec) {
-    epoll_instance_t *ep;
-    epoll_binding_t *binding;
-    epoll_binding_t *copy;
-    int i;
-
-    mutex_lock(&epoll_lock);
-    for (i = 0; i < epoll_capacity; i++) {
-        ep = &epoll_instances[i];
-        binding = *descriptor_binding(&ep->bindings, source);
-        if (!binding || (exec && (binding->flags & EPOLL_CLOEXEC))) continue;
-        copy = kmalloc(sizeof(*copy));
-        if (!copy) {
-            while (i > 0) epoll_remove_binding(&epoll_instances[--i], target);
-            mutex_unlock(&epoll_lock);
-            return -ENOMEM;
-        }
-        copy->table = target;
-        copy->flags = binding->flags;
-        copy->next = ep->bindings;
-        ep->bindings = copy;
-    }
-    for (i = 0; i < epoll_capacity; i++) {
-        ep = &epoll_instances[i];
-        if (!ep->bindings || !ep->bindings->next || ep->inherited) continue;
-        ep->inherited = 1;
-        __atomic_add_fetch(&epoll_inherited_count, 1, __ATOMIC_RELEASE);
-    }
-    mutex_unlock(&epoll_lock);
-    return 0;
-}
-
-int epoll_has_inherited_instances(void) {
-    return __atomic_load_n(&epoll_inherited_count, __ATOMIC_ACQUIRE) != 0;
-}
-
-static void epoll_update_table(uint64_t table, unsigned int first,
-                               unsigned int last, int cloexec, int exec) {
-    epoll_instance_t *ep;
-    epoll_binding_t *binding;
-    unsigned int fd;
-    int changed;
-    int i;
-
-    if (!table || last < EPOLL_BASE_FD || first >= EVENTFD_BASE_FD) return;
-    changed = 0;
-    mutex_lock(&epoll_lock);
-    for (i = 0; i < epoll_capacity; i++) {
-        fd = EPOLL_BASE_FD + i;
-        if (fd < first || fd > last) continue;
-        ep = &epoll_instances[i];
-        if (cloexec || exec) {
-            binding = *descriptor_binding(&ep->bindings, table);
-            if (!binding) continue;
-            if (cloexec) {
-                binding->flags |= EPOLL_CLOEXEC;
-                continue;
-            }
-            if (!(binding->flags & EPOLL_CLOEXEC)) continue;
-        }
-        changed |= epoll_remove_binding(ep, table);
-    }
-    if (changed) epoll_release_empty_array();
-    mutex_unlock(&epoll_lock);
-    if (changed) descriptor_ready_notify();
-}
-
-void epoll_close_table(uint64_t table) {
-    epoll_update_table(table, 0, UINT32_MAX, 0, 0);
-}
-
-static epoll_instance_t *get_epoll(int fd, uint64_t table) {
-    int idx;
-
-    if (fd < EPOLL_BASE_FD || fd >= EVENTFD_BASE_FD || !table) return NULL;
-    idx = fd - EPOLL_BASE_FD;
-    if (idx >= epoll_capacity || !*descriptor_binding(&epoll_instances[idx].bindings, table))
-        return NULL;
-    return &epoll_instances[idx];
-}
-
 extern int socket_poll_events_entry(const task_fd_t *entry);
 extern void socket_poll_sequence_entry(const task_fd_t *entry, uint64_t *input,
                                        uint64_t *output);
@@ -478,39 +357,41 @@ extern uint64_t socket_poll_key(int fd);
 extern int is_socket_fd(int fd);
 
 static int sys_epoll_create1(int flags) {
-    epoll_binding_t *binding;
-    uint64_t table;
-    int idx;
+    task_fd_t *entry;
+    int index;
     int locked;
-    int result;
+    int fd;
 
+    if (!current_task) return -ESRCH;
     if (flags & ~EPOLL_CLOEXEC) return -EINVAL;
-    binding = kmalloc(sizeof(*binding));
-    if (!binding) return -ENOMEM;
-
     locked = task_fd_lock(current_task);
-    table = task_fd_table_id(current_task);
-    result = -EBADF;
-    if (table) {
-        mutex_lock(&epoll_lock);
-        for (idx = 0; idx < epoll_capacity; idx++)
-            if (!epoll_instances[idx].bindings) break;
-        result = -EMFILE;
-        if (idx < EVENTFD_BASE_FD - EPOLL_BASE_FD &&
-            (idx < epoll_capacity || epoll_grow() == 0)) {
-            binding->table = table;
-            binding->flags = flags;
-            binding->next = NULL;
-            epoll_instances[idx].bindings = binding;
-            epoll_instances[idx].generation = ++epoll_generation;
-            epoll_count++;
-            result = EPOLL_BASE_FD + idx;
-        }
-        mutex_unlock(&epoll_lock);
+    mutex_lock(&epoll_lock);
+    for (index = 0; index < epoll_capacity; index++) {
+        if (!epoll_instances[index].refs) break;
     }
+    fd = -ENOMEM;
+    if (index < epoll_capacity || epoll_grow() == 0) {
+        fd = task_fd_alloc(current_task, 0);
+        if (fd >= 0) {
+            entry = task_fd_get(current_task, fd);
+            entry->type = FD_TYPE_EPOLL;
+            entry->flags = flags & EPOLL_CLOEXEC ? VFS_O_CLOEXEC : 0;
+            entry->private_data = (void *)(uintptr_t)index;
+            epoll_instances[index].refs = 1;
+            epoll_instances[index].generation = ++epoll_generation;
+            epoll_count++;
+        } else {
+            fd = -EMFILE;
+        }
+    }
+    if (fd < 0 && !epoll_count) {
+        kfree(epoll_instances);
+        epoll_instances = NULL;
+        epoll_capacity = 0;
+    }
+    mutex_unlock(&epoll_lock);
     task_fd_unlock(locked);
-    if (result < 0) kfree(binding);
-    return result;
+    return fd;
 }
 
 static int sys_epoll_create(int size) {
@@ -603,7 +484,6 @@ static int sys_epoll_ctl(int epfd, const char *op_ptr, int fd) {
     epoll_instance_t *ep;
     task_fd_t *descriptor;
     uint64_t identity;
-    uint64_t table;
     int found;
     int i;
     int new_cap;
@@ -626,19 +506,25 @@ static int sys_epoll_ctl(int epfd, const char *op_ptr, int fd) {
     }
 
     locked = task_fd_lock(current_task);
-    table = task_fd_table_id(current_task);
     mutex_lock(&epoll_lock);
     result = -EBADF;
-    ep = get_epoll(epfd, table);
+    ep = get_epoll(task_fd_get(current_task, epfd));
     if (!ep) goto out;
     descriptor = task_fd_get(current_task, fd);
-    if (!descriptor && fd >= EPOLL_BASE_FD && fd < EVENTFD_BASE_FD) {
-        if (get_epoll(fd, table)) result = -EINVAL;
+    if (descriptor && descriptor->type == FD_TYPE_EPOLL) {
+        result = -EINVAL;
         goto out;
     }
     if (!descriptor && event_descriptor_poll(fd) < 0) goto out;
     if (!copied) {
         result = -EFAULT;
+        goto out;
+    }
+    if (op == EPOLL_CTL_ADD && descriptor && descriptor->type == FD_TYPE_FILE &&
+        descriptor->node &&
+        (VFS_GET_TYPE(((vfs_node_t *)descriptor->node)->flags) == VFS_FILE ||
+         VFS_GET_TYPE(((vfs_node_t *)descriptor->node)->flags) == VFS_DIRECTORY)) {
+        result = -EPERM;
         goto out;
     }
     identity = descriptor ? descriptor->identity : 0;
@@ -710,7 +596,8 @@ uint64_t epoll_target_key(int fd) {
         return (uint64_t)(uintptr_t)descriptor->private_data;
     if (descriptor && FD_TYPE_IS_PTY(descriptor->type))
         return pty_poll_key((int)(uintptr_t)descriptor->private_data);
-    if (event_descriptor_is_entry(descriptor))
+    if (event_descriptor_is_entry(descriptor) &&
+        descriptor->type != FD_TYPE_EPOLL && descriptor->type != FD_TYPE_SIGNAL)
         return (uint64_t)(uintptr_t)descriptor->private_data;
     if (fd >= PIDFD_BASE_FD && fd < PIDFD_END_FD) return (uint64_t)fd;
     return 0;
@@ -744,8 +631,7 @@ static void epoll_poll_sequence(int fd, const task_fd_t *descriptor,
     }
     if (descriptor && descriptor->type == FD_TYPE_FILE && descriptor->node) {
         node = descriptor->node;
-        if (strcmp(vfs_node_name(node), "event0") == 0 ||
-            strcmp(vfs_node_name(node), "event1") == 0) {
+        if (evdev_is_node(node)) {
             *input = evdev_node_sequence(node);
             return;
         }
@@ -754,11 +640,11 @@ static void epoll_poll_sequence(int fd, const task_fd_t *descriptor,
         *input = inotify_poll_sequence(fd);
         return;
     }
-    if (fd >= SIGNALFD_BASE_FD && fd < SIGNALFD_END_FD) {
+    if (descriptor && descriptor->type == FD_TYPE_SIGNAL) {
         *input = signal_pending_sequence(current_task);
         return;
     }
-    if (!event_descriptor_is_entry(descriptor)) return;
+    if (!event_descriptor_is_entry(descriptor) || descriptor->type == FD_TYPE_EPOLL) return;
     event = descriptor->private_data;
     mutex_lock(&eventfd_lock);
     if (descriptor->type == FD_TYPE_EVENT) {
@@ -804,17 +690,17 @@ static int epoll_poll_events(int fd, uint64_t *deadline) {
     epoll_fd_entry_t *watch;
     task_fd_t foreign;
     const task_fd_t *descriptor;
-    uint64_t table;
     uint64_t input;
     uint64_t output;
     uint32_t ready;
     int events;
     int target;
+    int locked;
     int i;
 
-    table = task_fd_table_id(current_task);
+    locked = task_fd_lock_foreign(current_task);
     mutex_lock(&epoll_lock);
-    ep = get_epoll(fd, table);
+    ep = get_epoll(task_fd_get(current_task, fd));
     events = ep ? 0 : -EBADF;
     for (i = 0; ep && i < ep->fd_count; i++) {
         watch = &ep->fds[i];
@@ -835,6 +721,7 @@ static int epoll_poll_events(int fd, uint64_t *deadline) {
         }
     }
     mutex_unlock(&epoll_lock);
+    task_fd_unlock(locked);
     return events;
 }
 
@@ -844,7 +731,6 @@ static int sys_epoll_wait(int epfd, const char *events_ptr, int maxevents) {
     epoll_fd_entry_t *watch;
     task_fd_t foreign;
     const task_fd_t *descriptor;
-    uint64_t table;
     uint64_t generation;
     int index;
     int delivered;
@@ -884,20 +770,19 @@ static int sys_epoll_wait(int epfd, const char *events_ptr, int maxevents) {
     if (timeout > 0 && timeout_ticks == 0) timeout_ticks = 1;
     start_tick = tick_count;
     generation = 0;
-    index = epfd >= EPOLL_BASE_FD ? epfd - EPOLL_BASE_FD : -1;
 
     for (;;) {
         ready_generation = descriptor_ready_generation();
-        locked = task_fd_lock(current_task);
-        table = task_fd_table_id(current_task);
+        locked = task_fd_lock_foreign(current_task);
         mutex_lock(&epoll_lock);
-        ep = get_epoll(epfd, table);
+        ep = get_epoll(task_fd_get(current_task, epfd));
         if (!ep || (generation && ep->generation != generation)) {
             mutex_unlock(&epoll_lock);
             task_fd_unlock(locked);
             return -EBADF;
         }
         generation = ep->generation;
+        index = (int)(ep - epoll_instances);
         count = 0;
         timer_deadline = UINT64_MAX;
         cap = maxevents < ep->fd_count ? maxevents : ep->fd_count;
@@ -1237,6 +1122,10 @@ static int event_descriptor_create(int type, int flags, uint64_t value,
     descriptor->flags = flags & ~EFD_CLOEXEC;
     if (type == FD_TYPE_TIMER) descriptor->flags |= EVENT_TIMER;
     if (type == FD_TYPE_EVENT) descriptor->event.counter = value;
+    else if (type == FD_TYPE_SIGNAL) {
+        descriptor->flags |= EVENT_SIGNAL;
+        descriptor->signal_mask = value;
+    }
     else descriptor->timer.clock_id = clock_id;
     locked = task_fd_lock(current_task);
     fd = task_fd_alloc(current_task, 0);
@@ -1463,34 +1352,21 @@ static int sys_timerfd_gettime(int fd, const char *curr_value_ptr, int unused) {
 }
 
 static int signalfd_configure(int fd, const char *mask_ptr, int flags) {
+    event_descriptor_t *descriptor;
     uint64_t mask;
-    int index;
 
     if (flags & ~(EFD_CLOEXEC | EFD_NONBLOCK)) return -EINVAL;
     if (copy_from_user(&mask, mask_ptr, sizeof(mask)) < 0) return -EFAULT;
-    mutex_lock(&signalfd_lock);
-    if (fd >= 0) {
-        index = fd - SIGNALFD_BASE_FD;
-        if (index < 0 || index >= signalfd_capacity ||
-            !signalfds[index].in_use || !current_task ||
-            signalfds[index].owner_pid != current_task->pid) {
-            mutex_unlock(&signalfd_lock);
-            return -EBADF;
-        }
-    } else {
-        index = signalfd_allocate();
-        if (index < 0) {
-            mutex_unlock(&signalfd_lock);
-            return -EMFILE;
-        }
-        memset(&signalfds[index], 0, sizeof(signalfd_instance_t));
-        signalfds[index].in_use = 1;
-        signalfds[index].owner_pid = current_task ? current_task->pid : 0;
-    }
-    signalfds[index].mask = mask;
-    signalfds[index].flags = flags;
-    mutex_unlock(&signalfd_lock);
-    return SIGNALFD_BASE_FD + index;
+    mask &= ~((1ULL << 8) | (1ULL << 18));
+    if (fd == -1) return event_descriptor_create(FD_TYPE_SIGNAL, flags, mask, 0);
+    descriptor = event_descriptor_get(fd, FD_TYPE_SIGNAL);
+    if (!descriptor) return -EBADF;
+    mutex_lock(&eventfd_lock);
+    descriptor->signal_mask = mask;
+    mutex_unlock(&eventfd_lock);
+    event_descriptor_put(descriptor);
+    descriptor_ready_notify();
+    return fd;
 }
 
 static int sys_signalfd(int fd, const char *mask_ptr, int mask_size) {
@@ -1511,10 +1387,7 @@ static int sys_signalfd4(int fd, const char *mask_ptr, int mask_size) {
 
 static int event_descriptor_poll_entry(int fd, const task_fd_t *descriptor,
                                        uint64_t *deadline) {
-    int index;
     int events;
-    int found;
-    uint64_t pending;
     uint64_t now;
     uint64_t remaining;
     vfs_node_t *node;
@@ -1547,16 +1420,19 @@ static int event_descriptor_poll_entry(int fd, const task_fd_t *descriptor,
     }
     if (descriptor && descriptor->type == FD_TYPE_FILE && descriptor->node) {
         node = (vfs_node_t *)descriptor->node;
-        if (strcmp(vfs_node_name(node), "event0") == 0 ||
-            strcmp(vfs_node_name(node), "event1") == 0)
+        if (evdev_is_node(node))
             return evdev_node_has_data(node) ? EPOLLIN : 0;
     }
+    if (descriptor && descriptor->type == FD_TYPE_EPOLL)
+        return epoll_poll_events(fd, deadline);
     if (event_descriptor_is_entry(descriptor)) {
         event = descriptor->private_data;
         mutex_lock(&eventfd_lock);
         if (descriptor->type == FD_TYPE_EVENT) {
             events = event->event.counter ? EPOLLIN : 0;
             if (event->event.counter < UINT64_MAX - 1) events |= EPOLLOUT;
+        } else if (descriptor->type == FD_TYPE_SIGNAL) {
+            events = signal_pending_mask(current_task) & event->signal_mask ? EPOLLIN : 0;
         } else {
             now = timerfd_now(event);
             events = timerfd_expirations(event, now, 0) ? EPOLLIN : 0;
@@ -1569,30 +1445,10 @@ static int event_descriptor_poll_entry(int fd, const task_fd_t *descriptor,
         mutex_unlock(&eventfd_lock);
         return events;
     }
-    if (fd < SIGNALFD_BASE_FD) {
-        if (fd >= PIDFD_BASE_FD && fd < PIDFD_END_FD)
-            return pidfd_poll_events(fd);
-        return fd >= EPOLL_BASE_FD && fd < EVENTFD_BASE_FD ?
-               epoll_poll_events(fd, deadline) : -EBADF;
-    }
-    if (fd >= SIGNALFD_END_FD) {
-        events = inotify_poll_fd(fd);
-        return events > 0 ? EPOLLIN : events;
-    }
-    events = 0;
-    found = 0;
-    index = fd - SIGNALFD_BASE_FD;
-    mutex_lock(&signalfd_lock);
-    if (index >= 0 && index < signalfd_capacity && signalfds &&
-        signalfds[index].in_use && current_task &&
-        signalfds[index].owner_pid == current_task->pid) {
-        pending = signal_pending_mask(current_task) & signalfds[index].mask;
-        if (pending != 0) events |= EPOLLIN;
-        found = 1;
-    }
-    mutex_unlock(&signalfd_lock);
-    if (found) return events;
-    return -EBADF;
+    if (fd >= PIDFD_BASE_FD && fd < PIDFD_END_FD)
+        return pidfd_poll_events(fd);
+    events = inotify_poll_fd(fd);
+    return events > 0 ? EPOLLIN : events;
 }
 
 int event_descriptor_poll_deadline(int fd, uint64_t *deadline) {
@@ -1609,19 +1465,26 @@ int event_descriptor_read(int fd, void *buffer, int length) {
     uint64_t now;
     uint64_t wait_ticks;
     uint64_t generation;
-    int index;
     int signal_number;
     event_signalfd_info_t signal_info;
     int descriptor_flags;
+    int is_signal;
+    task_fd_t *entry;
+    uint8_t info[128];
+    size_t read_size;
 
     if (!buffer || length < 0) return -EINVAL;
     if (inotify_is_fd(fd)) return inotify_read_fd(fd, buffer, length);
+    entry = task_fd_get(current_task, fd);
+    if (entry && entry->type == FD_TYPE_EPOLL) return -EINVAL;
     descriptor = event_descriptor_get(fd, -1);
     if (descriptor) {
-        if (length < (int)sizeof(value) ||
-            !user_access_ok(buffer, sizeof(value), UACCESS_WRITE)) {
+        is_signal = (__atomic_load_n(&descriptor->flags, __ATOMIC_RELAXED) & EVENT_SIGNAL) != 0;
+        read_size = is_signal ? sizeof(signal_info) : sizeof(value);
+        if (length < (int)read_size ||
+            !user_access_ok(buffer, read_size, UACCESS_WRITE)) {
             event_descriptor_put(descriptor);
-            return length < (int)sizeof(value) ? -EINVAL : -EFAULT;
+            return length < (int)read_size ? -EINVAL : -EFAULT;
         }
         user_access_end();
         for (;;) {
@@ -1629,7 +1492,10 @@ int event_descriptor_read(int fd, void *buffer, int length) {
             wait_ticks = UINT64_MAX;
             mutex_lock(&eventfd_lock);
             descriptor_flags = descriptor->flags;
-            if (descriptor_flags & EVENT_TIMER) {
+            if (is_signal) {
+                signal_number = signal_take_pending_info(current_task, descriptor->signal_mask, info);
+                value = signal_number;
+            } else if (descriptor_flags & EVENT_TIMER) {
                 now = timerfd_now(descriptor);
                 value = timerfd_expirations(descriptor, now, 1);
                 if (!value && descriptor->timer.deadline)
@@ -1648,45 +1514,28 @@ int event_descriptor_read(int fd, void *buffer, int length) {
                 event_descriptor_put(descriptor);
                 return descriptor_flags & EFD_NONBLOCK ? -EAGAIN : -EINTR;
             }
-            descriptor_ready_wait_key(generation, wait_ticks,
-                                      (uint64_t)(uintptr_t)descriptor);
+            if (is_signal) descriptor_ready_wait_owned_keys(generation, wait_ticks, NULL, 0);
+            else descriptor_ready_wait_key(generation, wait_ticks,
+                                           (uint64_t)(uintptr_t)descriptor);
         }
-        if (!(descriptor_flags & EVENT_TIMER))
+        if (!is_signal && !(descriptor_flags & EVENT_TIMER))
             descriptor_ready_notify_key((uint64_t)(uintptr_t)descriptor);
         event_descriptor_put(descriptor);
+        if (is_signal) {
+            memset(&signal_info, 0, sizeof(signal_info));
+            signal_info.ssi_signo = (uint32_t)signal_number;
+            memcpy(&signal_info.ssi_errno, info + 4, sizeof(signal_info.ssi_errno));
+            memcpy(&signal_info.ssi_code, info + 8, sizeof(signal_info.ssi_code));
+            memcpy(&signal_info.ssi_pid, info + 16, sizeof(signal_info.ssi_pid));
+            memcpy(&signal_info.ssi_uid, info + 20, sizeof(signal_info.ssi_uid));
+            if (signal_info.ssi_code == -1) {
+                memcpy(&signal_info.ssi_ptr, info + 24, sizeof(signal_info.ssi_ptr));
+                signal_info.ssi_int = (int32_t)signal_info.ssi_ptr;
+            }
+            return copy_to_user(buffer, &signal_info, read_size) < 0 ? -EFAULT : (int)read_size;
+        }
         if (copy_to_user(buffer, &value, sizeof(value)) < 0) return -EFAULT;
         return sizeof(value);
-    }
-retry_read:
-    index = fd - SIGNALFD_BASE_FD;
-    if (index >= 0 && fd < SIGNALFD_END_FD) {
-        if (length < (int)sizeof(event_signalfd_info_t)) return -EINVAL;
-        if (!user_access_ok(buffer, sizeof(event_signalfd_info_t),
-                            UACCESS_WRITE)) return -EFAULT;
-        mutex_lock(&signalfd_lock);
-        if (!signalfds || index >= signalfd_capacity ||
-            !signalfds[index].in_use || !current_task ||
-            signalfds[index].owner_pid != current_task->pid) {
-            mutex_unlock(&signalfd_lock);
-            return -EBADF;
-        }
-        signal_number = signal_take_pending(current_task,
-                                            signalfds[index].mask);
-        descriptor_flags = signalfds[index].flags;
-        mutex_unlock(&signalfd_lock);
-        if (signal_number == 0) {
-            if (descriptor_flags & EFD_NONBLOCK) return -EAGAIN;
-            if (task_has_pending_signals()) return -EINTR;
-            sleep_ticks(1);
-            goto retry_read;
-        }
-        memset(&signal_info, 0, sizeof(signal_info));
-        signal_info.ssi_signo = (uint32_t)signal_number;
-        signal_info.ssi_pid = (uint32_t)current_task->pid;
-        signal_info.ssi_uid = (uint32_t)current_task->uid;
-        if (copy_to_user(buffer, &signal_info, sizeof(signal_info)) < 0)
-            return -EFAULT;
-        return sizeof(signal_info);
     }
     return -EBADF;
 }
@@ -1725,30 +1574,6 @@ int event_descriptor_write(int fd, const void *buffer, int length) {
     return sizeof(value);
 }
 
-int is_epoll_special_fd(int fd) {
-    uint64_t table;
-    int idx;
-    int result;
-
-    if (inotify_is_fd(fd)) return 1;
-    if (fd < EPOLL_BASE_FD) return 0;
-    if (fd < EVENTFD_BASE_FD) {
-        table = task_fd_table_id(current_task);
-        mutex_lock(&epoll_lock);
-        result = get_epoll(fd, table) != NULL;
-        mutex_unlock(&epoll_lock);
-        return result;
-    }
-    result = 0;
-    idx = fd - SIGNALFD_BASE_FD;
-    mutex_lock(&signalfd_lock);
-    if (idx >= 0 && idx < signalfd_capacity && signalfds &&
-        signalfds[idx].in_use && current_task &&
-        signalfds[idx].owner_pid == current_task->pid) result = 1;
-    mutex_unlock(&signalfd_lock);
-    return result;
-}
-
 void epoll_forget_special_fd(pid_t pid, int fd) {
     epoll_instance_t *ep;
     int count;
@@ -1768,129 +1593,27 @@ void epoll_forget_special_fd(pid_t pid, int fd) {
     if (removed) descriptor_ready_notify();
 }
 
-int epoll_close_fd(int fd) {
-    int idx;
-    int i;
-    int any_in_use;
-    int removed;
-    uint64_t table;
-    epoll_instance_t *ep;
-
-    if (inotify_is_fd(fd)) return inotify_close_fd(fd);
-    if (fd >= EPOLL_BASE_FD && fd < EVENTFD_BASE_FD) {
-        table = task_fd_table_id(current_task);
-        mutex_lock(&epoll_lock);
-        ep = get_epoll(fd, table);
-        removed = ep && epoll_remove_binding(ep, table);
-        if (removed) epoll_release_empty_array();
-        mutex_unlock(&epoll_lock);
-        if (!removed) return -EBADF;
-        descriptor_ready_notify();
-        return 0;
-    }
-    if (current_task) epoll_forget_special_fd(current_task->pid, fd);
-    idx = fd - SIGNALFD_BASE_FD;
-    if (idx >= 0 && idx < signalfd_capacity) {
-        mutex_lock(&signalfd_lock);
-        if (!signalfds[idx].in_use || !current_task ||
-            signalfds[idx].owner_pid != current_task->pid) {
-            mutex_unlock(&signalfd_lock);
-            return -EBADF;
-        }
-        memset(&signalfds[idx], 0, sizeof(signalfd_instance_t));
-        any_in_use = 0;
-        for (i = 0; i < signalfd_capacity; i++) {
-            if (signalfds[i].in_use) {
-                any_in_use = 1;
-                break;
-            }
-        }
-        if (!any_in_use) {
-            kfree(signalfds);
-            signalfds = NULL;
-            signalfd_capacity = 0;
-        }
-        mutex_unlock(&signalfd_lock);
-        descriptor_ready_notify();
-        return 0;
-    }
-    return -EBADF;
-}
-
 void event_descriptors_close_range(unsigned int first, unsigned int last,
                                    int cloexec) {
-    unsigned int fd;
-    int i;
-
     inotify_close_range(first, last, cloexec);
     pidfd_close_range(first, last, cloexec);
-    if (!current_task) return;
-    epoll_update_table(task_fd_table_id(current_task), first, last, cloexec, 0);
-    if (cloexec) {
-        mutex_lock(&signalfd_lock);
-        for (i = 0; i < signalfd_capacity; i++) {
-            fd = (unsigned int)(SIGNALFD_BASE_FD + i);
-            if (fd >= first && fd <= last && signalfds[i].in_use &&
-                signalfds[i].owner_pid == current_task->pid)
-                signalfds[i].flags |= EFD_CLOEXEC;
-        }
-        mutex_unlock(&signalfd_lock);
-        return;
-    }
-    for (i = signalfd_capacity - 1; i >= 0; i--) {
-        fd = (unsigned int)(SIGNALFD_BASE_FD + i);
-        if (fd >= first && fd <= last && is_epoll_special_fd((int)fd))
-            epoll_close_fd((int)fd);
-    }
 }
 
 void event_descriptors_close_cloexec(pid_t pid) {
-    int fd;
-    int i;
-
     inotify_close_cloexec(pid);
     pidfd_close_cloexec(pid);
-    epoll_update_table(task_fd_table_id(current_task), 0, UINT32_MAX, 0, 1);
-    for (i = signalfd_capacity - 1; i >= 0; i--) {
-        if (!signalfds[i].in_use || signalfds[i].owner_pid != pid ||
-            !(signalfds[i].flags & EFD_CLOEXEC))
-            continue;
-        fd = SIGNALFD_BASE_FD + i;
-        epoll_close_fd(fd);
-    }
 }
 
 void event_descriptors_close_task(pid_t pid) {
-    int i;
-    int any_in_use;
-
     epoll_forget_special_fd(pid, -1);
     inotify_close_task(pid);
     pidfd_close_task(pid);
-    mutex_lock(&signalfd_lock);
-    any_in_use = 0;
-    for (i = 0; i < signalfd_capacity; i++) {
-        if (signalfds[i].in_use && signalfds[i].owner_pid == pid)
-            memset(&signalfds[i], 0, sizeof(signalfd_instance_t));
-        if (signalfds[i].in_use) any_in_use = 1;
-    }
-    if (!any_in_use) {
-        kfree(signalfds);
-        signalfds = NULL;
-        signalfd_capacity = 0;
-    }
-    mutex_unlock(&signalfd_lock);
 }
 
 void syscalls_epoll_init(void) {
-    epoll_instances = NULL;
-    epoll_capacity = 0;
-    signalfds = NULL;
-    signalfd_capacity = 0;
     mutex_init(&epoll_lock);
     mutex_init(&eventfd_lock);
-    mutex_init(&signalfd_lock);
-    
+
     syscall_table_set(SYSCALL_EPOLL_CREATE, (void *)(sys_epoll_create));
     syscall_table_set(SYSCALL_EPOLL_CREATE1, (void *)(sys_epoll_create1));
     syscall_table_set(SYSCALL_EPOLL_CTL, (void *)(sys_epoll_ctl));

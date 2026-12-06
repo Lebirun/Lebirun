@@ -730,16 +730,31 @@ uint64_t vfs_read_phys_page(vfs_node_t *node, uint64_t offset, uint64_t size,
     return result;
 }
 
+static int vfs_lock_inplace_write(task_fd_io_t *io, vfs_node_t *node,
+                                  uint64_t offset, uint64_t size) {
+    if (!ext4_inplace_write_range(node, offset, size)) return 0;
+    task_fd_io_begin_node_range(io, node, offset, offset + size);
+    if (ext4_inplace_write_range(node, offset, size)) return 1;
+    task_fd_io_end(io);
+    io->start = 0;
+    io->end = 0;
+    return 0;
+}
+
 uint64_t vfs_write(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buffer) {
     task_fd_io_t io __attribute__((cleanup(task_fd_io_end))) = {0};
     task_fd_io_t access __attribute__((cleanup(task_fd_io_end))) = {0};
     uint64_t written;
     int nested;
+    int inplace;
 
     if (!node || !buffer || !node->write) return 0;
-    task_fd_io_begin_node(&io, node);
+    inplace = vfs_lock_inplace_write(&io, node, offset, size);
     nested = node->ops && node->ops->writeback;
-    if (!nested) task_fd_io_begin_node_access(&access, node);
+    if (!inplace) {
+        task_fd_io_begin_node(&io, node);
+        if (!nested) task_fd_io_begin_node_access(&access, node);
+    }
     written = node->write(node, offset, size, buffer);
     if (written && written <= size) {
         if (nested) task_fd_io_begin_node_access(&access, node);
@@ -866,8 +881,10 @@ uint64_t vfs_transfer_write(vfs_node_t *node, uint64_t offset, uint64_t size,
     uint64_t written;
 
     if (!node || !buffer) return 0;
-    task_fd_io_begin_node(&io, node);
-    task_fd_io_begin_node_access(&access, node);
+    if (!vfs_lock_inplace_write(&io, node, offset, size)) {
+        task_fd_io_begin_node(&io, node);
+        task_fd_io_begin_node_access(&access, node);
+    }
     written = ext4_transfer_write(node, offset, size, buffer, scratch,
                                   scratch_capacity);
     if (written != UINT64_MAX) {

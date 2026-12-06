@@ -201,6 +201,7 @@ void evdev_mouse_set_abs(int32_t max);
 
 vfs_node_t *evdev_get_input_dir(void);
 vfs_node_t *evdev_get_event_node(int index);
+int evdev_is_node(const vfs_node_t *node);
 
 uint64_t evdev_read(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buffer);
 uint64_t evdev_read_nonblocking(vfs_node_t *node, uint64_t size, uint8_t *buffer);

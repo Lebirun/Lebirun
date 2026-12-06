@@ -101,6 +101,7 @@ int ramfs_node_add_seals(vfs_node_t *node, uint32_t seals);
 int ramfs_node_get_seals(vfs_node_t *node, uint32_t *out);
 uint64_t ramfs_node_link_count(vfs_node_t *node);
 int ramfs_node_has_seal(vfs_node_t *node, uint32_t seal);
+int ramfs_allocate_range(vfs_node_t *node, uint64_t offset, uint64_t end, int keep_size);
 int ramfs_zero_range(vfs_node_t *node, uint64_t offset, uint64_t length);
 
 uint64_t ramfs_get_time(void);

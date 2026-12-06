@@ -1,4 +1,5 @@
 #include "syscall_defs.h"
+#include <lebirun/inotify.h>
 #include <lebirun/pit.h>
 #include <lebirun/mouse.h>
 #include <lebirun/evdev.h>
@@ -25,7 +26,6 @@ typedef unsigned long fd_mask;
 
 extern volatile uint64_t tick_count;
 extern int is_socket_fd(int fd);
-extern int is_epoll_special_fd(int fd);
 extern int socket_poll_events(int fd);
 extern int task_has_pending_signals(void);
 extern uint64_t epoll_target_key(int fd);
@@ -70,8 +70,7 @@ static int check_fd_readable(int fd) {
         node = (vfs_node_t *)current_task->fds[fd].node;
         if (node && strcmp(vfs_node_name(node), "mice") == 0)
             return mouse_has_data() ? 1 : 0;
-        if (node && (strcmp(vfs_node_name(node), "event0") == 0 ||
-                     strcmp(vfs_node_name(node), "event1") == 0))
+        if (evdev_is_node(node))
             return evdev_node_has_data(node);
         return 1;
     }
@@ -258,7 +257,7 @@ static int select_common(int nfds, uint64_t readfds_ptr,
                     descriptor_events = event_descriptor_poll_deadline(
                         fd, (read_word & bit_mask) ? &timer_deadline : NULL);
                 if (descriptor_events < 0 && !task_fd_get(current_task, fd)) {
-                    if (!is_epoll_special_fd(fd) && !pidfd_is_fd(fd)) {
+                    if (!inotify_is_fd(fd) && !pidfd_is_fd(fd)) {
                         task_fd_unlock(locked);
                         count = -EBADF;
                         goto out;
@@ -399,6 +398,43 @@ static int sys_pselect6(int nfds, uint64_t readfds_ptr,
 }
 
 
+static uint64_t *poll_keys(const struct pollfd_k *fds, int nfds, int *count) {
+    struct pollfd_k chunk[32];
+    uint64_t *keys;
+    uint64_t key;
+    int i;
+    int j;
+    int n;
+    int locked;
+
+    *count = 0;
+    keys = NULL;
+    for (i = 0; i < nfds; i += n) {
+        n = nfds - i < 32 ? nfds - i : 32;
+        if (copy_from_user(chunk, &fds[i], (size_t)n * sizeof(*chunk)) < 0)
+            goto unfiltered;
+        locked = task_fd_lock(current_task);
+        for (j = 0; j < n; j++) {
+            if (chunk[j].fd < 0) continue;
+            key = epoll_target_key(chunk[j].fd);
+            if (!key) break;
+            if (!keys) {
+                keys = kmalloc((size_t)nfds * sizeof(*keys));
+                if (!keys) break;
+            }
+            keys[(*count)++] = key;
+        }
+        task_fd_unlock(locked);
+        if (j != n) goto unfiltered;
+    }
+    if (*count) return keys;
+
+unfiltered:
+    kfree(keys);
+    *count = 0;
+    return NULL;
+}
+
 static int poll_common(uint64_t fds_ptr, const char *nfds_ptr,
                        uint64_t timeout_ticks) {
     uint64_t addr;
@@ -415,7 +451,6 @@ static int poll_common(uint64_t fds_ptr, const char *nfds_ptr,
     int sevents;
     int descriptor_events;
     int locked;
-    uint64_t key;
     uint64_t ready_generation;
     uint64_t elapsed_ticks;
     uint64_t wait_ticks;
@@ -429,7 +464,8 @@ static int poll_common(uint64_t fds_ptr, const char *nfds_ptr,
     if (nfds < 0) return -EINVAL;
     if (nfds != 0 && (!addr || addr >= KERNEL_VMA || addr < 0x1000))
         return -EFAULT;
-    if ((uint64_t)nfds > SIZE_MAX / sizeof(struct pollfd_k)) return -EINVAL;
+    if ((uint64_t)nfds > SIZE_MAX / sizeof(struct pollfd_k) ||
+        (uint64_t)nfds > SIZE_MAX / sizeof(*keys)) return -EINVAL;
 
     fds = (struct pollfd_k *)addr;
     if (!user_access_ok(fds, (size_t)nfds * sizeof(struct pollfd_k),
@@ -440,13 +476,10 @@ static int poll_common(uint64_t fds_ptr, const char *nfds_ptr,
         ready_generation = descriptor_ready_generation();
         ready_count = 0;
         timer_deadline = UINT64_MAX;
-        keys = NULL;
-        key_count = 0;
 
         for (i = 0; i < nfds; i += n) {
             n = nfds - i < 32 ? nfds - i : 32;
             if (copy_from_user(chunk, &fds[i], (size_t)n * sizeof(value)) < 0) {
-                kfree(keys);
                 return -EFAULT;
             }
             locked = task_fd_lock(current_task);
@@ -516,33 +549,28 @@ static int poll_common(uint64_t fds_ptr, const char *nfds_ptr,
                 if (value.revents) ready_count++;
                 chunk[j] = value;
             }
-            if (!ready_count && timeout_ticks && key_count >= 0) {
-                for (j = 0; j < n; j++) {
-                    if (chunk[j].fd < 0) continue;
-                    key = epoll_target_key(chunk[j].fd);
-                    if (key && !keys) keys = kmalloc((size_t)nfds * sizeof(*keys));
-                    if (!key || !keys) {
-                        kfree(keys);
-                        keys = NULL;
-                        key_count = -1;
-                        break;
-                    }
-                    keys[key_count++] = key;
-                }
-            }
             task_fd_unlock(locked);
             if (copy_to_user(&fds[i], chunk, (size_t)n * sizeof(value)) < 0) {
-                kfree(keys);
                 return -EFAULT;
             }
         }
 
         if (ready_count > 0 || timeout_ticks == 0) {
-            kfree(keys);
             break;
         }
 
         wait_ticks = UINT64_MAX;
+        if (timeout_ticks != UINT64_MAX) {
+            elapsed_ticks = tick_count - start_tick;
+            if (elapsed_ticks >= timeout_ticks) {
+                break;
+            }
+            wait_ticks = timeout_ticks - elapsed_ticks;
+        }
+        if (select_interrupted()) {
+            return -EINTR;
+        }
+        keys = poll_keys(fds, nfds, &key_count);
         if (timeout_ticks != UINT64_MAX) {
             elapsed_ticks = tick_count - start_tick;
             if (elapsed_ticks >= timeout_ticks) {
@@ -551,13 +579,9 @@ static int poll_common(uint64_t fds_ptr, const char *nfds_ptr,
             }
             wait_ticks = timeout_ticks - elapsed_ticks;
         }
-        if (select_interrupted()) {
-            kfree(keys);
-            return -EINTR;
-        }
         wait_ticks = event_descriptor_wait_timeout(wait_ticks, timer_deadline);
         descriptor_ready_wait_owned_keys(ready_generation, wait_ticks, keys,
-                                         key_count < 0 ? 0 : key_count);
+                                         key_count);
         if (select_interrupted()) {
             return -EINTR;
         }

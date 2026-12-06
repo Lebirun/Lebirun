@@ -29,6 +29,8 @@ struct cpu_info;
 #define FD_TYPE_SOCKET 9
 #define FD_TYPE_EVENT  10
 #define FD_TYPE_TIMER  11
+#define FD_TYPE_EPOLL  12
+#define FD_TYPE_SIGNAL 13
 
 #define FD_TYPE_IS_PTY(type) ((type) == FD_TYPE_PTY_MASTER || \
                               (type) == FD_TYPE_PTY_SLAVE)
@@ -95,6 +97,7 @@ typedef struct task_file_map_list {
 #define TASK_VMA_DONTFORK  0x0080u
 #define TASK_VMA_WIPEONFORK 0x0100u
 #define TASK_VMA_SHM       0x0200u
+#define TASK_VMA_BRK       0x0400u
 #define TASK_VMA_MMAP_FILE 0x1000u
 
 typedef struct task_vm {
@@ -376,7 +379,7 @@ int epoll_has_inherited_instances(void);
 int task_fd_lookup_identity(uint64_t identity, pid_t owner, int fd,
                             task_fd_t *entry);
 int event_descriptor_is_entry(const task_fd_t *entry);
-void event_descriptor_retain(const task_fd_t *entry);
+void event_descriptor_retain(const task_fd_t *entry, int cross_table);
 void event_descriptor_release(const task_fd_t *entry);
 int event_descriptor_status(const task_fd_t *entry, int *flags);
 int event_descriptor_poll(int fd);
@@ -448,7 +451,7 @@ uint64_t signal_blocked_mask(task_t *task);
 int signal_set_blocked_mask(task_t *task, uint64_t mask);
 void signal_finish_wait_mask(uint64_t mask, int result);
 uint32_t signal_queue_count(task_t *task);
-int signal_take_pending(task_t *task, uint64_t mask);
+int signal_take_pending_info(task_t *task, uint64_t mask, uint8_t info[128]);
 uint64_t task_futex_key(task_t *task, const int *uaddr, int private_futex);
 int task_futex_wait(uint64_t key, const int *uaddr, int expected,
                     uint64_t timeout_ticks, uint32_t bitset);
@@ -472,7 +475,7 @@ int task_fd_ensure_capacity(task_t *task, int min_fd);
 void task_fd_reclaim_unused(task_t *task);
 void task_fd_free(task_t *task, int fd);
 task_fd_t *task_fd_get(task_t *task, int fd);
-uint64_t task_fd_table_id(task_t *task);
+int task_fd_lock_foreign(task_t *task);
 typedef struct task_fd_io task_fd_io_t;
 
 typedef struct task_fd_io_link {
@@ -485,17 +488,23 @@ typedef struct task_fd_io_link {
 struct task_fd_io {
     task_t *owner;
     wait_queue_t waiters;
+    uint64_t start;
+    uint64_t end;
     task_fd_io_link_t links[2];
 };
 
 void task_fd_io_begin(task_fd_io_t *io, task_fd_t *first, task_fd_t *second);
 void task_fd_io_begin_node(task_fd_io_t *io, struct vfs_node *node);
 void task_fd_io_begin_node_access(task_fd_io_t *io, struct vfs_node *node);
+void task_fd_io_begin_node_range(task_fd_io_t *io, struct vfs_node *node,
+                                 uint64_t start, uint64_t end);
 void task_fd_io_end(task_fd_io_t *io);
 
 uint64_t task_fd_status_flags(task_fd_t *fd);
 void task_fd_set_status_flags(task_fd_t *fd, uint64_t flags);
-void task_fd_position_share(task_fd_t *source, task_fd_t *copy);
+int task_fd_position_share(task_fd_t *source, task_fd_t *copy);
+int task_fd_position_release(task_fd_t *fd);
+void file_flock_release(uint64_t identity, struct vfs_node *node);
 uint64_t task_fd_position_get(task_fd_t *fd);
 void task_fd_position_set(task_fd_t *fd, uint64_t value);
 void task_fd_position_add(task_fd_t *fd, uint64_t value);

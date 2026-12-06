@@ -669,6 +669,19 @@ static uint64_t ext4_vfs_write(vfs_node_t *node, uint64_t offset, uint64_t size,
     return written;
 }
 
+int ext4_inplace_write_range(vfs_node_t *node, uint64_t offset, uint64_t size) {
+    ext4_vfs_private_t *priv;
+    uint64_t length;
+    uint32_t mask;
+
+    if (!node || node->write != ext4_vfs_write || !node->private_data || !size)
+        return 0;
+    priv = node->private_data;
+    mask = priv->fs->block_size - 1;
+    length = __atomic_load_n(&node->length, __ATOMIC_ACQUIRE);
+    return !((offset | size) & mask) && offset < length && size <= length - offset;
+}
+
 uint64_t ext4_transfer_write(vfs_node_t *node, uint64_t offset,
                              uint64_t size, uint8_t *buffer,
                              uint8_t *scratch,

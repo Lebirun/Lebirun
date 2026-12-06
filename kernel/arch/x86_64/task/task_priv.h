@@ -47,8 +47,7 @@ extern void socket_close_task(task_t *task);
 extern void socket_close_cloexec(task_t *task);
 extern void socket_retain_task_fd(task_fd_t *descriptor);
 extern void file_locks_release_process(pid_t pid);
-extern void file_locks_release_process_node(pid_t pid, vfs_node_t *node,
-                                            int release_flock);
+extern void file_locks_release_process_node(pid_t pid, vfs_node_t *node);
 extern void syscall_robust_list_exit(task_t *task);
 extern void copy_file_range_release_task(void *owner);
 
@@ -95,8 +94,6 @@ extern int scheduler_initialized;
 extern task_t* bootstrap_task;
 extern int idle_wake_pending;
 extern task_t* dead_queue_head;
-int epoll_copy_table(uint64_t source, uint64_t target, int exec);
-void epoll_close_table(uint64_t table);
 void pidfd_notify_exit(task_t *task);
 void task_reclaim_forget(task_t *task);
 void task_free_cwd(task_t *task);

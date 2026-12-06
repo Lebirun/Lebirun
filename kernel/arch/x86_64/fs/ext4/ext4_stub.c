@@ -3,6 +3,13 @@
 #include <lebirun/vfs.h>
 
 #if !CONFIG_FS_EXT4
+int ext4_inplace_write_range(vfs_node_t *node, uint64_t offset, uint64_t size) {
+    (void)node;
+    (void)offset;
+    (void)size;
+    return 0;
+}
+
 uint64_t ext4_transfer_write(vfs_node_t *node, uint64_t offset,
                              uint64_t size, uint8_t *buffer,
                              uint8_t *scratch,

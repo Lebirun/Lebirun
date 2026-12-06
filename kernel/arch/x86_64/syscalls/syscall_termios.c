@@ -316,13 +316,17 @@ static int ioctl_fcntl_dupfd_compat(int oldfd, int cmd, int minfd) {
         return newfd;
     }
 
-    memcpy(&current_task->fds[newfd], &current_task->fds[oldfd], sizeof(task_fd_t));
+    current_task->fds[newfd] = current_task->fds[oldfd];
     current_task->fds[newfd].ref_count = 1;
-
-    if (current_task->fds[newfd].type == FD_TYPE_FILE && current_task->fds[newfd].node) {
-        vfs_open((vfs_node_t *)current_task->fds[newfd].node, 0);
-        task_fd_position_share(&current_task->fds[oldfd], &current_task->fds[newfd]);
+    if (task_fd_position_share(&current_task->fds[oldfd], &current_task->fds[newfd]) < 0) {
+        task_fd_free(current_task, newfd);
+        task_fd_unlock(locked);
+        return -ENOMEM;
     }
+    if (current_task->fds[newfd].type == FD_TYPE_FILE && current_task->fds[newfd].node)
+        vfs_open(current_task->fds[newfd].node, 0);
+    if (event_descriptor_is_entry(&current_task->fds[newfd]))
+        event_descriptor_retain(&current_task->fds[newfd], 0);
     if (FD_TYPE_IS_PTY(current_task->fds[newfd].type))
         pty_retain_endpoint((int)(uintptr_t)current_task->fds[newfd].private_data);
     if (current_task->fds[newfd].type == FD_TYPE_SOCKET)

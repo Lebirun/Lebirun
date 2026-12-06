@@ -482,6 +482,10 @@ vfs_node_t *evdev_get_event_node(int index) {
     return index == 0 ? &evdev_event0 : &evdev_event1;
 }
 
+int evdev_is_node(const vfs_node_t *node) {
+    return node == &evdev_event0 || node == &evdev_event1;
+}
+
 struct evdev_device *evdev_get_kbd(void) {
     return &evdev_kbd;
 }

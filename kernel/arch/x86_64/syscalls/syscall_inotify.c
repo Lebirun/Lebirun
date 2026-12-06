@@ -307,6 +307,7 @@ int inotify_is_fd(int fd) {
     int index;
     int result;
 
+    if (fd < INOTIFY_BASE_FD) return 0;
     index = fd - INOTIFY_BASE_FD;
     result = 0;
     mutex_lock(&inotify_lock);
@@ -334,6 +335,7 @@ int inotify_poll_fd(int fd) {
     inotify_instance_t *instance;
     int ready;
 
+    if (fd < INOTIFY_BASE_FD) return -EBADF;
     mutex_lock(&inotify_lock);
     instance = inotify_get(fd);
     ready = instance && instance->head ? 1 : 0;

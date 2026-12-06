@@ -1,3 +1,4 @@
+#include <lebirun/uaccess.h>
 #include <lebirun/console.h>
 #include <lebirun/framebuffer.h>
 #include <lebirun/tty.h>
@@ -779,6 +780,8 @@ static uint64_t console_redraw_visible_rows = 0;
 static uint64_t console_redraw_visible_cols = 0;
 static uint64_t console_redraw_row = 0;
 static int console_redraw_console = 0;
+
+#define CONSOLE_USER_COPY_SIZE 512
 
 static int batch_scroll_count = 0;
 static int batch_fb_skip = 0;
@@ -1784,11 +1787,12 @@ int console_get_current(void) {
     return current_console;
 }
 
-static void console_write_internal(int console_num, const char *data,
-                                   size_t size, int skip_serial_async);
+static int64_t console_write_internal(int console_num, const char *data,
+                                      size_t size, int skip_serial_async,
+                                      char *user_buffer);
 
 void console_putchar(char c) {
-    console_write_internal(current_console, &c, 1, 0);
+    console_write_internal(current_console, &c, 1, 0, NULL);
 }
 
 static int parse_csi_params(const char *buf, int len, int *params, int max_params) {
@@ -2370,19 +2374,25 @@ static void console_handle_csi(int console_num, console_t *con, framebuffer_t *f
 
 
 void console_putchar_to(int console_num, char c) {
-    console_write_internal(console_num, &c, 1, 0);
+    console_write_internal(console_num, &c, 1, 0, NULL);
 }
 
 void console_write(const char *data, size_t size) {
-    console_write_internal(current_console, data, size, 0);
+    console_write_internal(current_console, data, size, 0, NULL);
 }
 
 void console_write_to(int console_num, const char *data, size_t size) {
-    console_write_internal(console_num, data, size, 0);
+    console_write_internal(console_num, data, size, 0, NULL);
 }
 
 void console_write_to_fb_only(int console_num, const char *data, size_t size) {
-    console_write_internal(console_num, data, size, 1);
+    console_write_internal(console_num, data, size, 1, NULL);
+}
+
+int console_write_from_user(int console_num, const char *data, size_t size) {
+    char buffer[CONSOLE_USER_COPY_SIZE];
+
+    return (int)console_write_internal(console_num, data, size, 0, buffer);
 }
 
 static int console_scroll_batch(console_t *con, framebuffer_t *fb,
@@ -2393,8 +2403,7 @@ static int console_scroll_batch(console_t *con, framebuffer_t *fb,
     uint64_t sc;
 
     console_scroll_region_up(con, sc_top, sc_bot, cols);
-    batch_scroll_count++;
-    if (batch_scroll_count > (int)rows) {
+    if (fb_ok && ++batch_scroll_count > (int)rows) {
         batch_fb_skip = 1;
         fb_ok = 0;
     }
@@ -2421,13 +2430,19 @@ static int console_scroll_batch(console_t *con, framebuffer_t *fb,
     return fb_ok;
 }
 
-static void console_write_internal(int console_num, const char *data, size_t size, int skip_serial_async) {
+static int64_t console_write_internal(int console_num, const char *data,
+                                      size_t size, int skip_serial_async,
+                                      char *user_buffer) {
     int target_console;
     size_t i;
-    int skip_serial;
+    int mirror_serial;
     int batch_started;
     size_t off;
     size_t chunk;
+    size_t copied;
+    size_t copy_size;
+    int fault;
+    const char *input;
     uint64_t flags;
     uint64_t rows;
     uint64_t cols;
@@ -2444,8 +2459,9 @@ static void console_write_internal(int console_num, const char *data, size_t siz
     framebuffer_t *fb;
 
     if (!console_initialized) {
+        if (user_buffer) return -1;
         for (i = 0; i < size; i++) terminal_putchar(data[i]);
-        return;
+        return size;
     }
 
     target_console = console_num;
@@ -2455,12 +2471,13 @@ static void console_write_internal(int console_num, const char *data, size_t siz
 
     if (!consoles[target_console].allocated) {
         console_ensure_alloc(target_console);
-        if (!consoles[target_console].allocated) return;
+        if (!consoles[target_console].allocated) return size;
     }
 
     con = &consoles[target_console];
 
-    if (console_num == 0 && !skip_serial_async) {
+    mirror_serial = console_num == 0 && !skip_serial_async;
+    if (mirror_serial && !user_buffer) {
         if (kprint_is_ready()) {
             kprint_serial_async(data, size);
         } else {
@@ -2468,21 +2485,42 @@ static void console_write_internal(int console_num, const char *data, size_t siz
         }
     }
 
-    skip_serial = (target_console == 0);
-
     batch_started = 0;
     off = 0;
+    copied = 0;
+    copy_size = 0;
+    fault = 0;
     while (off < size) {
         chunk = size - off;
         if (chunk > 256) chunk = 256;
+        input = data + off;
+        if (user_buffer) {
+            if (off == copied) {
+                if (tty_output_is_stopped(target_console)) break;
+                copy_size = size - off;
+                if (copy_size > CONSOLE_USER_COPY_SIZE)
+                    copy_size = CONSOLE_USER_COPY_SIZE;
+                if (copy_from_user(user_buffer, input, copy_size) != 0) {
+                    fault = 1;
+                    break;
+                }
+                copied = off + copy_size;
+                if (mirror_serial) {
+                    if (kprint_is_ready()) kprint_serial_async(user_buffer, copy_size);
+                    else serial_write_direct(user_buffer, copy_size);
+                }
+            }
+            input = user_buffer + (off + copy_size - copied);
+        }
 
         flags = console_irqsave();
         spin_lock(&console_lock);
         if (!batch_started) {
-            console_batch++;
+            if (console_batch++ == 0) {
+                batch_scroll_count = 0;
+                batch_fb_skip = 0;
+            }
             batch_started = 1;
-            batch_scroll_count = 0;
-            batch_fb_skip = 0;
         }
 
         con = &consoles[target_console];
@@ -2498,6 +2536,7 @@ static void console_write_internal(int console_num, const char *data, size_t siz
         if (con->color_packed) {
             spin_unlock(&console_lock);
             console_irqrestore(flags);
+            if (user_buffer) off = copied;
             break;
         }
         if (rows > con->buffer_rows) rows = con->buffer_rows;
@@ -2505,10 +2544,7 @@ static void console_write_internal(int console_num, const char *data, size_t siz
         fb_ok = is_active && fb && !batch_fb_skip;
 
         for (i = 0; i < chunk; i++) {
-            c = data[off + i];
-            if (target_console == 0 && !skip_serial_async && !skip_serial && !kprint_is_ready()) {
-                serial_putchar(c);
-            }
+            c = input[i];
 
             if (con->esc_state == 1) {
                 if (c == '[') {
@@ -2728,7 +2764,7 @@ static void console_write_internal(int console_num, const char *data, size_t siz
             console_interrupts_enabled()) {
             console_process_pending();
         }
-        if (current_task && console_interrupts_enabled() && (off % 4096) == 0) {
+        if (!user_buffer && current_task && console_interrupts_enabled() && (off % 4096) == 0) {
             yield();
         }
     }
@@ -2737,12 +2773,13 @@ static void console_write_internal(int console_num, const char *data, size_t siz
         flags = console_irqsave();
         spin_lock(&console_lock);
         console_batch--;
-        if (console_batch == 0 && console_initialized) {
+        if (console_initialized && (console_batch == 0 || (user_buffer && batch_fb_skip))) {
             fb = fb_get();
-            if (fb && (fb->font || fb->rows > 0) && target_console == current_console &&
-                !consoles[target_console].graphics_mode) {
+            if (fb && (fb->font || fb->rows > 0) && !console_switch_in_progress &&
+                !consoles[current_console].graphics_mode &&
+                (batch_fb_skip || target_console == current_console)) {
                 if (batch_fb_skip) {
-                    console_fast_redraw_locked(target_console);
+                    console_fast_redraw_locked(current_console);
                 } else {
                     fb->cursor_x = consoles[current_console].cursor_x;
                     fb->cursor_y = consoles[current_console].cursor_y;
@@ -2754,12 +2791,13 @@ static void console_write_internal(int console_num, const char *data, size_t siz
         }
         spin_unlock(&console_lock);
         console_irqrestore(flags);
-        fb_flush();
+        if (!user_buffer) fb_flush();
     }
     if (__atomic_load_n(&pending_console_switch, __ATOMIC_ACQUIRE) >= 0 &&
         console_interrupts_enabled()) {
         console_process_pending();
     }
+    return off || !fault ? (int64_t)off : -1;
 }
 
 void console_writestring(const char *data) {

@@ -17,9 +17,8 @@ extern int is_socket_fd(int fd);
 extern int socket_fcntl(int fd, int cmd, int arg);
 extern void socket_retain_task_fd(task_fd_t *descriptor);
 extern void socket_release_task_fd(task_fd_t *descriptor);
-extern int syscall_core_read_for_readv(int fd, char *buf, int len);
-void file_locks_release_process_node(pid_t owner, vfs_node_t *node,
-                                     int release_flock);
+extern int syscall_core_read_pipe_vectors(int fd, const void *iov, int count, int len);
+void file_locks_release_process_node(pid_t owner, vfs_node_t *node);
 
 #define fd_table (current_task->fds)
 #define POSIX_AT_FDCWD -100
@@ -407,8 +406,7 @@ static void fd_release_entry(task_fd_t *tfd) {
     int pipe_type;
     vfs_node_t *node_to_close;
     pipe_t *pipe_to_release;
-    int release_flock;
-    int i;
+    int last;
     int pty_endpoint;
     int pty_type;
 
@@ -427,7 +425,7 @@ static void fd_release_entry(task_fd_t *tfd) {
     node_to_close = NULL;
     pipe_to_release = NULL;
     pipe_type = 0;
-    release_flock = 1;
+    last = task_fd_position_release(tfd);
     pty_endpoint = -1;
     pty_type = 0;
 
@@ -439,22 +437,9 @@ static void fd_release_entry(task_fd_t *tfd) {
         pty_type = tfd->type;
     } else if (tfd->type == FD_TYPE_FILE && tfd->node) {
         node_to_close = (vfs_node_t *)tfd->node;
-        if (current_task && tfd->ref_count > 1) {
-            for (i = 0; i < current_task->fds_capacity; i++) {
-                if (&current_task->fds[i] == tfd ||
-                    !current_task->fds[i].in_use)
-                    continue;
-                if (current_task->fds[i].type == FD_TYPE_FILE &&
-                    current_task->fds[i].node == node_to_close &&
-                    current_task->fds[i].ref_count == tfd->ref_count) {
-                    release_flock = 0;
-                    break;
-                }
-            }
-        }
         if (current_task)
-            file_locks_release_process_node(current_task->pid, node_to_close,
-                                            release_flock);
+            file_locks_release_process_node(current_task->pid, node_to_close);
+        if (last) file_flock_release(tfd->identity, node_to_close);
     }
 
     memset(tfd, 0, sizeof(*tfd));
@@ -476,13 +461,13 @@ static void fd_release_entry(task_fd_t *tfd) {
     }
 }
 
-static void fd_retain_entry(task_fd_t *tfd) {
+static void fd_retain_entry(task_fd_t *tfd, int cross_table) {
     pipe_t *p;
     vfs_node_t *node;
 
     if (!tfd || !tfd->in_use) return;
     if (event_descriptor_is_entry(tfd)) {
-        event_descriptor_retain(tfd);
+        event_descriptor_retain(tfd, cross_table);
         return;
     }
     if (tfd->type == FD_TYPE_SOCKET) {
@@ -513,41 +498,40 @@ static int fd_alloc(void) {
     return fd_alloc_from(0);
 }
 
-static int fd_dup(int oldfd) {
-    int newfd;
+static int fd_copy_entry(int oldfd, int newfd, int flags, int replace) {
+    task_fd_t copy;
+    int result;
 
-    if (!current_task) return -ESRCH;
-    if (oldfd < 0 || oldfd >= current_task->fds_capacity || !fd_table[oldfd].in_use) return -EBADF;
-    newfd = fd_alloc();
-    if (newfd < 0) return -EMFILE;
-    memcpy(&fd_table[newfd], &fd_table[oldfd], sizeof(task_fd_t));
-    fd_table[newfd].ref_count = 1;
-    fd_table[newfd].flags &= ~(uint64_t)VFS_O_CLOEXEC;
-    fd_retain_entry(&fd_table[newfd]);
-    task_fd_position_share(&fd_table[oldfd], &fd_table[newfd]);
+    copy = fd_table[oldfd];
+    copy.ref_count = 1;
+    result = task_fd_position_share(&fd_table[oldfd], &copy);
+    if (result < 0) return result;
+    copy.flags = (copy.flags & ~(uint64_t)VFS_O_CLOEXEC) |
+                 (flags & VFS_O_CLOEXEC);
+    fd_retain_entry(&copy, 0);
+    if (replace && fd_table[newfd].in_use) fd_release_entry(&fd_table[newfd]);
+    fd_table[newfd] = copy;
     return newfd;
 }
 
-static int fd_dup2(int oldfd, int newfd) {
-    int ret;
+static int fd_dup_from(int oldfd, int minfd, int flags) {
+    int newfd;
+    int result;
 
-    if (!current_task) return -ESRCH;
-    if (oldfd < 0 || oldfd >= current_task->fds_capacity || !fd_table[oldfd].in_use) return -EBADF;
-    if (newfd < 0) return -EBADF;
-    if (newfd >= current_task->fds_capacity) {
-        ret = task_fd_ensure_capacity(current_task, newfd);
-        if (ret != 0) return -EMFILE;
-    }
+    if (!task_fd_get(current_task, oldfd)) return -EBADF;
+    newfd = fd_alloc_from(minfd);
+    if (newfd < 0) return -EMFILE;
+    result = fd_copy_entry(oldfd, newfd, flags, 0);
+    if (result < 0) task_fd_free(current_task, newfd);
+    return result;
+}
+
+static int fd_dup2(int oldfd, int newfd, int flags) {
+    if (!task_fd_get(current_task, oldfd) || newfd < 0) return -EBADF;
     if (oldfd == newfd) return newfd;
-    if (fd_table[newfd].in_use) {
-        fd_release_entry(&fd_table[newfd]);
-    }
-    memcpy(&fd_table[newfd], &fd_table[oldfd], sizeof(task_fd_t));
-    fd_table[newfd].ref_count = 1;
-    fd_table[newfd].flags &= ~(uint64_t)VFS_O_CLOEXEC;
-    fd_retain_entry(&fd_table[newfd]);
-    task_fd_position_share(&fd_table[oldfd], &fd_table[newfd]);
-    return newfd;
+    if (newfd >= current_task->fds_capacity &&
+        task_fd_ensure_capacity(current_task, newfd) != 0) return -EMFILE;
+    return fd_copy_entry(oldfd, newfd, flags, 1);
 }
 
 static int sys_dup(int oldfd, const char *unused1, int unused2) {
@@ -556,7 +540,7 @@ static int sys_dup(int oldfd, const char *unused1, int unused2) {
 
     (void)unused1; (void)unused2;
     locked = task_fd_lock(current_task);
-    ret = fd_dup(oldfd);
+    ret = fd_dup_from(oldfd, 0, 0);
     task_fd_unlock(locked);
     return ret;
 }
@@ -566,8 +550,8 @@ static int sys_dup2(int oldfd, const char *newfd_ptr, int unused) {
     int ret;
 
     (void)unused;
-    locked = task_fd_lock(current_task);
-    ret = fd_dup2(oldfd, (int)(uintptr_t)newfd_ptr);
+    locked = task_fd_lock_foreign(current_task);
+    ret = fd_dup2(oldfd, (int)(uintptr_t)newfd_ptr, 0);
     task_fd_unlock(locked);
     return ret;
 }
@@ -1397,7 +1381,7 @@ typedef struct kernel_flock {
 
 typedef struct file_lock_record {
     vfs_node_t *node;
-    pid_t owner;
+    uint64_t owner;
     uint64_t start;
     uint64_t end;
     int type;
@@ -1413,7 +1397,7 @@ static int file_lock_overlaps(file_lock_record_t *lock, uint64_t start,
     return lock->start < end && start < lock->end;
 }
 
-static file_lock_record_t *file_lock_conflict(vfs_node_t *node, pid_t owner,
+static file_lock_record_t *file_lock_conflict(vfs_node_t *node, uint64_t owner,
                                                uint64_t start, uint64_t end,
                                                int type, int kind) {
     file_lock_record_t *lock;
@@ -1430,7 +1414,7 @@ static file_lock_record_t *file_lock_conflict(vfs_node_t *node, pid_t owner,
 }
 
 static file_lock_record_t *file_lock_detach_owned(vfs_node_t *node,
-                                                   pid_t owner,
+                                                   uint64_t owner,
                                                    uint64_t start,
                                                    uint64_t end, int kind) {
     file_lock_record_t **link;
@@ -1464,22 +1448,23 @@ static void file_lock_free_records(file_lock_record_t *records) {
     }
 }
 
-void file_locks_release_process_node(pid_t owner, vfs_node_t *node,
-                                     int release_flock) {
+void file_locks_release_process_node(pid_t owner, vfs_node_t *node) {
     file_lock_record_t *removed;
-    file_lock_record_t *flock_removed;
 
     if (!node) return;
     spin_lock(&file_locks_lock);
-    removed = file_lock_detach_owned(node, owner, 0, UINT64_MAX,
-                                     FILE_LOCK_POSIX);
-    flock_removed = NULL;
-    if (release_flock)
-        flock_removed = file_lock_detach_owned(node, owner, 0, UINT64_MAX,
-                                               FILE_LOCK_FLOCK);
+    removed = file_lock_detach_owned(node, owner, 0, UINT64_MAX, FILE_LOCK_POSIX);
     spin_unlock(&file_locks_lock);
     file_lock_free_records(removed);
-    file_lock_free_records(flock_removed);
+}
+
+void file_flock_release(uint64_t identity, vfs_node_t *node) {
+    file_lock_record_t *removed;
+
+    spin_lock(&file_locks_lock);
+    removed = file_lock_detach_owned(node, identity, 0, UINT64_MAX, FILE_LOCK_FLOCK);
+    spin_unlock(&file_locks_lock);
+    file_lock_free_records(removed);
 }
 
 void file_locks_release_process(pid_t owner) {
@@ -1492,7 +1477,7 @@ void file_locks_release_process(pid_t owner) {
     link = &file_locks;
     while (*link) {
         lock = *link;
-        if (lock->owner == owner) {
+        if (lock->kind == FILE_LOCK_POSIX && lock->owner == (uint64_t)owner) {
             *link = lock->next;
             lock->next = removed;
             removed = lock;
@@ -1504,7 +1489,7 @@ void file_locks_release_process(pid_t owner) {
     file_lock_free_records(removed);
 }
 
-static int file_lock_set(vfs_node_t *node, pid_t owner, uint64_t start,
+static int file_lock_set(vfs_node_t *node, uint64_t owner, uint64_t start,
                          uint64_t end, int type, int kind, int wait) {
     file_lock_record_t *record;
     file_lock_record_t *removed;
@@ -1598,6 +1583,7 @@ static int sys_fcntl(int fd, const char *cmd_ptr, uint64_t arg_value) {
     vfs_node_t *node;
     int result;
     int locked;
+    task_fd_t *entry;
 
     arg = (int)arg_value;
     cmd = (int)(uintptr_t)cmd_ptr;
@@ -1619,28 +1605,25 @@ static int sys_fcntl(int fd, const char *cmd_ptr, uint64_t arg_value) {
             minfd = arg;
             if (minfd < 0) return -EINVAL;
             locked = task_fd_lock(current_task);
-            if (!fd_table[fd].in_use) newfd = -EBADF;
-            else if ((newfd = fd_alloc_from(minfd)) < 0) newfd = -EMFILE;
-            if (newfd >= 0) {
-                memcpy(&fd_table[newfd], &fd_table[fd], sizeof(task_fd_t));
-                fd_table[newfd].ref_count = 1;
-                if (cmd == F_DUPFD_CLOEXEC)
-                    fd_table[newfd].flags |= VFS_O_CLOEXEC;
-                else
-                    fd_table[newfd].flags &= ~(uint64_t)VFS_O_CLOEXEC;
-                fd_retain_entry(&fd_table[newfd]);
-                task_fd_position_share(&fd_table[fd], &fd_table[newfd]);
-            }
+            newfd = fd_dup_from(fd, minfd, cmd == F_DUPFD_CLOEXEC ? VFS_O_CLOEXEC : 0);
             task_fd_unlock(locked);
             return newfd;
         case F_GETFD:
-            return (fd_table[fd].flags & VFS_O_CLOEXEC) ? 1 : 0;
         case F_SETFD:
-            if (arg & 1)
-                fd_table[fd].flags |= VFS_O_CLOEXEC;
-            else
-                fd_table[fd].flags &= ~(uint64_t)VFS_O_CLOEXEC;
-            return 0;
+            locked = task_fd_lock(current_task);
+            entry = task_fd_get(current_task, fd);
+            result = -EBADF;
+            if (entry) {
+                if (cmd == F_GETFD) {
+                    result = (entry->flags & VFS_O_CLOEXEC) != 0;
+                } else {
+                    entry->flags = (entry->flags & ~(uint64_t)VFS_O_CLOEXEC) |
+                                   ((arg & 1) ? VFS_O_CLOEXEC : 0);
+                    result = 0;
+                }
+            }
+            task_fd_unlock(locked);
+            return result;
         case F_GETFL:
             return (int)(task_fd_status_flags(&fd_table[fd]) & ~(uint64_t)(VFS_O_CLOEXEC |
                 VFS_O_CREAT | VFS_O_EXCL | VFS_O_NOCTTY | VFS_O_TRUNC));
@@ -1778,40 +1761,44 @@ static int sys_ftruncate(int fd, const char *len_ptr, int unused) {
 static int sys_fallocate(int fd, const char *mode_ptr, int64_t offset,
                          int64_t length) {
     int mode;
-    uint64_t end;
     task_fd_t *tfd;
     vfs_node_t *node;
+    int result;
+    int locked;
 
     mode = (int)(uintptr_t)mode_ptr;
     if (mode & ~(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE))
         return -EOPNOTSUPP;
     if (offset < 0 || length <= 0) return -EINVAL;
-    if ((uint64_t)offset > UINT64_MAX - (uint64_t)length)
+    if (offset > INT64_MAX - length)
         return -EFBIG;
     if (!current_task) return -ESRCH;
-    if (fd < 0 || fd >= current_task->fds_capacity) return -EBADF;
-    tfd = &fd_table[fd];
-    if (!tfd->in_use || tfd->type != FD_TYPE_FILE || !tfd->node)
+    if ((mode & FALLOC_FL_PUNCH_HOLE) && !(mode & FALLOC_FL_KEEP_SIZE))
+        return -EINVAL;
+    locked = task_fd_lock(current_task);
+    tfd = task_fd_get(current_task, fd);
+    if (!tfd || tfd->type != FD_TYPE_FILE || !tfd->node ||
+        (tfd->flags & 3) == VFS_O_RDONLY) {
+        task_fd_unlock(locked);
         return -EBADF;
-    if ((tfd->flags & 3) == VFS_O_RDONLY) return -EBADF;
-    node = (vfs_node_t *)tfd->node;
-    if (VFS_GET_TYPE(node->flags) != VFS_FILE) return -EINVAL;
-    if (vfs_get_mount_flags_for_node(node) & VFS_MS_RDONLY) return -EROFS;
-    if (mode & FALLOC_FL_PUNCH_HOLE) {
-        int punched;
-
-        if (!(mode & FALLOC_FL_KEEP_SIZE)) return -EINVAL;
-        punched = ramfs_zero_range(node, (uint64_t)offset,
-                                   (uint64_t)length);
-        if (punched == -95) return -EOPNOTSUPP;
-        if (punched == -1) return -EPERM;
-        return punched;
     }
-    end = (uint64_t)offset + (uint64_t)length;
-    if (end <= node->length) return 0;
-    if (mode & FALLOC_FL_KEEP_SIZE) return 0;
-    if (!node->ops || !node->ops->truncate) return -EOPNOTSUPP;
-    return vfs_truncate(node, end);
+    node = tfd->node;
+    vfs_open(node, 0);
+    task_fd_unlock(locked);
+    if (VFS_GET_TYPE(node->flags) != VFS_FILE) {
+        result = -EINVAL;
+    } else if (vfs_get_mount_flags_for_node(node) & VFS_MS_RDONLY) {
+        result = -EROFS;
+    } else if (mode & FALLOC_FL_PUNCH_HOLE) {
+        result = ramfs_zero_range(node, (uint64_t)offset, (uint64_t)length);
+        if (result == RAMFS_ERR_NOSPC) result = -ENOSPC;
+    } else {
+        result = ramfs_allocate_range(node, (uint64_t)offset,
+                                      (uint64_t)(offset + length),
+                                      mode & FALLOC_FL_KEEP_SIZE);
+    }
+    vfs_close(node);
+    return result;
 }
 
 static int sys_umask(int mask, const char *unused1, int unused2) {
@@ -1967,38 +1954,14 @@ static int sys_readlink(uint64_t path_ptr, const char *buf_ptr,
         (const char *)(uintptr_t)path_ptr,
         (uint64_t)(uintptr_t)buf_ptr, (uint64_t)bufsiz);
 }
-static int fd_dup3(int oldfd, int newfd, int flags) {
-    int ret;
-
-    if (!current_task) return -ESRCH;
-    if (flags & ~VFS_O_CLOEXEC) return -EINVAL;
-    if (oldfd < 0 || oldfd >= current_task->fds_capacity || !fd_table[oldfd].in_use) return -EBADF;
-    if (newfd < 0) return -EBADF;
-    if (newfd >= current_task->fds_capacity) {
-        ret = task_fd_ensure_capacity(current_task, newfd);
-        if (ret != 0) return -EMFILE;
-    }
-    if (oldfd == newfd) return -EINVAL;
-    if (fd_table[newfd].in_use) {
-        fd_release_entry(&fd_table[newfd]);
-    }
-    memcpy(&fd_table[newfd], &fd_table[oldfd], sizeof(task_fd_t));
-    fd_table[newfd].ref_count = 1;
-    if (flags & VFS_O_CLOEXEC)
-        fd_table[newfd].flags |= VFS_O_CLOEXEC;
-    else
-        fd_table[newfd].flags &= ~(uint64_t)VFS_O_CLOEXEC;
-    fd_retain_entry(&fd_table[newfd]);
-    task_fd_position_share(&fd_table[oldfd], &fd_table[newfd]);
-    return newfd;
-}
-
 static int sys_dup3(int oldfd, int newfd, int flags) {
     int locked;
     int ret;
 
-    locked = task_fd_lock(current_task);
-    ret = fd_dup3(oldfd, newfd, flags);
+    if (!current_task) return -ESRCH;
+    if (oldfd == newfd || (flags & ~VFS_O_CLOEXEC)) return -EINVAL;
+    locked = task_fd_lock_foreign(current_task);
+    ret = fd_dup2(oldfd, newfd, flags);
     task_fd_unlock(locked);
     return ret;
 }
@@ -2007,12 +1970,14 @@ static int sys_pipe2(int *pipefd, int flags) {
     int descriptors[2];
     int rfd;
     int wfd;
+    int locked;
     pipe_t *p;
 
     if (!current_task) return -ESRCH;
     if (flags & ~(VFS_O_CLOEXEC | VFS_O_NONBLOCK)) return -EINVAL;
     if (!user_access_ok(pipefd, sizeof(descriptors), UACCESS_WRITE))
         return -EFAULT;
+    user_access_end();
     p = (pipe_t *)kmalloc(sizeof(pipe_t));
     if (!p) return -ENOMEM;
     memset(p, 0, sizeof(pipe_t));
@@ -2021,10 +1986,15 @@ static int sys_pipe2(int *pipefd, int flags) {
     spinlock_init(&p->lock);
     p->readers = 1;
     p->writers = 1;
+    locked = task_fd_lock(current_task);
     rfd = fd_alloc();
-    if (rfd < 0) { kfree(p); return -EMFILE; }
-    wfd = fd_alloc();
-    if (wfd < 0) { fd_table[rfd].in_use = 0; kfree(p); return -EMFILE; }
+    wfd = rfd >= 0 ? fd_alloc() : -1;
+    if (wfd < 0) {
+        if (rfd >= 0) task_fd_free(current_task, rfd);
+        task_fd_unlock(locked);
+        kfree(p);
+        return -EMFILE;
+    }
     fd_table[rfd].type = FD_TYPE_PIPE_R;
     fd_table[rfd].private_data = p;
     fd_table[wfd].type = FD_TYPE_PIPE_W;
@@ -2042,8 +2012,10 @@ static int sys_pipe2(int *pipefd, int flags) {
     if (copy_to_user(pipefd, descriptors, sizeof(descriptors)) != 0) {
         fd_release_entry(&fd_table[rfd]);
         fd_release_entry(&fd_table[wfd]);
+        task_fd_unlock(locked);
         return -EFAULT;
     }
+    task_fd_unlock(locked);
     return 0;
 }
 
@@ -2157,22 +2129,34 @@ static int sys_syncfs(int fd, const char *unused1, int unused2) {
 }
 
 static int sys_flock(int fd, int operation) {
+    task_fd_t *entry;
+    task_fd_t held;
     int mode;
     int type;
-    vfs_node_t *node;
+    int result;
+    int locked;
 
     if (!current_task) return -ESRCH;
-    if (fd < 0 || fd >= current_task->fds_capacity) return -EBADF;
-    if (!fd_table[fd].in_use) return -EBADF;
-    if (fd_table[fd].type != FD_TYPE_FILE || !fd_table[fd].node)
-        return -EBADF;
     if (operation & ~(1 | 2 | 4 | 8)) return -EINVAL;
     mode = operation & ~4;
     if (mode != 1 && mode != 2 && mode != 8) return -EINVAL;
     type = mode == 1 ? F_RDLCK : mode == 2 ? F_WRLCK : F_UNLCK;
-    node = (vfs_node_t *)fd_table[fd].node;
-    return file_lock_set(node, current_task->pid, 0, UINT64_MAX, type,
-                         FILE_LOCK_FLOCK, !(operation & 4));
+    locked = task_fd_lock(current_task);
+    entry = task_fd_get(current_task, fd);
+    if (!entry || entry->type != FD_TYPE_FILE || !entry->node) {
+        task_fd_unlock(locked);
+        return -EBADF;
+    }
+    held = *entry;
+    result = task_fd_position_share(entry, &held);
+    if (result == 0) vfs_open(held.node, 0);
+    task_fd_unlock(locked);
+    if (result < 0) return result;
+    result = file_lock_set(held.node, held.identity, 0, UINT64_MAX,
+                           type, FILE_LOCK_FLOCK, !(operation & 4));
+    if (task_fd_position_release(&held)) file_flock_release(held.identity, held.node);
+    vfs_close(held.node);
+    return result;
 }
 
 static int positional_file_io(int fd, void *buffer, size_t count,
@@ -2291,6 +2275,7 @@ static int sys_copy_file_range(int fd_in, uint64_t off_in_ptr, int fd_out,
     uint64_t consumed;
     uint64_t written;
     int error;
+    int copy_error;
 
     if (flags != 0) return -EINVAL;
     if (!current_task) return -ESRCH;
@@ -2319,12 +2304,17 @@ static int sys_copy_file_range(int fd_in, uint64_t off_in_ptr, int fd_out,
     if (error < 0) return error;
     if (length == 0) return 0;
 
+    if ((off_in_ptr && !user_access_ok((void *)(uintptr_t)off_in_ptr,
+                                       sizeof(input_offset_value), UACCESS_READ | UACCESS_WRITE)) ||
+        (off_out_ptr && !user_access_ok((void *)(uintptr_t)off_out_ptr,
+                                        sizeof(output_offset_value), UACCESS_READ | UACCESS_WRITE))) {
+        user_access_end();
+        return -EFAULT;
+    }
+    user_access_end();
     task_fd_io_begin(&io, off_in_ptr ? NULL : input_fd,
                      off_out_ptr ? NULL : output_fd);
     if (off_in_ptr != 0) {
-        if (!posix_user_range_mapped(off_in_ptr,
-                                     sizeof(input_offset_value)))
-            return -EFAULT;
         if (copy_from_user(&input_offset_value,
                            (const void *)(uintptr_t)off_in_ptr,
                            sizeof(input_offset_value)) != 0)
@@ -2335,9 +2325,6 @@ static int sys_copy_file_range(int fd_in, uint64_t off_in_ptr, int fd_out,
         input_offset = task_fd_position_get(input_fd);
     }
     if (off_out_ptr != 0) {
-        if (!posix_user_range_mapped(off_out_ptr,
-                                     sizeof(output_offset_value)))
-            return -EFAULT;
         if (copy_from_user(&output_offset_value,
                            (const void *)(uintptr_t)off_out_ptr,
                            sizeof(output_offset_value)) != 0)
@@ -2440,23 +2427,17 @@ static int sys_copy_file_range(int fd_in, uint64_t off_in_ptr, int fd_out,
 
     input_offset_value = (int64_t)(input_offset + total);
     output_offset_value = (int64_t)(output_offset + total);
-    if (off_in_ptr != 0) {
-        if (copy_to_user((void *)(uintptr_t)off_in_ptr,
-                         &input_offset_value,
-                         sizeof(input_offset_value)) != 0)
-            return total ? (int)total : -EFAULT;
-    } else {
-        task_fd_position_set(input_fd, input_offset + total);
-    }
-    if (off_out_ptr != 0) {
-        if (copy_to_user((void *)(uintptr_t)off_out_ptr,
-                         &output_offset_value,
-                         sizeof(output_offset_value)) != 0)
-            return total ? (int)total : -EFAULT;
-    } else {
-        task_fd_position_set(output_fd, output_offset + total);
-    }
+    if (!off_in_ptr) task_fd_position_set(input_fd, input_offset + total);
+    if (!off_out_ptr) task_fd_position_set(output_fd, output_offset + total);
+    copy_error = 0;
+    if (off_in_ptr && copy_to_user((void *)(uintptr_t)off_in_ptr,
+                                  &input_offset_value, sizeof(input_offset_value)) != 0)
+        copy_error = -EFAULT;
+    if (off_out_ptr && copy_to_user((void *)(uintptr_t)off_out_ptr,
+                                   &output_offset_value, sizeof(output_offset_value)) != 0)
+        copy_error = -EFAULT;
     if (total != 0) return (int)total;
+    if (copy_error) return copy_error;
     if (error != 0) return error;
     return 0;
 }
@@ -2474,6 +2455,7 @@ static int sys_readv(int fd, const struct iovec *iov, int iovcnt) {
     uint64_t len;
     uint64_t vector_len;
     struct iovec local_iov;
+    task_fd_t *entry;
     int total;
     int ret;
     int i;
@@ -2487,7 +2469,21 @@ static int sys_readv(int fd, const struct iovec *iov, int iovcnt) {
     if (iov_addr + iov_len < iov_addr || iov_addr + iov_len >= KERNEL_VMA) return -EFAULT;
     if (!posix_user_range_mapped(iov_addr, iov_len)) return -EFAULT;
 
-    task_fd_io_begin(&io, task_fd_get(current_task, fd), NULL);
+    entry = task_fd_get(current_task, fd);
+    if (!entry) return -EBADF;
+    if (FD_TYPE_IS_PIPE(entry->type)) {
+        if (entry->type == FD_TYPE_PIPE_W) return -EBADF;
+        total = 0;
+        for (i = 0; i < iovcnt && total < PIPE_CAPACITY; i++) {
+            if (copy_from_user(&local_iov, &iov[i], sizeof(local_iov)) < 0)
+                return -EFAULT;
+            len = local_iov.iov_len;
+            if (len > (uint64_t)(PIPE_CAPACITY - total)) len = PIPE_CAPACITY - total;
+            total += (int)len;
+        }
+        return syscall_core_read_pipe_vectors(fd, iov, i, total);
+    }
+    task_fd_io_begin(&io, entry, NULL);
     total = 0;
     for (i = 0; i < iovcnt; i++) {
         if (copy_from_user(&local_iov,
@@ -2508,7 +2504,7 @@ static int sys_readv(int fd, const struct iovec *iov, int iovcnt) {
             len = (uint64_t)(0x7FFFFFFF - total);
         if (len == 0) return total;
 
-        ret = syscall_core_read_for_readv(fd, local_iov.iov_base, (int)len);
+        ret = syscall_fd_read(fd, local_iov.iov_base, len);
         if (ret < 0) {
             if (total > 0) return total;
             return ret;
@@ -2745,6 +2741,7 @@ static int sys_sendfile(int out_fd, int in_fd, int64_t *offset_ptr,
     if (!in_entry->node || !out_entry->node) return -EBADF;
     if ((in_entry->flags & 3) == VFS_O_WRONLY) return -EBADF;
     if ((out_entry->flags & 3) == VFS_O_RDONLY) return -EBADF;
+    if (task_fd_status_flags(out_entry) & VFS_O_APPEND) return -EINVAL;
     in_node = (vfs_node_t *)in_entry->node;
     out_node = (vfs_node_t *)out_entry->node;
     if (VFS_GET_TYPE(in_node->flags) != VFS_FILE ||
@@ -2804,36 +2801,45 @@ static int sys_pidfd_getfd(int pidfd, int targetfd, unsigned int flags) {
     pid_t pid;
     task_t *target;
     task_fd_t *source;
+    task_fd_t copy;
     int newfd;
+    int result;
+    int locked;
+    int target_locked;
 
     if (flags != 0) return -EINVAL;
     if (!current_task) return -ESRCH;
     if (targetfd < 0) return -EBADF;
     pid = pidfd_lookup(pidfd);
     if (pid < 0) return -EBADF;
-    lock_scheduler();
-    target = task_find(pid);
-    if (!target || !target->fds || targetfd >= target->fds_capacity ||
-        !target->fds[targetfd].in_use) {
-        unlock_scheduler();
-        return -EBADF;
-    }
-    source = &target->fds[targetfd];
-    if (source->type == FD_TYPE_SOCKET) {
-        unlock_scheduler();
-        return -EINVAL;
-    }
+    target = task_find_retain(pid);
+    if (!target) return -EBADF;
+    locked = task_fd_lock_foreign(current_task);
+    target_locked = task_fd_lock(target);
+    result = -EBADF;
+    source = task_fd_get(target, targetfd);
+    if (!source) goto out;
+    result = -EINVAL;
+    if (source->type == FD_TYPE_SOCKET) goto out;
     newfd = fd_alloc();
-    if (newfd < 0) {
-        unlock_scheduler();
-        return -EMFILE;
+    result = -EMFILE;
+    if (newfd < 0) goto out;
+    source = task_fd_get(target, targetfd);
+    copy = *source;
+    copy.ref_count = 1;
+    result = task_fd_position_share(source, &copy);
+    if (result < 0) {
+        task_fd_free(current_task, newfd);
+        goto out;
     }
-    memcpy(&fd_table[newfd], source, sizeof(task_fd_t));
-    fd_table[newfd].ref_count = 1;
-    fd_retain_entry(&fd_table[newfd]);
-    task_fd_position_share(source, &fd_table[newfd]);
-    unlock_scheduler();
-    return newfd;
+    fd_retain_entry(&copy, target != current_task);
+    fd_table[newfd] = copy;
+    result = newfd;
+out:
+    task_fd_unlock(target_locked);
+    task_fd_unlock(locked);
+    task_release_ref(target);
+    return result;
 }
 
 void syscalls_posix_init(void) {

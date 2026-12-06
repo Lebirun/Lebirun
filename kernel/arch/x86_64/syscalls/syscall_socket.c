@@ -372,10 +372,15 @@ static void socket_release_pending_fd(task_fd_t *fd) {
     pipe_t *pipe;
     int endpoint;
     int socket_idx;
+    int last;
 
     if (!fd || !fd->in_use) return;
+    last = task_fd_position_release(fd);
     if (fd->type == FD_TYPE_FILE && fd->node) {
+        if (last) file_flock_release(fd->identity, fd->node);
         vfs_close((vfs_node_t *)fd->node);
+    } else if (event_descriptor_is_entry(fd)) {
+        event_descriptor_release(fd);
     } else if (FD_TYPE_IS_PTY(fd->type) && fd->private_data) {
         endpoint = (int)(uintptr_t)fd->private_data;
         if (fd->type == FD_TYPE_PTY_MASTER)
@@ -424,6 +429,8 @@ static int socket_send_rights(socket_t *sock, const struct msghdr *msg,
     int nfds_to_pass;
     int i;
     int src_fd;
+    int start;
+    task_fd_t *pending;
     size_t fd_bytes;
     const uint8_t *control_data;
 
@@ -453,7 +460,8 @@ static int socket_send_rights(socket_t *sock, const struct msghdr *msg,
         src_fd = fd_arr[i];
         if (!current_task || src_fd < 0 ||
             src_fd >= current_task->fds_capacity ||
-            !current_task->fds[src_fd].in_use) {
+            !current_task->fds[src_fd].in_use ||
+            current_task->fds[src_fd].type == FD_TYPE_EPOLL) {
             kfree(fd_arr);
             return -EBADF;
         }
@@ -463,16 +471,22 @@ static int socket_send_rights(socket_t *sock, const struct msghdr *msg,
         kfree(fd_arr);
         return -ENOMEM;
     }
+    start = peer->pending_fd_count;
     for (i = 0; i < nfds_to_pass; i++) {
         src_fd = fd_arr[i];
         src_tfd = &current_task->fds[src_fd];
-        memcpy(&peer->pending_fds[peer->pending_fd_count], src_tfd,
-               sizeof(task_fd_t));
-        if (src_tfd->type == FD_TYPE_FILE && src_tfd->node) {
-            vfs_open((vfs_node_t *)src_tfd->node, 0);
-            task_fd_position_share(
-                src_tfd, &peer->pending_fds[peer->pending_fd_count]);
+        pending = &peer->pending_fds[peer->pending_fd_count];
+        *pending = *src_tfd;
+        if (task_fd_position_share(src_tfd, pending) < 0) {
+            memset(pending, 0, sizeof(*pending));
+            while (peer->pending_fd_count > start)
+                socket_release_pending_fd(&peer->pending_fds[--peer->pending_fd_count]);
+            kfree(fd_arr);
+            return -ENOMEM;
         }
+        if (src_tfd->type == FD_TYPE_FILE && src_tfd->node)
+            vfs_open(src_tfd->node, 0);
+        if (event_descriptor_is_entry(src_tfd)) event_descriptor_retain(src_tfd, 1);
         if (FD_TYPE_IS_PTY(src_tfd->type) && src_tfd->private_data) {
             pty_retain_endpoint((int)(uintptr_t)src_tfd->private_data);
         }
@@ -2697,6 +2711,7 @@ static int sys_recvmsg(int sockfd, const char *msg_ptr, int flags) {
     int *out_fds;
     int i;
     int newfd;
+    int locked;
     int iov_index;
     uint8_t *control_data;
     size_t needed_size;
@@ -2718,10 +2733,12 @@ static int sys_recvmsg(int sockfd, const char *msg_ptr, int flags) {
     msg.msg_flags = 0;
     user_controllen = msg.msg_controllen;
 
+    locked = task_fd_lock(current_task);
     spin_lock(&socket_table_lock);
     sock = get_socket(sockfd);
     if (!sock) {
         spin_unlock(&socket_table_lock);
+        task_fd_unlock(locked);
         return -EBADF;
     }
     is_dgram = sock->type != SOCK_STREAM;
@@ -2736,11 +2753,13 @@ static int sys_recvmsg(int sockfd, const char *msg_ptr, int flags) {
             needed <= msg.msg_controllen) {
             if (!user_access_ok(msg.msg_control, needed, UACCESS_WRITE)) {
                 spin_unlock(&socket_table_lock);
+                task_fd_unlock(locked);
                 return -EFAULT;
             }
             out_fds = (int *)kmalloc((size_t)nfds * sizeof(int));
             if (!out_fds) {
                 spin_unlock(&socket_table_lock);
+                task_fd_unlock(locked);
                 return -ENOMEM;
             }
             memset(&cmsg, 0, sizeof(cmsg));
@@ -2756,7 +2775,6 @@ static int sys_recvmsg(int sockfd, const char *msg_ptr, int flags) {
                 }
                 memcpy(&current_task->fds[newfd], &sock->pending_fds[i], sizeof(task_fd_t));
                 current_task->fds[newfd].in_use = 1;
-                current_task->fds[newfd].ref_count = 1;
                 memset(&sock->pending_fds[i], 0, sizeof(task_fd_t));
                 out_fds[i] = newfd;
             }
@@ -2764,8 +2782,17 @@ static int sys_recvmsg(int sockfd, const char *msg_ptr, int flags) {
             if (copy_to_user(msg.msg_control, &cmsg, sizeof(cmsg)) < 0 ||
                 copy_to_user(control_data, out_fds,
                              (size_t)nfds * sizeof(int)) < 0) {
+                for (i = 0; i < nfds; i++) {
+                    if (out_fds[i] >= 0)
+                        socket_release_pending_fd(&current_task->fds[out_fds[i]]);
+                }
                 kfree(out_fds);
+                sock->pending_fd_count = 0;
+                kfree(sock->pending_fds);
+                sock->pending_fds = NULL;
+                sock->pending_fd_capacity = 0;
                 spin_unlock(&socket_table_lock);
+                task_fd_unlock(locked);
                 return -EFAULT;
             }
             kfree(out_fds);
@@ -2802,12 +2829,14 @@ static int sys_recvmsg(int sockfd, const char *msg_ptr, int flags) {
             control_data = (uint8_t *)msg.msg_control + msg.msg_controllen;
             if (!user_access_ok(control_data, cred_len, UACCESS_WRITE)) {
                 spin_unlock(&socket_table_lock);
+                task_fd_unlock(locked);
                 return -EFAULT;
             }
             if (copy_to_user(control_data, &cmsg, sizeof(cmsg)) < 0 ||
                 copy_to_user(control_data + sizeof(cmsg), &credentials,
                              sizeof(credentials)) < 0) {
                 spin_unlock(&socket_table_lock);
+                task_fd_unlock(locked);
                 return -EFAULT;
             }
             msg.msg_controllen += cred_len;
@@ -2816,6 +2845,7 @@ static int sys_recvmsg(int sockfd, const char *msg_ptr, int flags) {
         }
     }
     spin_unlock(&socket_table_lock);
+    task_fd_unlock(locked);
 
     total = 0;
     for (iov_index = 0; iov_index < msg.msg_iovlen; iov_index++) {
