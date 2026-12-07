@@ -303,7 +303,7 @@ static int sqfs_cache_insert(uint64_t inode_ref, vfs_node_t *node) {
 
 static uint64_t squashfs_vfs_read(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buffer);
 
-int squashfs_file_identity(vfs_node_t *node, uint64_t *inode) {
+KERNEL_RESIDENT int squashfs_file_identity(vfs_node_t *node, uint64_t *inode) {
     squashfs_vfs_node_t *snode;
 
     if (!node || node->read != squashfs_vfs_read ||
