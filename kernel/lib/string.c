@@ -276,7 +276,8 @@ int vsnprintf(char* buf, size_t size, const char* format, va_list ap) {
 	
 	while (*format) {
 		if (*format != '%') {
-			PUTC(*format++);
+			PUTC(*format);
+			format++;
 			continue;
 		}
 		format++;
