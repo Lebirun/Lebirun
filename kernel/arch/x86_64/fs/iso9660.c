@@ -349,6 +349,7 @@ static vfs_node_t *iso_vfs_finddir(vfs_node_t *node, const char *name) {
     char *entry_name;
     uint32_t extent;
     uint32_t length;
+    uint8_t flags;
 
     if (!node || !name) return NULL;
     inode = (iso9660_vfs_node_t *)node->private_data;
@@ -396,9 +397,9 @@ static vfs_node_t *iso_vfs_finddir(vfs_node_t *node, const char *name) {
         if (strcmp(entry_name, name) == 0) {
             extent = read_le32(de->extent_location.le);
             length = read_le32(de->data_length.le);
+            flags = de->file_flags;
             kfree(dir_data);
-            node = iso_create_vfs_node(ctx, entry_name, extent, length,
-                                       de->file_flags);
+            node = iso_create_vfs_node(ctx, entry_name, extent, length, flags);
             kfree(entry_name);
             return node;
         }

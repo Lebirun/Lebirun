@@ -78,10 +78,55 @@ static void test_partial_protection_and_advice(void)
     kfree(vm.file_maps);
 }
 
+static void test_failed_split_preserves_mapping(void)
+{
+    task_vm_t vm = {0};
+    task_t task = {.vm = &vm};
+    vfs_node_t node = {0};
+    task_file_map_t *original;
+
+    assert(task_add_vm_area(&task, &node, 0x4000, 0x3000, 0x2000, 0x1000,
+                           VMM_PTE_USER, TASK_VMA_MMAP_FILE) == 0);
+    original = vm.file_maps;
+    host_fail_next_realloc();
+    assert(task_unmap_vm_areas(&task, 0x5000, 0x1000) == -1);
+    assert(vm.file_maps == original && vm.file_map_count == 1 && references == 1);
+    assert(original->vaddr == 0x4000 && original->memsz == 0x3000);
+    assert(original->filesz == 0x2000 && original->offset == 0x1000);
+    assert(task_unmap_vm_areas(&task, 0x5000, 0x1000) == 0);
+    assert(vm.file_map_count == 2 && references == 2);
+    assert(task_unmap_vm_areas(&task, 0x4000, 0x3000) == 0 && references == 0);
+    kfree(vm.file_maps);
+}
+
+static void test_edge_unmaps_preserve_file_offsets(void)
+{
+    task_vm_t vm = {0};
+    task_t task = {.vm = &vm};
+    vfs_node_t node = {0};
+    task_file_map_t *mapping;
+
+    assert(task_add_vm_area(&task, &node, 0x4000, 0x4000, 0x2800, 0x8000,
+                           VMM_PTE_USER, TASK_VMA_MMAP_FILE) == 0);
+    assert(task_unmap_vm_areas(&task, 0x3000, 0x2000) == 0);
+    assert(vm.file_map_count == 1 && references == 1);
+    mapping = vm.file_maps;
+    assert(mapping->vaddr == 0x5000 && mapping->memsz == 0x3000);
+    assert(mapping->offset == 0x9000 && mapping->filesz == 0x1800);
+    assert(task_unmap_vm_areas(&task, 0x6000, 0x3000) == 0);
+    assert(vm.file_map_count == 1 && references == 1);
+    assert(mapping->vaddr == 0x5000 && mapping->memsz == 0x1000);
+    assert(mapping->offset == 0x9000 && mapping->filesz == 0x1000);
+    assert(task_unmap_vm_areas(&task, 0x5000, 0x1000) == 0 && references == 0);
+    kfree(vm.file_maps);
+}
+
 int main(void)
 {
     RUN(test_file_mapping_alignment);
     RUN(test_unmap_splits_file_region);
     RUN(test_partial_protection_and_advice);
+    RUN(test_failed_split_preserves_mapping);
+    RUN(test_edge_unmaps_preserve_file_offsets);
     return 0;
 }
