@@ -45,12 +45,16 @@ run_test exfat tests/host/test_exfat.c tests/host/host_alloc.c \
 run_test iso9660 tests/host/test_iso9660.c tests/host/host_alloc.c kernel/arch/x86_64/fs/iso9660.c
 run_test ipv4 tests/host/test_ipv4.c kernel/arch/x86_64/drivers/net/ipv4.c
 run_test ipv6 tests/host/test_ipv6.c kernel/arch/x86_64/drivers/net/ipv6.c
+run_test vfl -mno-red-zone -Ikernel/arch/x86_64/vfl \
+    tests/host/test_vfl_decode.c kernel/arch/x86_64/vfl/vfl_decode.c
 run_test string -ffreestanding \
     -Dmemset=kernel_memset -Dmemcpy=kernel_memcpy -Dmemmove=kernel_memmove -Dmemcmp=kernel_memcmp \
     -Dstrlen=kernel_strlen -Dstrcmp=kernel_strcmp -Dstrncmp=kernel_strncmp \
     -Dstrcpy=kernel_strcpy -Dstrncpy=kernel_strncpy -Dstrchr=kernel_strchr -Dstrrchr=kernel_strrchr \
     -Dprintf=kernel_printf -Dsprintf=kernel_sprintf -Dsnprintf=kernel_snprintf -Dvsnprintf=kernel_vsnprintf \
     tests/host/test_string.c kernel/lib/string.c
+printf 'Running guest runner checks\n'
+sh tests/host/test_runner.sh "$test_dir"
 printf 'Host tests passed.\n'
 if [ "$mode" = coverage ]; then
     "${GCOV:-gcov}" --stdout "$test_dir"/*.gcno > "$test_dir/coverage.gcov"

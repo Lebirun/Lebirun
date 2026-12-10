@@ -482,8 +482,10 @@ static void task_rq_move_locked(task_t *task, int cpu) {
 
 static void task_rq_rebalance_locked(task_t *task) {
     if (task && task->next && task->running_cpu == -1 &&
-        !task_cpu_allowed(task, task->preferred_cpu))
+        !task_cpu_allowed(task, task->preferred_cpu)) {
         task_rq_move_locked(task, task_pick_cpu(task));
+        if (task->state == TASK_READY) task_kick_stopped_cpu_locked(task);
+    }
 }
 
 static void task_charge_vruntime(task_t *task) {
@@ -1022,7 +1024,9 @@ static int task_cpu_has_work_locked(int cpu_id) {
         start = cpus[(cpu_id + i) % cpu_count].rq_head;
         for (t = start; t; t = t->next == start ? NULL : t->next)
             if (t->state == TASK_READY && !t->resources_released &&
-                (t->id != 0 || t->is_user) && task_cpu_available(t, cpu_id))
+                (t->id != 0 || t->is_user) &&
+                ((t->running_cpu == -1 && task_cpu_allowed(t, cpu_id)) ||
+                 t->running_cpu == -(cpu_id + 2)))
                 return 1;
     }
     return 0;

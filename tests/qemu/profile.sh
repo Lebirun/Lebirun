@@ -8,6 +8,10 @@ cpu=$4
 profile=$5
 cpus=$6
 memory=$7
+seed=$8
+rounds=$9
+serial_log=$TEST_LOG_DIR/$profile.log
+disk_log=$TEST_LOG_DIR/$profile-disks.log
 
 installed=0
 disk=scratch.img
@@ -24,11 +28,23 @@ cd -- "$profile"
 
 printf 'Booting %s with %s, %s CPU(s), and %s MiB RAM\n' "$profile" "$accel" "$cpus" "$memory"
 vm=
+trace_reader=
+
+show_failure_log() {
+    if [ "$1" -ne 0 ] && [ -s "$serial_log" ]; then
+        printf '%s failed with stress seed %s and %s rounds. Serial log in %s\n' \
+            "$profile" "$seed" "$rounds" "$serial_log" >&2
+    fi
+}
 
 stop() {
     if [ -n "$vm" ]; then
         kill -TERM "$vm" 2>/dev/null || :
         wait "$vm" || :
+    fi
+    if [ -n "$trace_reader" ]; then
+        kill -TERM "$trace_reader" 2>/dev/null || :
+        wait "$trace_reader" || :
     fi
     exit "$1"
 }
@@ -36,6 +52,17 @@ stop() {
 trap 'stop 129' HUP
 trap 'stop 130' INT
 trap 'stop 143' TERM
+trap 'show_failure_log "$?"' EXIT
+set --
+trace_output=/dev/null
+if [ -s ../symbols ]; then
+    mkfifo trace.pipe
+    awk -f "$repo/tests/qemu/trace.awk" ../symbols trace.pipe > trace-hits &
+    trace_reader=$!
+    trace_output=trace.pipe
+    set -- -d exec,nochain -dfilter 0xffffffff80000000..0xffffffff8fffffff -D /dev/fd/4
+fi
+
 mkfifo serial.pipe
 timeout -k 5 "${QEMU_TIMEOUT:-180}" "$qemu" -accel "$accel" -cpu "$cpu" -m "${memory}M" -smp "$cpus" \
     -display none -monitor none -serial stdio -no-reboot -boot d \
@@ -50,43 +77,67 @@ timeout -k 5 "${QEMU_TIMEOUT:-180}" "$qemu" -accel "$accel" -cpu "$cpu" -m "${me
     -drive file=usb.img,if=none,id=usb0,format=raw \
     -device usb-storage,drive=usb0,bus=xhci.0 \
     -netdev user,id=net0,restrict=on -device virtio-net,netdev=net0 \
-    </dev/null >serial.pipe 2>&1 &
+    "$@" </dev/null >serial.pipe 2>&1 4>"$trace_output" &
 vm=$!
 panic=0
+last_check=
+cr=$(printf '\r')
 while IFS= read -r line || [ -n "$line" ]; do
     printf '%s\n' "$line" >&3
-    case "$line" in *'!!! KERNEL PANIC !!!'*) panic=1 ;; esac
-    if [ "$panic" -eq 1 ]; then
-        printf '%s\n' "$line" >&2
-        case "$line" in *'*** SYSTEM HALTED ***'*) kill -TERM "$vm" 2>/dev/null || : ;; esac
-    else
-        case "$line" in
-            'LEBIRUN-TEST '*|*'BOOT: '*|*'KERNEL: '*) printf '%s\n' "$line" ;;
-        esac
-    fi
-done <serial.pipe 3>serial.log
+    line=${line%"$cr"}
+    case "$line" in
+        'LEBIRUN-TEST RUN '*) last_check=${line#LEBIRUN-TEST RUN } ;;
+        *'!!! KERNEL PANIC !!!'*)
+            panic=1
+            printf 'Guest kernel panic. Last guest check: %s\n' "${last_check:-none}" >&2 ;;
+        'Reason: '*)
+            if [ "$panic" -eq 1 ]; then printf '  %s\n' "$line" >&2; fi ;;
+        *'*** SYSTEM HALTED ***'*) if [ "$panic" -eq 1 ]; then kill -TERM "$vm" 2>/dev/null || :; fi ;;
+    esac
+    case "$line" in
+        'LEBIRUN-TEST CHECK '*|'LEBIRUN-TEST FAIL '*)
+            printf '  %s\n' "${line#LEBIRUN-TEST }" >&2 ;;
+        'LEBIRUN-TEST START') printf '  Guest tests started\n' ;;
+        'LEBIRUN-TEST PASS '*|'LEBIRUN-TEST STEP '*|'LEBIRUN-TEST STRESS '*|'LEBIRUN-TEST CPUS '*)
+            printf '  %s\n' "${line#LEBIRUN-TEST }" ;;
+        *'BOOT: '*) printf '  %s\n' "$line" ;;
+    esac
+done <serial.pipe 3>"$serial_log"
 qemu_status=0
 wait "$vm" || qemu_status=$?
 vm=
-tr -d '\r' < serial.log > serial.txt
+if [ -n "$trace_reader" ]; then
+    wait "$trace_reader"
+    trace_reader=
+fi
+tr -d '\r' < "$serial_log" > serial.txt
 
 if [ "$qemu_status" -eq 0 ] &&
     awk -v cpus="$cpus" -v installed="$installed" -f "$repo/tests/qemu/results.awk" \
         "$repo/tests/qemu/guest.c" serial.txt; then
-    printf 'Checking the scratch ext4 filesystem after shutdown\n'
+    if [ -s ../symbols ]; then
+        if [ ! -s trace-hits ]; then
+            printf 'QEMU produced no matching kernel function entries.\n' >&2
+            exit 1
+        fi
+        printf 'Observed %s distinct kernel text symbol entries\n' "$(wc -l < trace-hits)"
+    fi
+    printf 'Checking ext4, NVMe and USB persistence\n'
     dd if=scratch.img of=partition.img bs=1M skip=1 count=32 conv=sparse status=none
-    e2fsck -fn partition.img
+    if ! e2fsck -fn partition.img >"$disk_log" 2>&1; then
+        printf 'Scratch ext4 check failed. Details in %s\n' "$disk_log" >&2
+        exit 1
+    fi
     if [ "$installed" -eq 1 ]; then
         printf 'installed-persisted\n' > expected
     else
         printf 'lebirun-persisted\n' > expected
     fi
-    debugfs -R 'cat /persisted' partition.img > persisted
+    debugfs -R 'cat /persisted' partition.img > persisted 2>>"$disk_log"
     if ! cmp -s expected persisted; then
         printf 'The guest file did not persist correctly on disk.\n' >&2
         exit 1
     fi
-    printf 'Checking NVMe and USB writes after shutdown\n'
     printf 'nvme-output\n' > expected
     dd if=nvme.img of=persisted bs=1 skip=1536 count=12 status=none
     if ! cmp -s expected persisted; then
@@ -100,14 +151,10 @@ if [ "$qemu_status" -eq 0 ] &&
         printf 'The guest file did not persist correctly on USB.\n' >&2
         exit 1
     fi
-    printf 'QEMU kernel tests passed.\n'
 else
-    printf 'QEMU kernel tests failed (QEMU exit status %s).\n' "$qemu_status" >&2
-    if [ "$panic" -eq 1 ]; then
-        printf 'Guest log before the panic\n' >&2
-        sed '/!!! KERNEL PANIC !!!/,$d' serial.txt | tail -n 60 >&2
-    else
-        tail -n 120 serial.txt >&2
+    if [ "$qemu_status" -ne 0 ]; then
+        printf 'QEMU exited with status %s. Last guest check: %s\n' \
+            "$qemu_status" "${last_check:-none}" >&2
     fi
     exit 1
 fi

@@ -423,6 +423,7 @@ registers_t* interrupt_handler(registers_t* regs, uint64_t fault_addr)
             uint64_t entry_phys;
             uint64_t fault_page;
             uint64_t phys;
+            uint8_t instruction[8] = {0};
             actual_cr3 = regs->entry_cr3;
             if (!actual_cr3) __asm__ ("movq %%cr3, %0" : "=r" (actual_cr3));
             expected_pd = current_task->pml4_phys;
@@ -470,6 +471,15 @@ registers_t* interrupt_handler(registers_t* regs, uint64_t fault_addr)
                    current_task->vm->file_map_count, fault_addr, regs->rip,
                    regs->err_code, regs->entry_cr3,
                    current_task->pml4_phys);
+            entry_phys = vmm_get_phys_in_pml4(actual_cr3 & ~0xFFFULL,
+                                              regs->rip);
+            if (entry_phys)
+                vmm_read_from_pml4(actual_cr3 & ~0xFFFULL, regs->rip,
+                                   instruction, sizeof(instruction));
+            printf("  PID=%d instruction phys=0x%lX bytes=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+                   current_task->pid, entry_phys, instruction[0], instruction[1],
+                   instruction[2], instruction[3], instruction[4], instruction[5],
+                   instruction[6], instruction[7]);
             printf("  RAX=0x%lX RBX=0x%lX RCX=0x%lX RDX=0x%lX\n", regs->rax, regs->rbx, regs->rcx, regs->rdx);
             printf("  RSI=0x%lX RDI=0x%lX RSP=0x%lX RBP=0x%lX\n", regs->rsi, regs->rdi, regs->rsp, regs->rbp);
             printf("  R8=0x%lX R9=0x%lX R10=0x%lX R11=0x%lX\n", regs->r8, regs->r9, regs->r10, regs->r11);

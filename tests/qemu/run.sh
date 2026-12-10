@@ -7,6 +7,15 @@ mode=${3:-qemu}
 guest_cc=${GUESTCC:-cc}
 qemu=${QEMU:-qemu-system-x86_64}
 
+printf 'Preparing guest and disk images\n'
+setup_log=$TEST_LOG_DIR/setup.log
+exec 3>&1 4>&2
+exec >"$setup_log" 2>&1
+trap 'result=$?; if [ "$result" -ne 0 ]; then
+    printf "Guest setup failed. Full output in %s\n" "$setup_log" >&4
+    tail -n 12 "$setup_log" >&4
+fi' EXIT
+
 if [ ! -f "$kernel" ]; then
     printf 'QEMU tests require an existing Multiboot2 kernel at %s.\n' "$kernel" >&2
     exit 1
@@ -29,6 +38,26 @@ case "$qemu" in
 esac
 repo=$PWD
 
+seed=${QEMU_SEED:-1}
+rounds=${QEMU_STRESS_ROUNDS:-12}
+if ! awk -v seed="$seed" -v rounds="$rounds" 'BEGIN {
+    exit !(seed ~ /^[1-9][0-9]*$/ && seed <= 4294967295 &&
+           rounds ~ /^[1-9][0-9]*$/ && rounds <= 134217727)
+}'; then
+    printf 'QEMU_SEED must be a nonzero uint32 and QEMU_STRESS_ROUNDS a positive integer below 134217728.\n' >&2
+    exit 2
+fi
+
+if [ "$mode" = guest-coverage ]; then
+    nm --defined-only "$kernel" > "$work/kernel.nm"
+    awk '$2 ~ /^[tT]$/ && $1 ~ /^ffffffff8/ && !seen[$1]++ {print $1, $3}' \
+        "$work/kernel.nm" > "$work/symbols"
+    if [ ! -s "$work/symbols" ]; then
+        printf 'Guest coverage requires an unstripped kernel with text symbols.\n' >&2
+        exit 1
+    fi
+fi
+
 make_ext4_disk() {
     truncate -s 32M "$work/partition.img"
     mke2fs -q -F -t ext4 -b 4096 -O none,has_journal,filetype,extent,sparse_super,metadata_csum \
@@ -46,6 +75,7 @@ awk '$1 == "#define" && ($2 ~ /^SYSCALL_[A-Z0-9_]+$/ || $2 == "LEBIRUN_SYSCALL_F
      $3 ~ /^(0x[0-9a-fA-F]+u?|[0-9]+)$/ { print }' \
     kernel/arch/x86_64/syscalls/syscall_defs.h > "$work/syscall-numbers.h"
 "$guest_cc" -std=gnu11 -O2 -Wall -Wextra -Werror -Wdeclaration-after-statement \
+    "-DTEST_SEED=${seed}u" "-DTEST_STRESS_ROUNDS=$rounds" \
     -ffreestanding -fomit-frame-pointer -fno-stack-protector -fno-pic -fno-pie \
     -nostdlib -static -Wl,-no-pie -Wl,-Ttext-segment=0x400000 \
     -Wl,-z,noexecstack -Wl,--build-id=none -I"$work" -Ikernel/include \
@@ -81,7 +111,7 @@ menuentry "Lebirun kernel tests" {
 GRUB
 grub-mkrescue -d "${GRUB_DIRECTORY:-/usr/lib/grub/i386-pc}" -o "$work/test.iso" "$work/iso"
 
-if [ "$mode" = all ]; then
+if [ "$mode" != qemu ]; then
     cp -R -- "$work/root" "$work/installed-tree"
     printf 'installed root\n' > "$work/installed-tree/installed-fixture"
     make_ext4_disk "$work/installed-tree" "$work/installed.img"
@@ -98,10 +128,13 @@ GRUB
     grub-mkrescue -d "${GRUB_DIRECTORY:-/usr/lib/grub/i386-pc}" -o "$work/installed.iso" "$work/iso"
 fi
 
+trap - EXIT
+exec 1>&3 2>&4 3>&- 4>&-
+
 cd -- "$work"
 accel=tcg
 cpu=max
-if [ -c /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+if [ "$mode" != guest-coverage ] && [ -c /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
     accel=kvm
     cpu=host
 fi
@@ -122,7 +155,7 @@ trap 'stop 130' INT
 trap 'stop 143' TERM
 
 run_profile() {
-    sh "$repo/tests/qemu/profile.sh" "$repo" "$qemu" "$accel" "$cpu" "$@" &
+    sh "$repo/tests/qemu/profile.sh" "$repo" "$qemu" "$accel" "$cpu" "$@" "$seed" "$rounds" &
     profile_runner=$!
     if wait "$profile_runner"; then
         printf '%s: PASS\n' "$1"
@@ -133,10 +166,30 @@ run_profile() {
     profile_runner=
 }
 
+printf 'Guest stress seed %s, %s copy-on-write rounds\n' "$seed" "$rounds"
 run_profile standard 4 4096
-if [ "$mode" = all ]; then
+if [ "$mode" != qemu ]; then
     run_profile single-cpu 1 512
     run_profile low-memory 4 256
     run_profile installed-root 4 512
+fi
+if [ "$mode" = guest-coverage ] && [ "$failed" -eq 0 ]; then
+    report=$TEST_LOG_DIR/guest-coverage.tsv
+    awk -v report="$report" '
+        FNR == NR { addresses[++total] = $1; names[$1] = $2; next }
+        { seen[$1] = 1 }
+        END {
+            print "Address\tEntered\tKernel text symbol" > report
+            for (i = 1; i <= total; i++) {
+                address = addresses[i]
+                found = (address in seen)
+                hit += found
+                printf "%s\t%s\t%s\n", address, found ? "yes" : "no", names[address] > report
+            }
+            printf "%d/%d linked kernel text symbol addresses entered in the four guest profiles\n", hit, total
+            printf "Guest coverage report saved at %s\n", report
+            if (!hit) exit 1
+        }' symbols standard/trace-hits single-cpu/trace-hits low-memory/trace-hits installed-root/trace-hits ||
+        failed=1
 fi
 exit "$failed"

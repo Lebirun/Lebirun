@@ -552,12 +552,10 @@ int vfs_mount_flags(const char *device, const char *mountpoint, const char *fs_t
     existing = vfs_namei(mountpoint);
     if (existing && existing != vfs_root) {
         existing->flags |= VFS_MOUNTPOINT;
-        existing->ptr = root;
         __atomic_add_fetch(&existing->ref_count, 1, __ATOMIC_ACQ_REL);
         ns->mounts[slot].covered = existing;
     } else if (existing) {
         root->flags |= VFS_MOUNTPOINT;
-        root->ptr = existing;
     }
 
     ns->mounts[slot].in_use = 1;
@@ -646,7 +644,6 @@ int vfs_unmount(const char *mountpoint) {
             }
             if (ns->mounts[i].covered) {
                 ns->mounts[i].covered->flags &= ~VFS_MOUNTPOINT;
-                ns->mounts[i].covered->ptr = NULL;
                 vfs_close(ns->mounts[i].covered);
                 ns->mounts[i].covered = NULL;
             }
@@ -1535,7 +1532,9 @@ static vfs_node_t *vfs_namei_once_dynamic(const char *in_path,
     int has_more;
     int node_is_transient;
     int next_ephemeral;
+    int i;
     vfs_mount_t *mount;
+    vfs_mnt_ns_t *ns;
     vfs_node_t *node;
     vfs_node_t *next;
     size_t root_len;
@@ -1603,6 +1602,7 @@ static vfs_node_t *vfs_namei_once_dynamic(const char *in_path,
         return NULL;
     }
     node_is_transient = 0;
+    ns = vfs_task_ns();
     while (*remaining) {
         while (*remaining == '/') remaining++;
         if (*remaining == '\0') break;
@@ -1668,10 +1668,15 @@ static vfs_node_t *vfs_namei_once_dynamic(const char *in_path,
             return NULL;
         }
         vfs_lookup_hazard_set(next);
-        if ((next->flags & VFS_MOUNTPOINT) && next->ptr) {
-            if (next->flags & VFS_DYNAMIC) vfs_release(next);
-            next = next->ptr;
-            vfs_lookup_hazard_set(next);
+        if (next->flags & VFS_MOUNTPOINT) {
+            for (i = 0; i < ns->capacity; i++) {
+                mount = &ns->mounts[i];
+                if (!mount->in_use || mount->covered != next) continue;
+                if (next->flags & VFS_DYNAMIC) vfs_release(next);
+                next = mount->root;
+                vfs_lookup_hazard_set(next);
+                break;
+            }
         }
 
         if (VFS_GET_TYPE(next->flags) == VFS_SYMLINK &&

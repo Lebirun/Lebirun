@@ -196,8 +196,11 @@ static int test_sata_partition_ext4_persistence(void)
     CHECK(CALL2(RENAME, "/mnt/ext4/persist.tmp", "/mnt/ext4/persisted") == 0);
     CHECK(CALL1(VFS_UMOUNT, "/mnt/ext4") == 0);
 
-    CHECK(CALL6(VFS_MOUNT, "/dev/sda1", "/mnt/ext4", "ext4", 0, 0, 0) == 0);
+    CHECK(CALL6(VFS_MOUNT, "/dev/sda1", "/mnt/ext4", "ext4", VFS_MS_RDONLY, 0, 0) == 0);
     CHECK(CALL3(VFS_OPEN, "/mnt/ext4/persist.tmp", VFS_O_RDONLY, 0) == -2);
+    CHECK(CALL3(VFS_OPEN, "/mnt/ext4/persist.tmp", VFS_O_CREAT | VFS_O_WRONLY, 0600) == -30);
+    CHECK(CALL3(VFS_OPEN, "/mnt/ext4/persisted", VFS_O_RDWR, 0) == -30);
+    CHECK(CALL2(RENAME, "/mnt/ext4/persisted", "/mnt/ext4/persist.tmp") == -30);
     fd = CALL3(VFS_OPEN, "/mnt/ext4/persisted", VFS_O_RDONLY, 0);
     CHECK(fd >= 0);
     CHECK(CALL3(READ, fd, data, sizeof(data) - 1) == sizeof(data) - 1);
@@ -277,6 +280,67 @@ static int test_usb_fat_io(void)
     CHECK(CALL3(WRITE, fd, output, sizeof(output) - 1) == sizeof(output) - 1);
     CHECK(CALL1(VFS_CLOSE, fd) == 0);
     CHECK(CALL1(VFS_UMOUNT, "/mnt/fat") == 0);
+    return 0;
+}
+
+static int mount_namespace_child(int ready, int release)
+{
+    const char directory[] = "/tmp/test-mount-ns";
+    const char path[] = "/tmp/test-mount-ns/private";
+    const char original[] = "/tmp/test-mount-ns/original";
+    char token;
+    long fd;
+
+    CHECK(CALL1(UNSHARE, 0x00020000) == 0);
+    CHECK(CALL6(VFS_MOUNT, 0, directory, "tmpfs", 0, 0, 0) == 0);
+    CHECK(CALL3(VFS_OPEN, original, VFS_O_RDONLY, 0) == -2);
+    fd = CALL3(VFS_OPEN, path, VFS_O_CREAT | VFS_O_EXCL | VFS_O_WRONLY, 0600);
+    CHECK(fd >= 0);
+    CHECK(CALL3(WRITE, fd, "private", 7) == 7 && CALL1(VFS_CLOSE, fd) == 0);
+    CHECK(CALL3(WRITE, ready, "r", 1) == 1 && CALL1(VFS_CLOSE, ready) == 0);
+    CHECK(CALL3(READ, release, &token, 1) == 1 && token == 'g');
+    CHECK(CALL1(VFS_CLOSE, release) == 0);
+    CHECK(CALL1(VFS_UMOUNT, directory) == 0);
+    CHECK(CALL3(VFS_OPEN, path, VFS_O_RDONLY, 0) == -2);
+    return 0;
+}
+
+static int test_mount_namespace_isolation(void)
+{
+    const char original[] = "/tmp/test-mount-ns/original";
+    int ready[2];
+    int release[2];
+    int status;
+    char token;
+    long child;
+    long lookup;
+    long fd;
+
+    CHECK(CALL2(VFS_MKDIR, "/tmp/test-mount-ns", 0700) == 0);
+    fd = CALL3(VFS_OPEN, original, VFS_O_CREAT | VFS_O_EXCL | VFS_O_WRONLY, 0600);
+    CHECK(fd >= 0);
+    CHECK(CALL3(WRITE, fd, "o", 1) == 1 && CALL1(VFS_CLOSE, fd) == 0);
+    CHECK(CALL1(PIPE, ready) == 0 && CALL1(PIPE, release) == 0);
+    child = CALL0(FORK);
+    if (child == 0) {
+        CALL1(VFS_CLOSE, ready[0]);
+        CALL1(VFS_CLOSE, release[1]);
+        CALL1(EXIT, mount_namespace_child(ready[1], release[0]));
+        __builtin_trap();
+    }
+    CHECK(child > 1);
+    CHECK(CALL1(VFS_CLOSE, ready[1]) == 0 && CALL1(VFS_CLOSE, release[0]) == 0);
+    CHECK(CALL3(READ, ready[0], &token, 1) == 1 && token == 'r');
+    CHECK(CALL1(VFS_CLOSE, ready[0]) == 0);
+    lookup = CALL3(VFS_OPEN, "/tmp/test-mount-ns/private", VFS_O_RDONLY, 0);
+    if (lookup >= 0) CALL1(VFS_CLOSE, lookup);
+    fd = CALL3(VFS_OPEN, original, VFS_O_RDONLY, 0);
+    CHECK(CALL3(WRITE, release[1], "g", 1) == 1 && CALL1(VFS_CLOSE, release[1]) == 0);
+    CHECK(wait_for_child(child, &status) == child && status == 0);
+    CHECK(lookup == -2);
+    CHECK(fd >= 0 && CALL3(READ, fd, &token, 1) == 1 && token == 'o');
+    CHECK(CALL1(VFS_CLOSE, fd) == 0 && CALL1(VFS_UNLINK, original) == 0);
+    CHECK(CALL3(UNLINKAT, -100, "/tmp/test-mount-ns", 0x200) == 0);
     return 0;
 }
 
@@ -929,9 +993,22 @@ static int test_sysv_shm_removed_lifetime(void)
     return 0;
 }
 
+static void report_stress_round(unsigned round)
+{
+    char message[] = "LEBIRUN-TEST STRESS round 0000000000\n";
+    size_t i;
+
+    for (i = sizeof(message) - 3; round; i--) {
+        message[i] = (char)('0' + round % 10);
+        round /= 10;
+    }
+    CALL3(WRITE, 1, message, sizeof(message) - 1);
+}
+
 static int test_copy_on_write_reclaim_race(void)
 {
-    enum { PAGES = 64, WORKERS = 3, ROUNDS = 4 };
+    enum { PAGES = 64, WORKERS = 3 };
+    uint32_t sequence = TEST_SEED;
     volatile unsigned char *region;
     long address;
     long children[WORKERS];
@@ -940,12 +1017,20 @@ static int test_copy_on_write_reclaim_race(void)
     int round;
     int worker;
     int page;
+    int first;
+    int stride;
+    int offset;
+    int neighbor;
     char token;
 
     address = CALL6(MMAP2, 0, PAGES * PAGE_BYTES, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     CHECK(address > 0);
     region = (volatile unsigned char *)address;
-    for (round = 0; round < ROUNDS; round++) {
+    for (round = 0; round < TEST_STRESS_ROUNDS; round++) {
+        if (round % 16 == 0) report_stress_round((unsigned)round + 1);
+        sequence = sequence * 1664525u + 1013904223u;
+        first = (sequence >> 24) % PAGES;
+        stride = ((sequence >> 16) % PAGES) | 1;
         for (page = 0; page < PAGES; page++) region[page * PAGE_BYTES] = 5;
         CHECK(CALL1(PIPE, start) == 0);
         for (worker = 0; worker < WORKERS; worker++) {
@@ -954,11 +1039,14 @@ static int test_copy_on_write_reclaim_race(void)
                 CALL1(VFS_CLOSE, start[1]);
                 if (CALL3(READ, start[0], &token, 1) != 1) CALL1(EXIT, 1);
                 for (page = 0; page < PAGES; page++) {
-                    if (region[page * PAGE_BYTES] != 5) CALL1(EXIT, 2);
-                    region[page * PAGE_BYTES] = (unsigned char)(worker + 20);
+                    offset = ((first + stride * page + 7 * worker) % PAGES) * PAGE_BYTES;
+                    if (region[offset] != 5) CALL1(EXIT, 2);
+                    region[offset] = (unsigned char)(worker + 20);
                 }
-                if (CALL3(MADVISE, region, PAGE_BYTES, 4) != 0 ||
-                    region[0] != 0 || region[PAGE_BYTES] != worker + 20)
+                offset = first * PAGE_BYTES;
+                neighbor = ((first + 1) % PAGES) * PAGE_BYTES;
+                if (CALL3(MADVISE, region + offset, PAGE_BYTES, 4) != 0 ||
+                    region[offset] != 0 || region[neighbor] != worker + 20)
                     CALL1(EXIT, 3);
                 CALL1(EXIT, 0);
                 __builtin_trap();
@@ -968,7 +1056,10 @@ static int test_copy_on_write_reclaim_race(void)
         CHECK(CALL1(VFS_CLOSE, start[0]) == 0);
         CHECK(CALL3(WRITE, start[1], "go!", WORKERS) == WORKERS);
         CHECK(CALL1(VFS_CLOSE, start[1]) == 0);
-        for (page = 0; page < PAGES; page++) region[page * PAGE_BYTES] = 9;
+        for (page = 0; page < PAGES; page++) {
+            offset = ((first + stride * page) % PAGES) * PAGE_BYTES;
+            region[offset] = 9;
+        }
         for (worker = 0; worker < WORKERS; worker++)
             CHECK(wait_for_child(children[worker], &status) == children[worker] && status == 0);
         for (page = 0; page < PAGES; page++) CHECK(region[page * PAGE_BYTES] == 9);
@@ -979,8 +1070,9 @@ static int test_copy_on_write_reclaim_race(void)
 
 static int test_file_refault_during_truncate(void)
 {
-    enum { ROUNDS = 64 };
+    const int rounds = 16 * TEST_STRESS_ROUNDS;
     const char path[] = "/tmp/refault-truncate";
+    uint32_t sequence = TEST_SEED;
     volatile unsigned char *region;
     int start[2];
     int status;
@@ -1001,21 +1093,24 @@ static int test_file_refault_during_truncate(void)
     if (child == 0) {
         CALL1(VFS_CLOSE, start[1]);
         if (CALL3(READ, start[0], &token, 1) != 1) CALL1(EXIT, 1);
-        for (i = 0; i < ROUNDS; i++) {
+        for (i = 0; i < rounds; i++) {
             if (CALL3(MADVISE, region, PAGE_BYTES, 4) != 0 || region[0] != 'x')
                 CALL1(EXIT, 2);
-            CALL0(YIELD);
+            sequence = sequence * 1664525u + 1013904223u;
+            if (sequence & 0x80000000u) CALL0(YIELD);
         }
         CALL1(EXIT, 0);
         __builtin_trap();
     }
     CHECK(child > 1 && CALL1(VFS_CLOSE, start[0]) == 0);
     CHECK(CALL3(WRITE, start[1], "g", 1) == 1 && CALL1(VFS_CLOSE, start[1]) == 0);
-    for (i = 0; i < ROUNDS; i++) {
+    for (i = 0; i < rounds; i++) {
+        if (i % 256 == 0) report_stress_round((unsigned)i + 1);
         CHECK(CALL2(FTRUNCATE, fd, PAGE_BYTES) == 0);
         CHECK(CALL2(FTRUNCATE, fd, 2 * PAGE_BYTES) == 0);
         CHECK(CALL6(PWRITE64, fd, "t", 1, PAGE_BYTES, 0, 0) == 1);
-        CALL0(YIELD);
+        sequence = sequence * 22695477u + 1u;
+        if (sequence & 0x80000000u) CALL0(YIELD);
     }
     CHECK(wait_for_child(child, &status) == child && status == 0);
     CHECK(region[0] == 'x' && region[PAGE_BYTES] == 't');
@@ -1070,6 +1165,174 @@ static int test_address_reuse_in_forked_processes(void)
     CHECK(wait_for_child(child, &status) == child && status == 0);
     CHECK(result == 0 && region[PAGE_BYTES] == 81);
     CHECK(CALL2(MUNMAP, region, 3 * PAGE_BYTES) == 0);
+    return 0;
+}
+
+static long clone_shared_vm(void *stack, int (*entry)(void *), void *context)
+{
+    register void *child_context __asm__("r12") = context;
+    register int (*child_entry)(void *) __asm__("r13") = entry;
+    long result;
+
+    __asm__ volatile ("int $0x80\n"
+                      "testq %%rax, %%rax\n"
+                      "jnz 1f\n"
+                      "movq %%r12, %%rdi\n"
+                      "call *%%r13\n"
+                      "movl %%eax, %%ebx\n"
+                      "movl %[exit], %%eax\n"
+                      "int $0x80\n"
+                      "ud2\n"
+                      "1:"
+                      : "=a"(result)
+                      : "a"((long)(SYSCALL_CLONE | LEBIRUN_SYSCALL_FLAG)),
+                        "b"(0x100L | 17L), "c"(stack), "d"(0L), "S"(0L), "D"(0L),
+                        "r"(child_context), "r"(child_entry),
+                        [exit] "i"(SYSCALL_EXIT | LEBIRUN_SYSCALL_FLAG)
+                      : "cc", "memory");
+    return result;
+}
+
+struct remap_exchange {
+    volatile unsigned char *region;
+    int start[2];
+    int done[2];
+    uint64_t worker_cpu;
+};
+
+static int observe_shared_vm_remaps(void *argument)
+{
+    struct remap_exchange *exchange = argument;
+    int round;
+    unsigned char expected;
+    char token;
+
+    CHECK(CALL1(VFS_CLOSE, exchange->start[1]) == 0);
+    CHECK(CALL1(VFS_CLOSE, exchange->done[0]) == 0);
+    CHECK(CALL3(SCHED_SETAFFINITY, 0, sizeof(exchange->worker_cpu), &exchange->worker_cpu) == 0);
+    for (round = 0; round <= TEST_STRESS_ROUNDS; round++) {
+        CHECK(CALL3(READ, exchange->start[0], &token, 1) == 1 && token == 'r');
+        expected = round % 2 ? 'b' : 'a';
+        CHECK(exchange->region[0] == expected);
+        CHECK(CALL3(WRITE, exchange->done[1], "d", 1) == 1);
+    }
+    return 0;
+}
+
+static int shared_vm_remap_parent(void)
+{
+    enum { STACK_BYTES = 4 * PAGE_BYTES };
+    struct remap_exchange exchange;
+    volatile unsigned char *backing;
+    const uint64_t first_cpu = 1;
+    uint64_t cpus;
+    long equivalent;
+    long mapping;
+    long stack;
+    long worker;
+    long fd;
+    int round;
+    int status;
+    char token;
+
+    CHECK(CALL3(SCHED_GETAFFINITY, 0, sizeof(cpus), &cpus) == sizeof(cpus));
+    exchange.worker_cpu = cpus & 2 ? 2 : 1;
+    CHECK(CALL3(SCHED_SETAFFINITY, 0, sizeof(first_cpu), &first_cpu) == 0);
+    fd = CALL2(MEMFD_CREATE, "remap-backing", 0);
+    CHECK(fd >= 0);
+    CHECK(CALL2(FTRUNCATE, fd, 2 * PAGE_BYTES) == 0);
+    equivalent = CALL6(MMAP2, 0, 2 * PAGE_BYTES, PROT_RW, MAP_SHARED, fd, 0);
+    CHECK(equivalent > 0);
+    backing = (volatile unsigned char *)equivalent;
+    backing[0] = 'a';
+    backing[PAGE_BYTES] = 'b';
+    mapping = CALL6(MMAP2, 0, PAGE_BYTES, 1, MAP_SHARED, fd, 0);
+    CHECK(mapping > 0);
+    exchange.region = (volatile unsigned char *)mapping;
+    stack = CALL6(MMAP2, 0, STACK_BYTES, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(stack > 0);
+    CHECK(CALL1(PIPE, exchange.start) == 0 && CALL1(PIPE, exchange.done) == 0);
+    worker = clone_shared_vm((void *)(stack + STACK_BYTES), observe_shared_vm_remaps, &exchange);
+    CHECK(worker > 1);
+    CHECK(CALL1(VFS_CLOSE, exchange.start[0]) == 0 && CALL1(VFS_CLOSE, exchange.done[1]) == 0);
+    for (round = 0; round <= TEST_STRESS_ROUNDS; round++) {
+        if (round) {
+            CHECK(CALL2(MUNMAP, mapping, PAGE_BYTES) == 0);
+            CHECK(CALL6(MMAP2, mapping, PAGE_BYTES, 1, MAP_SHARED | MAP_FIXED_NOREPLACE,
+                        fd, round % 2) == mapping);
+        }
+        CHECK(CALL3(WRITE, exchange.start[1], "r", 1) == 1);
+        CHECK(CALL3(READ, exchange.done[0], &token, 1) == 1 && token == 'd');
+    }
+    CHECK(wait_for_child(worker, &status) == worker && status == 0);
+    CHECK(CALL1(VFS_CLOSE, exchange.start[1]) == 0 && CALL1(VFS_CLOSE, exchange.done[0]) == 0);
+    CHECK(CALL2(MUNMAP, stack, STACK_BYTES) == 0);
+    CHECK(CALL2(MUNMAP, mapping, PAGE_BYTES) == 0);
+    CHECK(CALL2(MUNMAP, equivalent, 2 * PAGE_BYTES) == 0);
+    CHECK(CALL1(VFS_CLOSE, fd) == 0);
+    return 0;
+}
+
+static int test_shared_vm_remap_visibility(void)
+{
+    long child;
+    int status;
+
+    child = CALL0(FORK);
+    if (child == 0) {
+        CALL1(EXIT, shared_vm_remap_parent());
+        __builtin_trap();
+    }
+    CHECK(child > 1 && wait_for_child(child, &status) == child && status == 0);
+    return 0;
+}
+
+static int test_fpu_state_across_context_switches(void)
+{
+    const uint64_t first_cpu = 1;
+    uint64_t pattern[2];
+    long children[2];
+    int start[2];
+    int status;
+    int worker;
+    int remaining;
+    char token;
+
+    CHECK(CALL1(PIPE, start) == 0);
+    for (worker = 0; worker < 2; worker++) {
+        children[worker] = CALL0(FORK);
+        if (children[worker] == 0) {
+            CALL1(VFS_CLOSE, start[1]);
+            if (CALL3(SCHED_SETAFFINITY, 0, sizeof(first_cpu), &first_cpu) != 0 ||
+                CALL3(READ, start[0], &token, 1) != 1) CALL1(EXIT, 1);
+            pattern[0] = 0x13579bdf2468ace0ULL + worker;
+            pattern[1] = ~pattern[0];
+            remaining = 128;
+            __asm__ volatile ("movdqu (%[pattern]), %%xmm15\n"
+                              "1:\n"
+                              "movl %[yield], %%eax\n"
+                              "int $0x80\n"
+                              "movdqu (%[pattern]), %%xmm14\n"
+                              "pcmpeqb %%xmm15, %%xmm14\n"
+                              "pmovmskb %%xmm14, %%eax\n"
+                              "cmpl $65535, %%eax\n"
+                              "jne 2f\n"
+                              "subl $1, %[remaining]\n"
+                              "jnz 1b\n"
+                              "2:"
+                              : [remaining] "+r"(remaining)
+                              : [pattern] "r"(pattern),
+                                [yield] "i"(SYSCALL_YIELD | LEBIRUN_SYSCALL_FLAG)
+                              : "rax", "xmm14", "xmm15", "cc", "memory");
+            CALL1(EXIT, remaining != 0);
+            __builtin_trap();
+        }
+        CHECK(children[worker] > 1);
+    }
+    CHECK(CALL1(VFS_CLOSE, start[0]) == 0);
+    CHECK(CALL3(WRITE, start[1], "go", 2) == 2 && CALL1(VFS_CLOSE, start[1]) == 0);
+    for (worker = 0; worker < 2; worker++)
+        CHECK(wait_for_child(children[worker], &status) == children[worker] && status == 0);
     return 0;
 }
 
@@ -1138,34 +1401,43 @@ static int test_clock_and_sleep(void)
     return 0;
 }
 
+static int pin_to_cpu(unsigned target)
+{
+    uint64_t allowed = 1ULL << target;
+    uint64_t observed;
+    struct { long seconds, nanoseconds; } start, now;
+    unsigned cpu;
+    int i;
+
+    CHECK(CALL3(SCHED_SETAFFINITY, 0, sizeof(allowed), &allowed) == 0);
+    CHECK(CALL3(SCHED_GETAFFINITY, 0, sizeof(observed), &observed) == sizeof(observed));
+    CHECK(observed == allowed);
+    CHECK(CALL2(CLOCK_GETTIME, TIMEKEEPING_CLOCK_MONOTONIC, &start) == 0);
+    do {
+        CHECK(CALL1(GETCPU, &cpu) == 0);
+        if (cpu == target) return 0;
+        for (i = 0; i < 256; i++) __asm__ volatile ("pause");
+        CHECK(CALL2(CLOCK_GETTIME, TIMEKEEPING_CLOCK_MONOTONIC, &now) == 0);
+    } while (now.seconds - start.seconds < 2 ||
+             (now.seconds - start.seconds == 2 && now.nanoseconds < start.nanoseconds));
+    SAY("LEBIRUN-TEST CHECK task did not migrate to the requested CPU\n");
+    return 1;
+}
+
 static int test_scheduler_cpu_affinity(void)
 {
     uint64_t original;
-    uint64_t allowed;
     uint64_t observed;
-    unsigned cpu;
-    unsigned target;
     long child;
     int status;
-    int tries;
 
     CHECK(CALL3(SCHED_GETAFFINITY, 0, sizeof(original), &original) == sizeof(original));
     CHECK(original == 1 || original == 15);
     if (original == 1) SAY("LEBIRUN-TEST CPUS 1\n");
     else SAY("LEBIRUN-TEST CPUS 4\n");
-    target = original == 1 ? 0 : 1;
-    allowed = 1ULL << target;
     child = CALL0(FORK);
     if (child == 0) {
-        if (CALL3(SCHED_SETAFFINITY, 0, sizeof(allowed), &allowed) != 0 ||
-            CALL3(SCHED_GETAFFINITY, 0, sizeof(observed), &observed) != sizeof(observed) ||
-            observed != allowed)
-            CALL1(EXIT, 1);
-        for (tries = 0; tries < 100; tries++) {
-            if (CALL1(GETCPU, &cpu) == 0 && cpu == target) CALL1(EXIT, 0);
-            CALL1(SLEEP, 10);
-        }
-        CALL1(EXIT, 2);
+        CALL1(EXIT, pin_to_cpu(0) || (original != 1 && pin_to_cpu(1)));
         __builtin_trap();
     }
     CHECK(child > 1);
@@ -1335,47 +1607,73 @@ static long physical_memory_free(void)
     return (long)info.free;
 }
 
+static int memory_pressure_worker(long allocation, int worker, int ready, int release)
+{
+    volatile unsigned char *memory;
+    long address;
+    long offset;
+    long read_result;
+    unsigned char pattern;
+    char token = (char)('1' + worker);
+
+    address = CALL6(MMAP2, 0, allocation, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(address > 0);
+    memory = (volatile unsigned char *)address;
+    for (offset = 0; offset < allocation; offset += PAGE_BYTES) {
+        CHECK(memory[offset] == 0 && memory[offset + PAGE_BYTES - 1] == 0);
+        pattern = (unsigned char)(offset / PAGE_BYTES + 37 * worker + 1);
+        memory[offset] = pattern;
+        memory[offset + PAGE_BYTES - 1] = (unsigned char)~pattern;
+    }
+    CHECK(CALL3(WRITE, ready, &token, 1) == 1 && CALL1(VFS_CLOSE, ready) == 0);
+    read_result = CALL3(READ, release, &token, 1);
+    if (read_result == 0) return 1;
+    CHECK(read_result == 1);
+    for (offset = allocation - PAGE_BYTES; offset >= 0; offset -= PAGE_BYTES) {
+        pattern = (unsigned char)(offset / PAGE_BYTES + 37 * worker + 1);
+        CHECK(memory[offset] == pattern && memory[offset + PAGE_BYTES - 1] == (unsigned char)~pattern);
+    }
+    return 0;
+}
+
 static int test_parallel_memory_pressure_and_reclaim(void)
 {
-    enum { WORKERS = 4, ALLOCATION = 16 * 1024 * 1024 };
-    const long half_working_set = WORKERS * ALLOCATION / 2;
-    volatile unsigned char *memory;
+    enum { WORKERS = 4, MAX_WORKER_BYTES = 32 * 1024 * 1024 };
+    char readiness[] = "LEBIRUN-TEST STEP Memory pressure: 0/4 workers ready\n";
+    char missing[] = "LEBIRUN-TEST STEP Memory pressure: worker 0 did not report ready\n";
     long children[WORKERS];
     long initial;
     long peak;
     long reclaimed;
-    long address;
+    long allocation;
+    long half_working_set;
     long bytes;
     struct poll_fd progress;
     int ready[2];
     int release[2];
     int status;
     int worker;
-    int offset;
+    int observed;
+    unsigned ready_mask = 0;
+    long released = 0;
+    int joined = 1;
     int tries;
     char token;
 
     initial = physical_memory_free();
-    CHECK(initial > WORKERS * ALLOCATION);
+    CHECK(initial >= 64 * 1024 * 1024);
+    allocation = initial / (2 * WORKERS);
+    if (allocation > MAX_WORKER_BYTES) allocation = MAX_WORKER_BYTES;
+    allocation -= allocation % PAGE_BYTES;
+    half_working_set = WORKERS * allocation / 2;
+    SAY("LEBIRUN-TEST STEP Memory pressure: waiting for four workers to fault in memory\n");
     CHECK(CALL1(PIPE, ready) == 0 && CALL1(PIPE, release) == 0);
     for (worker = 0; worker < WORKERS; worker++) {
         children[worker] = CALL0(FORK);
         if (children[worker] == 0) {
             CALL1(VFS_CLOSE, ready[0]);
             CALL1(VFS_CLOSE, release[1]);
-            address = CALL6(MMAP2, 0, ALLOCATION, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (address <= 0) CALL1(EXIT, 1);
-            memory = (volatile unsigned char *)address;
-            for (offset = 0; offset < ALLOCATION; offset += PAGE_BYTES) {
-                if (memory[offset] != 0) CALL1(EXIT, 2);
-                memory[offset] = (unsigned char)(worker + 1);
-            }
-            if (CALL3(WRITE, ready[1], "r", 1) != 1 || CALL1(VFS_CLOSE, ready[1]) != 0 ||
-                CALL3(READ, release[0], &token, 1) != 1)
-                CALL1(EXIT, 3);
-            for (offset = 0; offset < ALLOCATION; offset += PAGE_BYTES)
-                if (memory[offset] != worker + 1) CALL1(EXIT, 4);
-            CALL1(EXIT, 0);
+            CALL1(EXIT, memory_pressure_worker(allocation, worker, ready[1], release[0]));
             __builtin_trap();
         }
         CHECK(children[worker] > 1);
@@ -1387,19 +1685,38 @@ static int test_parallel_memory_pressure_and_reclaim(void)
         do {
             bytes = CALL3(POLL, &progress, 1, 15000);
         } while (bytes == ERR_INTERRUPTED);
-        if (bytes != 1) break;
+        if (bytes != 1) {
+            if (bytes == 0) SAY("LEBIRUN-TEST CHECK Timed out waiting for memory-pressure workers\n");
+            else SAY("LEBIRUN-TEST CHECK Polling the memory-pressure readiness pipe failed\n");
+            break;
+        }
         do {
             bytes = CALL3(READ, ready[0], &token, 1);
         } while (bytes == ERR_INTERRUPTED);
-        if (bytes != 1 || token != 'r') break;
+        if (bytes != 1 || token < '1' || token >= '1' + WORKERS ||
+            (ready_mask & (1u << (token - '1')))) {
+            SAY("LEBIRUN-TEST CHECK Missing or invalid worker readiness message\n");
+            break;
+        }
+        ready_mask |= 1u << (token - '1');
     }
+    observed = worker;
+    readiness[sizeof("LEBIRUN-TEST STEP Memory pressure: ") - 1] = (char)('0' + observed);
+    CALL3(WRITE, 1, readiness, sizeof(readiness) - 1);
     peak = physical_memory_free();
-    if (worker == WORKERS)
-        CHECK(CALL3(WRITE, release[1], "go!!", WORKERS) == WORKERS);
+    if (observed == WORKERS) released = CALL3(WRITE, release[1], "go!!", WORKERS);
     CHECK(CALL1(VFS_CLOSE, ready[0]) == 0 && CALL1(VFS_CLOSE, release[1]) == 0);
-    CHECK(worker == WORKERS);
-    for (worker = 0; worker < WORKERS; worker++)
-        CHECK(wait_for_child(children[worker], &status) == children[worker] && status == 0);
+    for (worker = 0; worker < WORKERS; worker++) {
+        if (!(ready_mask & (1u << worker))) {
+            missing[sizeof("LEBIRUN-TEST STEP Memory pressure: worker ") - 1] = (char)('1' + worker);
+            CALL3(WRITE, 1, missing, sizeof(missing) - 1);
+            CALL2(KILL, children[worker], 9);
+        }
+        if (wait_for_child(children[worker], &status) != children[worker] || status != 0) joined = 0;
+    }
+    if (observed != WORKERS) return 1;
+    CHECK(released == WORKERS);
+    CHECK(joined);
     CHECK(peak >= 0 && initial - peak >= half_working_set);
     for (tries = 0; tries < 100; tries++) {
         reclaimed = physical_memory_free();
@@ -1407,6 +1724,49 @@ static int test_parallel_memory_pressure_and_reclaim(void)
         CALL1(SLEEP, 10);
     }
     CHECK(reclaimed - peak >= half_working_set);
+    return 0;
+}
+
+static int test_memfd_seals_and_mapping_lifetime(void)
+{
+    enum { ADD_SEALS = 1033, GET_SEALS = 1034, SEAL_ALL = 31, SEAL_WRITE = 8 };
+    volatile unsigned char *region;
+    long address;
+    long fd;
+    long source;
+    char data;
+
+    fd = CALL2(MEMFD_CREATE, "sealed-mapping", 2);
+    CHECK(fd >= 0);
+    CHECK(CALL2(FTRUNCATE, fd, PAGE_BYTES) == 0);
+    CHECK(CALL6(PWRITE64, fd, "a", 1, 0, 0, 0) == 1);
+    address = CALL6(MMAP2, 0, PAGE_BYTES, PROT_RW, MAP_SHARED, fd, 0);
+    CHECK(address > 0);
+    region = (volatile unsigned char *)address;
+    CHECK(region[0] == 'a');
+    CHECK(CALL3(FCNTL, fd, ADD_SEALS, SEAL_WRITE) == -16);
+    CHECK(CALL3(FCNTL, fd, GET_SEALS, 0) == 0);
+    CHECK(CALL2(MUNMAP, region, PAGE_BYTES) == 0);
+    CHECK(CALL3(FCNTL, fd, ADD_SEALS, SEAL_ALL) == 0);
+    CHECK(CALL3(FCNTL, fd, GET_SEALS, 0) == SEAL_ALL);
+    CHECK(CALL2(FTRUNCATE, fd, PAGE_BYTES - 1) == -1);
+    CHECK(CALL2(FTRUNCATE, fd, PAGE_BYTES + 1) == -1);
+    CHECK(CALL3(WRITE, fd, "b", 1) == -1);
+    CHECK(CALL6(PWRITE64, fd, "b", 1, 0, 0, 0) == -1);
+    source = CALL2(MEMFD_CREATE, "copy-source", 0);
+    CHECK(source >= 0 && CALL6(PWRITE64, source, "b", 1, 0, 0, 0) == 1);
+    CHECK(CALL6(COPY_FILE_RANGE, source, 0, fd, 0, 1, 0) == -1);
+    CHECK(CALL3(LSEEK, source, 0, 1) == 0 && CALL3(LSEEK, fd, 0, 1) == 0);
+    CHECK(CALL1(VFS_CLOSE, source) == 0);
+    CHECK(CALL6(MMAP2, 0, PAGE_BYTES, PROT_RW, MAP_SHARED, fd, 0) == -13);
+    address = CALL6(MMAP2, 0, PAGE_BYTES, PROT_RW, MAP_PRIVATE, fd, 0);
+    CHECK(address > 0);
+    region = (volatile unsigned char *)address;
+    CHECK(region[0] == 'a');
+    region[0] = 'c';
+    CHECK(CALL6(PREAD64, fd, &data, 1, 0, 0, 0) == 1 && data == 'a');
+    CHECK(CALL1(VFS_CLOSE, fd) == 0 && region[0] == 'c');
+    CHECK(CALL2(MUNMAP, region, PAGE_BYTES) == 0);
     return 0;
 }
 
@@ -1435,6 +1795,59 @@ static int test_timerfd_epoll_readiness(void)
     return 0;
 }
 
+static int signalfd_oneshot_child(void)
+{
+    const uint64_t mask = 1u << 9;
+    const uint32_t oneshot = 1u << 30;
+    struct __attribute__((packed)) { uint32_t events; uint64_t data; } event;
+    uint32_t signal_info[32];
+    long signal_fd;
+    long epoll_fd;
+    long pid;
+
+    pid = CALL0(GETPID);
+    CHECK(CALL3(RT_SIGPROCMASK, 0, &mask, 0) == 0);
+    signal_fd = CALL6(SIGNALFD4, -1, &mask, sizeof(mask), VFS_O_NONBLOCK, 0, 0);
+    epoll_fd = CALL1(EPOLL_CREATE1, 0);
+    CHECK(signal_fd >= 0 && epoll_fd >= 0);
+    event.events = POLLIN | oneshot;
+    event.data = 1234;
+    CHECK(CALL6(EPOLL_CTL, epoll_fd, 1, signal_fd, &event, 0, 0) == 0);
+    CHECK(CALL6(EPOLL_WAIT, epoll_fd, &event, 1, 0, 0, 0) == 0);
+    CHECK(CALL3(READ, signal_fd, signal_info, sizeof(signal_info)) == -11);
+    CHECK(CALL2(KILL, pid, 10) == 0);
+    CHECK(CALL6(EPOLL_WAIT, epoll_fd, &event, 1, 1000, 0, 0) == 1);
+    CHECK(event.events == POLLIN && event.data == 1234);
+    CHECK(CALL3(READ, signal_fd, signal_info, sizeof(signal_info)) == sizeof(signal_info));
+    CHECK(signal_info[0] == 10 && signal_info[3] == (uint32_t)pid);
+    CHECK(CALL2(KILL, pid, 10) == 0);
+    CHECK(CALL6(EPOLL_WAIT, epoll_fd, &event, 1, 0, 0, 0) == 0);
+    event.events = POLLIN | oneshot;
+    event.data = 5678;
+    CHECK(CALL6(EPOLL_CTL, epoll_fd, 3, signal_fd, &event, 0, 0) == 0);
+    CHECK(CALL6(EPOLL_WAIT, epoll_fd, &event, 1, 0, 0, 0) == 1);
+    CHECK(event.events == POLLIN && event.data == 5678);
+    CHECK(CALL3(READ, signal_fd, signal_info, sizeof(signal_info)) == sizeof(signal_info));
+    CHECK(signal_info[0] == 10);
+    CHECK(CALL3(READ, signal_fd, signal_info, sizeof(signal_info)) == -11);
+    CHECK(CALL1(VFS_CLOSE, epoll_fd) == 0 && CALL1(VFS_CLOSE, signal_fd) == 0);
+    return 0;
+}
+
+static int test_signalfd_epoll_oneshot(void)
+{
+    long child;
+    int status;
+
+    child = CALL0(FORK);
+    if (child == 0) {
+        CALL1(EXIT, signalfd_oneshot_child());
+        __builtin_trap();
+    }
+    CHECK(child > 1 && wait_for_child(child, &status) == child && status == 0);
+    return 0;
+}
+
 static int test_socket_transport(void)
 {
     int ends[2];
@@ -1446,6 +1859,49 @@ static int test_socket_transport(void)
     CHECK(CALL1(VFS_CLOSE, ends[0]) == 0);
     CHECK(CALL6(RECVFROM, ends[1], &byte, 1, 0, 0, 0) == 0);
     CHECK(CALL1(VFS_CLOSE, ends[1]) == 0);
+    return 0;
+}
+
+static int test_socket_passes_unlinked_file(void)
+{
+    const char path[] = "/tmp/passed-fd";
+    char data = 's';
+    struct { void *base; size_t length; } iov = {&data, 1};
+    struct {
+        uint32_t length, padding;
+        int level, type, fd;
+    } control = {sizeof(control), 0, 1, 1, -1};
+    struct {
+        void *name;
+        uint32_t name_length;
+        void *iov;
+        int iov_count, iov_padding;
+        void *control;
+        uint32_t control_length;
+        int control_padding, flags;
+    } msg = {0, 0, &iov, 1, 0, &control, sizeof(control), 0, 0};
+    int ends[2];
+    long fd;
+
+    fd = CALL3(VFS_OPEN, path, VFS_O_CREAT | VFS_O_EXCL | VFS_O_RDWR, 0600);
+    CHECK(fd >= 0);
+    CHECK(CALL3(WRITE, fd, "xyz", 3) == 3 && CALL3(LSEEK, fd, 1, 0) == 1);
+    CHECK(CALL6(SOCKETPAIR, AF_UNIX, SOCK_STREAM, 0, ends, 0, 0) == 0);
+    control.fd = (int)fd;
+    CHECK(CALL3(SENDMSG, ends[0], &msg, 0) == 1);
+    CHECK(CALL3(LSEEK, fd, 2, 0) == 2);
+    CHECK(CALL1(VFS_UNLINK, path) == 0 && CALL1(VFS_CLOSE, fd) == 0);
+    CHECK(CALL3(VFS_OPEN, path, VFS_O_RDONLY, 0) == -2);
+    control.fd = -1;
+    data = 0;
+    CHECK(CALL3(RECVMSG, ends[1], &msg, 0) == 1 && data == 's');
+    CHECK(msg.flags == 0 && msg.control_length == sizeof(control));
+    CHECK(control.length == sizeof(control) && control.level == 1 && control.type == 1);
+    CHECK(control.fd >= 0);
+    CHECK(CALL3(READ, control.fd, &data, 1) == 1 && data == 'z');
+    CHECK(CALL3(READ, control.fd, &data, 1) == 0);
+    CHECK(CALL1(VFS_CLOSE, control.fd) == 0);
+    CHECK(CALL1(VFS_CLOSE, ends[0]) == 0 && CALL1(VFS_CLOSE, ends[1]) == 0);
     return 0;
 }
 
@@ -1509,6 +1965,37 @@ static int test_ipv4_tcp_request_reply(void)
     return 0;
 }
 
+static int test_file_transfer_offsets_and_eof(void)
+{
+    const char expected[] = "0cdefg";
+    char data[sizeof(expected)] = {0};
+    int64_t in_offset = 3;
+    int64_t out_offset = 2;
+    long source;
+    long dest;
+
+    source = CALL2(MEMFD_CREATE, "transfer-source", 0);
+    dest = CALL2(MEMFD_CREATE, "transfer-dest", 0);
+    CHECK(source >= 0 && dest >= 0);
+    CHECK(CALL3(WRITE, source, "abcdefg", 7) == 7);
+    CHECK(CALL3(WRITE, dest, "000000", 6) == 6);
+    CHECK(CALL3(LSEEK, source, 2, VFS_SEEK_SET) == 2);
+    CHECK(CALL3(LSEEK, dest, 1, VFS_SEEK_SET) == 1);
+    CHECK(CALL6(COPY_FILE_RANGE, source, &in_offset, dest, &out_offset, 32, 0) == 4);
+    CHECK(in_offset == 7 && out_offset == 6);
+    CHECK(CALL6(COPY_FILE_RANGE, source, &in_offset, dest, &out_offset, 32, 0) == 0);
+    CHECK(in_offset == 7 && out_offset == 6);
+    CHECK(CALL3(LSEEK, source, 0, VFS_SEEK_CUR) == 2);
+    CHECK(CALL3(LSEEK, dest, 0, VFS_SEEK_CUR) == 1);
+    CHECK(CALL6(SENDFILE, dest, source, 0, 2, 0, 0) == 2);
+    CHECK(CALL3(LSEEK, source, 0, VFS_SEEK_CUR) == 4);
+    CHECK(CALL3(LSEEK, dest, 0, VFS_SEEK_CUR) == 3);
+    CHECK(CALL6(PREAD64, dest, data, sizeof(data), 0, 0, 0) == sizeof(expected) - 1);
+    CHECK(string_equal(data, expected));
+    CHECK(CALL1(VFS_CLOSE, source) == 0 && CALL1(VFS_CLOSE, dest) == 0);
+    return 0;
+}
+
 static int test_event_descriptor(void)
 {
     uint64_t value;
@@ -1523,6 +2010,38 @@ static int test_event_descriptor(void)
     value = 0;
     CHECK(CALL3(READ, fd, &value, sizeof(value)) == sizeof(value) && value == 7);
     CHECK(CALL1(VFS_CLOSE, fd) == 0);
+    return 0;
+}
+
+static int test_eventfd_semaphore_backpressure(void)
+{
+    enum { SEMAPHORE = 1, POLLOUT = 4 };
+    struct poll_fd ready;
+    uint64_t value;
+    long fd;
+    long duplicate;
+
+    fd = CALL2(EVENTFD2, 0, VFS_O_NONBLOCK | SEMAPHORE);
+    CHECK(fd >= 0);
+    duplicate = CALL1(DUP, fd);
+    CHECK(duplicate >= 0 && duplicate != fd);
+    ready.fd = (int)duplicate;
+    ready.events = POLLIN | POLLOUT;
+    CHECK(CALL3(POLL, &ready, 1, 0) == 1 && ready.returned == POLLOUT);
+    value = UINT64_MAX;
+    CHECK(CALL3(WRITE, fd, &value, sizeof(value)) == -22);
+    value = UINT64_MAX - 1;
+    CHECK(CALL3(WRITE, fd, &value, sizeof(value)) == sizeof(value));
+    CHECK(CALL3(POLL, &ready, 1, 0) == 1 && ready.returned == POLLIN);
+    value = 1;
+    CHECK(CALL3(WRITE, fd, &value, sizeof(value)) == -11);
+    value = 0;
+    CHECK(CALL3(READ, duplicate, &value, sizeof(value)) == sizeof(value) && value == 1);
+    CHECK(CALL3(POLL, &ready, 1, 0) == 1 && ready.returned == (POLLIN | POLLOUT));
+    CHECK(CALL3(WRITE, fd, &value, sizeof(value)) == sizeof(value));
+    CHECK(CALL1(VFS_CLOSE, fd) == 0);
+    CHECK(CALL3(WRITE, duplicate, &value, sizeof(value)) == -11);
+    CHECK(CALL1(VFS_CLOSE, duplicate) == 0);
     return 0;
 }
 
@@ -1573,6 +2092,7 @@ __attribute__((noreturn, used)) void guest_main(const long *stack)
     RUN_LIVE(test_sata_partition_ext4_persistence);
     RUN(test_nvme_raw_io);
     RUN(test_usb_fat_io);
+    RUN(test_mount_namespace_isolation);
     RUN(test_tmpfs_file_lifetime);
     RUN(test_sparse_file_truncate);
     RUN(test_punch_hole_updates_shared_mapping);
@@ -1588,7 +2108,9 @@ __attribute__((noreturn, used)) void guest_main(const long *stack)
     RUN(test_concurrent_file_append);
     RUN(test_clock_and_sleep);
     RUN(test_scheduler_cpu_affinity);
+    RUN(test_fpu_state_across_context_switches);
     RUN(test_timerfd_epoll_readiness);
+    RUN(test_signalfd_epoll_oneshot);
     RUN(test_mmu_and_fork);
     RUN(test_anonymous_page_discard);
     RUN(test_resident_pages_reclaimed_after_unmap);
@@ -1596,6 +2118,8 @@ __attribute__((noreturn, used)) void guest_main(const long *stack)
     RUN(test_map_failure_at_address_space_limit);
     RUN(test_parallel_memory_pressure_and_reclaim);
     RUN(test_mapping_resize_and_protection);
+    RUN(test_memfd_seals_and_mapping_lifetime);
+    RUN(test_file_transfer_offsets_and_eof);
     RUN(test_exec_and_wait);
     RUN(test_signal_and_reaping);
     RUN(test_file_mapping_writeback);
@@ -1605,10 +2129,13 @@ __attribute__((noreturn, used)) void guest_main(const long *stack)
     RUN(test_copy_on_write_reclaim_race);
     RUN(test_file_refault_during_truncate);
     RUN(test_address_reuse_in_forked_processes);
+    RUN(test_shared_vm_remap_visibility);
     RUN(test_socket_transport);
+    RUN(test_socket_passes_unlinked_file);
     RUN(test_ipv4_udp_loopback);
     RUN(test_ipv4_tcp_request_reply);
     RUN(test_event_descriptor);
+    RUN(test_eventfd_semaphore_backpressure);
     if (failed) SAY("LEBIRUN-TEST COMPLETE FAIL\n");
     else SAY("LEBIRUN-TEST COMPLETE PASS\n");
     CALL1(REBOOT, POWER_CMD_SHUTDOWN);

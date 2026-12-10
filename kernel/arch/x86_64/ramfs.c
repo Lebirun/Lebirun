@@ -1706,6 +1706,7 @@ static uint64_t ramfs_vfs_write(vfs_node_t *node, uint64_t offset, uint64_t size
     ramfs_sync_inode(rn);
     ramfs_node_unlock(rn);
     ramfs_unlock();
+    if (result == RAMFS_ERR_PERM) return (uint64_t)-EPERM;
     return result == RAMFS_ERR_OK ? size : 0;
 }
 

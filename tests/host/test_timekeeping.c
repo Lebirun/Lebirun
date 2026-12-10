@@ -51,9 +51,28 @@ static void test_realtime_adjustment(void)
     assert(timekeeping_set_realtime_ns(UINT64_MAX) == -1 && notifications == 1);
 }
 
+static void test_clock_overflow_saturates(void)
+{
+    uint64_t ns;
+    int before = notifications;
+
+    uptime_us = UINT64_MAX / 1000 - 1;
+    assert(timekeeping_set_realtime_ns(UINT64_MAX - 500) == 0);
+    assert(notifications == before + 1);
+    assert(timekeeping_realtime_ns() == UINT64_MAX - 500);
+    assert(timekeeping_monotonic_ns() == uptime_us * 1000);
+    uptime_us++;
+    assert(timekeeping_realtime_ns() == UINT64_MAX);
+    assert(timekeeping_get_ns(TIMEKEEPING_CLOCK_BOOTTIME, &ns) == 0 && ns == uptime_us * 1000);
+    uptime_us++;
+    assert(timekeeping_monotonic_ns() == UINT64_MAX);
+    assert(timekeeping_realtime_ns() == UINT64_MAX);
+}
+
 int main(void)
 {
     RUN(test_monotonic_and_boottime);
     RUN(test_realtime_adjustment);
+    RUN(test_clock_overflow_saturates);
     return 0;
 }

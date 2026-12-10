@@ -2127,10 +2127,9 @@ static int splice_copy(int fd_in, int64_t *off_in, int fd_out,
         if (got > want) got = want;
         if (got == 0) break;
         put = vfs_write(nb, out_pos + total, got, buf);
-        if (put > got) put = got;
-        if (put == 0) {
+        if (put == 0 || put > got) {
             if (total > 0) break;
-            return -EIO;
+            return (int64_t)put < 0 ? (int)put : -EIO;
         }
         total += put;
         if (put < got) break;

@@ -2410,10 +2410,8 @@ static int sys_copy_file_range(int fd_in, uint64_t off_in_ptr, int fd_out,
                                     received - consumed,
                                     window + consumed);
             }
-            if (written > received - consumed)
-                written = received - consumed;
-            if (written == 0) {
-                error = -EIO;
+            if (written == 0 || written > received - consumed) {
+                error = (int64_t)written < 0 ? (int)written : -EIO;
                 break;
             }
             consumed += written;
@@ -2778,10 +2776,9 @@ static int sys_sendfile(int out_fd, int in_fd, int64_t *offset_ptr,
         if (got > want) got = want;
         if (got == 0) break;
         put = vfs_write(out_node, out_pos + total, got, chunk);
-        if (put > got) put = got;
-        if (put == 0) {
+        if (put == 0 || put > got) {
             if (total > 0) break;
-            return -EIO;
+            return (int64_t)put < 0 ? (int)put : -EIO;
         }
         total += put;
         if (put < got) break;
