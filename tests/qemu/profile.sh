@@ -57,7 +57,7 @@ set --
 trace_output=/dev/null
 if [ -s ../symbols ]; then
     mkfifo trace.pipe
-    awk -f "$repo/tests/qemu/trace.awk" ../symbols trace.pipe > trace-hits &
+    awk -f "$repo/tests/qemu/checks/trace.awk" ../symbols trace.pipe > trace-hits &
     trace_reader=$!
     trace_output=trace.pipe
     set -- -d exec,nochain -dfilter 0xffffffff80000000..0xffffffff8fffffff -D /dev/fd/4
@@ -113,7 +113,7 @@ fi
 tr -d '\r' < "$serial_log" > serial.txt
 
 if [ "$qemu_status" -eq 0 ] &&
-    awk -v cpus="$cpus" -v installed="$installed" -f "$repo/tests/qemu/results.awk" \
+    awk -v cpus="$cpus" -v installed="$installed" -f "$repo/tests/qemu/checks/results.awk" \
         "$repo/tests/qemu/guest.c" serial.txt; then
     if [ -s ../symbols ]; then
         if [ ! -s trace-hits ]; then

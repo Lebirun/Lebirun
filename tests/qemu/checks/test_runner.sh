@@ -2,7 +2,7 @@
 set -eu
 
 work=$1
-results=tests/qemu/results.awk
+results=tests/qemu/checks/results.awk
 cat > "$work/manifest" <<'CASES'
     RUN(test_scheduler_cpu_affinity);
     RUN_LIVE(test_live);
@@ -49,5 +49,5 @@ Trace 1: 0x7abcd [00000000/ffffffff80100000/00000000/00000000] known
 Trace 2: 0x7abcd [00000000/FFFFFFFF80100000/00000000/00000000] duplicate on another CPU
 Trace 3: 0x7abcd [00000000/ffffffff8010000a/00000000/00000000] inside a function
 TRACE
-test "$(awk -f tests/qemu/trace.awk "$work/mock-symbols" "$work/trace")" = ffffffff80100000
+test "$(awk -f tests/qemu/checks/trace.awk "$work/mock-symbols" "$work/trace")" = ffffffff80100000
 printf '  PASS test_guest_trace_filters_and_deduplicates\n'
