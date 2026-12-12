@@ -88,7 +88,6 @@
 #define SYS_SIGACTION (68 | LEBIRUN_SYSCALL_FLAG)
 #define SYS_SIGPROCMASK (69 | LEBIRUN_SYSCALL_FLAG)
 #define SYS_STAT (71 | LEBIRUN_SYSCALL_FLAG)
-#define SYS_GETCWD (72 | LEBIRUN_SYSCALL_FLAG)
 #define SYS_CHDIR (73 | LEBIRUN_SYSCALL_FLAG)
 #define SYS_ACCESS (74 | LEBIRUN_SYSCALL_FLAG)
 #define SYS_CLOCK_GETTIME (75 | LEBIRUN_SYSCALL_FLAG)
@@ -324,12 +323,6 @@ int execve(const char *pathname, char *const argv[], char *const envp[]) {
         return -1;
     }
     return ret;
-}
-
-char *getcwd(char *buf, size_t size) {
-    int ret = syscall2(SYS_GETCWD, (long)buf, (long)size);
-    if (ret < 0) return (void*)0;
-    return buf;
 }
 
 int chdir(const char *path) {
@@ -1641,46 +1634,13 @@ char *dlerror(void) {
     return err_buf;
 }
 
-#define SYS_REGCOMP (248 | LEBIRUN_SYSCALL_FLAG)
-#define SYS_REGEXEC (249 | LEBIRUN_SYSCALL_FLAG)
-#define SYS_REGFREE (250 | LEBIRUN_SYSCALL_FLAG)
-#define SYS_REGERROR (251 | LEBIRUN_SYSCALL_FLAG)
 #define SYS_FNMATCH (252 | LEBIRUN_SYSCALL_FLAG)
 #define SYS_GLOB (253 | LEBIRUN_SYSCALL_FLAG)
 #define SYS_GLOBFREE (254 | LEBIRUN_SYSCALL_FLAG)
 #define SYS_SSCANF (255 | LEBIRUN_SYSCALL_FLAG)
 #define SYS_SCANF_GETCHAR (256 | LEBIRUN_SYSCALL_FLAG)
 
-#include <regex.h>
 #include <glob.h>
-
-int regcomp(regex_t *__restrict preg, const char *__restrict pattern, int cflags) {
-    return syscall3(SYS_REGCOMP, (long)preg, (long)pattern, cflags);
-}
-
-int regexec(const regex_t *__restrict preg, const char *__restrict string,
-            size_t nmatch, regmatch_t *__restrict pmatch, int eflags) {
-    (void)eflags;
-    return syscall4(SYS_REGEXEC, (long)preg, (long)string, (long)nmatch, (long)pmatch);
-}
-
-void regfree(regex_t *preg) {
-    syscall1(SYS_REGFREE, (long)preg);
-}
-
-int regsub(const regex_t *__restrict preg, const char *__restrict string,
-           const char *__restrict replacement, char *__restrict out,
-           size_t outsize) {
-    long ret = syscall6((257 | LEBIRUN_SYSCALL_FLAG), (long)preg, (long)string,
-                        (long)replacement, (long)out, (long)outsize, 0);
-    if (ret < 0) { errno = (int)-ret; return -1; }
-    return (int)ret;
-}
-
-size_t regerror(int errcode, const regex_t *__restrict preg,
-                char *__restrict errbuf, size_t errbuf_size) {
-    return syscall4(SYS_REGERROR, errcode, (long)preg, (long)errbuf, (long)errbuf_size);
-}
 
 int fnmatch(const char *pattern, const char *string, int flags) {
     return syscall3(SYS_FNMATCH, (long)pattern, (long)string, flags);
