@@ -1,5 +1,6 @@
 #include <lebirun/vring.h>
 #include <lebirun/console.h>
+#include <lebirun/framebuffer.h>
 #include <lebirun/tty.h>
 #include <lebirun/mem_map.h>
 #include <lebirun/common.h>
@@ -358,7 +359,7 @@ static int klog_enqueue(uint8_t level, const char *buf, uint64_t len) {
     spin_unlock(&klog_persist_lock);
     klog_irqrestore(flags);
 
-    if (!vring_initialized) return (int)len;
+    if (!vring_initialized || !(level & KLOG_CONSOLE)) return (int)len;
 
     offset = 0;
     while (offset < len) {
@@ -367,6 +368,18 @@ static int klog_enqueue(uint8_t level, const char *buf, uint64_t len) {
 
         flags = klog_irqsave();
         spin_lock(&klog_ring_lock);
+        if (klog_count) {
+            it = &klog_ring[klog_tail ? klog_tail - 1 : klog_capacity - 1];
+            if (it->level == level && it->len + ring_len < KLOG_ITEM_DATA) {
+                memcpy(it->msg + it->len, buf + offset, ring_len);
+                it->len += (uint16_t)ring_len;
+                it->msg[it->len] = '\0';
+                spin_unlock(&klog_ring_lock);
+                klog_irqrestore(flags);
+                offset += ring_len;
+                continue;
+            }
+        }
         if (!klog_ring || klog_count >= klog_capacity) {
             if (klog_capacity <= UINT64_MAX / 2 &&
                 klog_capacity <= SIZE_MAX / sizeof(klog_item_t) / 2) {
@@ -621,15 +634,19 @@ int klog_enqueue_raw(const char *buf, size_t len) {
     return result;
 }
 
+bool klog_console_pending(void) {
+    return klog_count != 0 && console_is_initialized();
+}
+
 int klog_drain_console0(uint64_t max_items) {
     kproc_t *kp;
     kproc_t *prev;
     uint64_t drained;
     klog_item_t it;
     int suppress;
+    int rendered;
 
-    if (max_items == 0) return 0;
-    if (!console_is_initialized()) return 0;
+    if (!max_items || !klog_console_pending()) return 0;
 
     suppress = console_alt_screen_active(0);
 
@@ -637,13 +654,18 @@ int klog_drain_console0(uint64_t max_items) {
     prev = current_kproc;
     if (kp) current_kproc = kp;
 
+    rendered = 0;
     drained = 0;
     while (drained < max_items && klog_dequeue(&it) == 0) {
         if (!suppress && syslog_console_enabled && (it.level & KLOG_CONSOLE) &&
-            ((it.level & (uint8_t)~KLOG_CONSOLE) <= (uint8_t)syslog_console_loglevel))
-            console_write_to_fb_only(0, it.msg, (size_t)it.len);
+            ((it.level & (uint8_t)~KLOG_CONSOLE) <= (uint8_t)syslog_console_loglevel)) {
+            console_write_to_fb_buffered(0, it.msg, (size_t)it.len);
+            if (!rendered) fb_flush();
+            rendered++;
+        }
         drained++;
     }
+    if (rendered > 1) fb_flush();
 
     current_kproc = prev;
     return (int)drained;
@@ -1129,20 +1151,7 @@ void KERNEL_INIT kprint_enable(void) {
 }
 
 void KERNEL_INIT kprint_flush(void) {
-    klog_item_t kit;
-    uint64_t total;
-    uint64_t retries;
-
-    retries = 0;
-    do {
-        total = 0;
-        while (klog_dequeue(&kit) == 0) {
-            if (kit.level & KLOG_CONSOLE)
-                kprint_write(0, kit.msg, (size_t)kit.len);
-            total++;
-        }
-        retries++;
-    } while (total > 0 && retries < 1024);
+    klog_drain_console0(klog_count);
 }
 
 void kprint_serial_async(const char *buf, size_t len) {

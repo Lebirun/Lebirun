@@ -523,6 +523,19 @@ static void fb_clear_region(uint64_t start_y, uint64_t end_y) {
 #define FB_INIT_SECTION KERNEL_INIT
 #endif
 
+void FB_INIT_SECTION fb_detect_vram(void) {
+    uint64_t vram;
+
+    vram = original_fb_size;
+#if CONFIG_DRIVER_VGA
+    if (original_fb_size) {
+        if (bga_is_available()) vram = bga_get_vram_bytes();
+        else if (vga_is_cirrus()) vram = vga_get_vram_bytes();
+    }
+#endif
+    fb_vram_bytes = vram > original_fb_size ? vram : original_fb_size;
+}
+
 int FB_INIT_SECTION fb_init(uint64_t addr, uint64_t width, uint64_t height,
                             uint64_t pitch, uint8_t bpp, uint8_t type) {
     uint64_t fb_phys;
@@ -599,18 +612,7 @@ int FB_INIT_SECTION fb_init(uint64_t addr, uint64_t width, uint64_t height,
     original_fb_height = height;
     original_fb_pitch = pitch;
     original_fb_size = fb_size;
-    fb_vram_bytes = original_fb_size;
-#if CONFIG_DRIVER_VGA
-    if (bga_is_available()) {
-        uint64_t vram;
-        vram = bga_get_vram_bytes();
-        if (vram > fb_vram_bytes) fb_vram_bytes = vram;
-    } else if (vga_is_cirrus()) {
-        uint64_t vram;
-        vram = vga_get_vram_bytes();
-        if (vram > fb_vram_bytes) fb_vram_bytes = vram;
-    }
-#endif
+    if (console_is_initialized()) fb_detect_vram();
     hw_height = height;
     hw_pitch = pitch;
     bytes_per_pixel = (uint64_t)(bpp / 8u);
@@ -618,15 +620,11 @@ int FB_INIT_SECTION fb_init(uint64_t addr, uint64_t width, uint64_t height,
     
     is_tty_mode = (type == 0);
     
-    if (!screen_buffer) {
+    if (!console_is_initialized() || screen_buffer)
         fb_grow_screen_buffer(fb.rows, fb.cols);
-    } else if (fb.rows > screen_buffer_rows || fb.cols > screen_buffer_cols) {
-        fb_grow_screen_buffer(fb.rows, fb.cols);
-    }
 
-    fb_clear();
-    
     fb_graphical = 1;
+    fb_clear();
     return 0;
 }
 
@@ -1170,7 +1168,7 @@ void fb_write_string(const char *str) {
     }
 }
 
-void fb_update_cursor(void) {
+void fb_update_cursor_buffered(void) {
     char cell_char;
     uint8_t cell_attr;
     uint8_t fg_index;
@@ -1224,13 +1222,19 @@ void fb_update_cursor(void) {
         cursor_prev_y = fb.cursor_y;
         cursor_drawn = 1;
     }
+}
+
+void fb_update_cursor(void) {
+    fb_update_cursor_buffered();
     fb_flush();
 }
 
 extern void console_tick_redraw(void);
 
 static uint64_t last_cursor_tick;
+#if CONFIG_DRIVER_VIRTIO_VGA || CONFIG_DRIVER_VIRTIO_GPU_PCI
 static uint64_t last_flush_tick;
+#endif
 
 uint64_t fb_next_tick(void) {
     uint64_t next;
@@ -1259,16 +1263,15 @@ void fb_tick(void) {
         fb_update_cursor();
     }
     console_tick_redraw();
+#if CONFIG_DRIVER_VIRTIO_VGA || CONFIG_DRIVER_VIRTIO_GPU_PCI
+    if (!virtio_gpu_dirty()) return;
     interval = pit_ms_to_ticks(16);
     if (!interval) interval = 1;
     if (now - last_flush_tick >= interval) {
         last_flush_tick = now;
-#if CONFIG_DRIVER_VIRTIO_VGA || CONFIG_DRIVER_VIRTIO_GPU_PCI
         virtio_gpu_flush();
-#else
-        fb_flush();
-#endif
     }
+#endif
 }
 
 framebuffer_t *fb_get(void) {

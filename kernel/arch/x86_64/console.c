@@ -887,7 +887,7 @@ static void console_fast_redraw_locked(int console_num) {
     console_apply_colors(con, fb);
     fb->cursor_x = con->cursor_x;
     fb->cursor_y = con->cursor_y;
-    fb_update_cursor();
+    fb_update_cursor_buffered();
 }
 
 static inline uint64_t console_irqsave(void) {
@@ -1788,7 +1788,7 @@ int console_get_current(void) {
 }
 
 static int64_t console_write_internal(int console_num, const char *data,
-                                      size_t size, int skip_serial_async,
+                                      size_t size, int buffered_fb_only,
                                       char *user_buffer);
 
 void console_putchar(char c) {
@@ -2385,8 +2385,13 @@ void console_write_to(int console_num, const char *data, size_t size) {
     console_write_internal(console_num, data, size, 0, NULL);
 }
 
-void console_write_to_fb_only(int console_num, const char *data, size_t size) {
+void console_write_to_fb_buffered(int console_num, const char *data, size_t size) {
     console_write_internal(console_num, data, size, 1, NULL);
+}
+
+void console_write_to_fb_only(int console_num, const char *data, size_t size) {
+    console_write_to_fb_buffered(console_num, data, size);
+    fb_flush();
 }
 
 int console_write_from_user(int console_num, const char *data, size_t size) {
@@ -2431,7 +2436,7 @@ static int console_scroll_batch(console_t *con, framebuffer_t *fb,
 }
 
 static int64_t console_write_internal(int console_num, const char *data,
-                                      size_t size, int skip_serial_async,
+                                      size_t size, int buffered_fb_only,
                                       char *user_buffer) {
     int target_console;
     size_t i;
@@ -2476,7 +2481,7 @@ static int64_t console_write_internal(int console_num, const char *data,
 
     con = &consoles[target_console];
 
-    mirror_serial = console_num == 0 && !skip_serial_async;
+    mirror_serial = console_num == 0 && !buffered_fb_only;
     if (mirror_serial && !user_buffer) {
         if (kprint_is_ready()) {
             kprint_serial_async(data, size);
@@ -2773,17 +2778,19 @@ static int64_t console_write_internal(int console_num, const char *data,
         flags = console_irqsave();
         spin_lock(&console_lock);
         console_batch--;
+        is_active = 0;
         if (console_initialized && (console_batch == 0 || (user_buffer && batch_fb_skip))) {
             fb = fb_get();
             if (fb && (fb->font || fb->rows > 0) && !console_switch_in_progress &&
                 !consoles[current_console].graphics_mode &&
                 (batch_fb_skip || target_console == current_console)) {
+                is_active = 1;
                 if (batch_fb_skip) {
                     console_fast_redraw_locked(current_console);
                 } else {
                     fb->cursor_x = consoles[current_console].cursor_x;
                     fb->cursor_y = consoles[current_console].cursor_y;
-                    fb_update_cursor();
+                    fb_update_cursor_buffered();
                 }
             }
             batch_fb_skip = 0;
@@ -2791,7 +2798,7 @@ static int64_t console_write_internal(int console_num, const char *data,
         }
         spin_unlock(&console_lock);
         console_irqrestore(flags);
-        if (!user_buffer) fb_flush();
+        if (!buffered_fb_only && (is_active || !user_buffer)) fb_flush();
     }
     if (__atomic_load_n(&pending_console_switch, __ATOMIC_ACQUIRE) >= 0 &&
         console_interrupts_enabled()) {

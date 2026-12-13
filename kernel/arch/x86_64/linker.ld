@@ -62,6 +62,7 @@ SECTIONS
         AT(ADDR(.init.optional.bss) - KERNEL_VMA) {
         _kernel_init_optional_start = .;
         KEEP(*(.init.optional.bss .init.optional.bss.*))
+        _boot_console_start = .;
         . = ALIGN(4K);
         _kernel_init_optional_end = .;
     } :init_data

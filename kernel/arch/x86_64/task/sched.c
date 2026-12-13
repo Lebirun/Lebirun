@@ -699,6 +699,7 @@ static void task_rq_scan_locked(task_pick_t *pick, task_t *start,
     registers_t *frame;
     task_t *t;
     int rank;
+    uint64_t vruntime;
 
     for (t = start; t; t = t->next == start ? NULL : t->next) {
         if (t->state != TASK_READY || t == prev || t->resources_released)
@@ -709,14 +710,15 @@ static void task_rq_scan_locked(task_pick_t *pick, task_t *start,
             (!cpu->bsp && t->id == 0 && !t->is_user))
             continue;
         rank = task_scheduler_rank(t);
+        vruntime = t == bootstrap_task && klog_console_pending() ? 0 : t->vruntime;
         if ((!pick->task || rank > pick->rank ||
              (rank == pick->rank && t->sched_policy == TASK_SCHED_OTHER &&
-              t->vruntime < pick->vruntime)) &&
+              vruntime < pick->vruntime)) &&
             task_irq_return_frame(t, &frame)) {
             pick->task = t;
             pick->frame = frame;
             pick->rank = rank;
-            pick->vruntime = t->vruntime;
+            pick->vruntime = vruntime;
             if (rank == 200) return;
         }
     }

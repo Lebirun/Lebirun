@@ -20,7 +20,9 @@ static uint16_t* const VGA_MEMORY = (uint16_t*) (0xB8000 + KERNEL_VMA);
 static size_t terminal_row;
 static size_t terminal_column;
 static uint8_t terminal_color;
-static uint16_t* terminal_buffer;
+extern char _boot_console_start[];
+extern char _kernel_init_optional_end[];
+static size_t boot_console_size;
 static bool use_framebuffer = false;
 static psf_font_t loaded_font;
 
@@ -54,10 +56,10 @@ void KERNEL_EARLY_INIT terminal_initialize(void) {
 	terminal_row = 0;
 	terminal_column = 0;
 	terminal_color = vga_entry_color(VGA_COLOR_LIGHT_GREY, VGA_COLOR_BLACK);
-	terminal_buffer = VGA_MEMORY;
+	boot_console_size = 0;
 	blank = vga_entry(' ', terminal_color);
 	for (index = 0; index < VGA_WIDTH * VGA_HEIGHT; index++)
-		terminal_buffer[index] = blank;
+		VGA_MEMORY[index] = blank;
 	terminal_updatecursor();
 }
 
@@ -76,7 +78,7 @@ void terminal_putentryat(unsigned char c, uint8_t color, size_t x, size_t y) {
 	size_t index;
 
 	index = y * VGA_WIDTH + x;
-	terminal_buffer[index] = vga_entry(c, color);
+	VGA_MEMORY[index] = vga_entry(c, color);
 }
 void terminal_scroll(void) {
     size_t bytes;
@@ -88,68 +90,72 @@ void terminal_scroll(void) {
         return;
     }
 	bytes = VGA_WIDTH * (VGA_HEIGHT - 1) * sizeof(uint16_t);
-	memmove(terminal_buffer, terminal_buffer + VGA_WIDTH, bytes);
+	memmove(VGA_MEMORY, VGA_MEMORY + VGA_WIDTH, bytes);
 	last_row = VGA_HEIGHT - 1;
 	for (x = 0; x < VGA_WIDTH; x++) {
 		terminal_putentryat(' ', terminal_color, x, last_row);
 	}
 }
 
-void terminal_putchar(char c) {
-    unsigned char uc;
+void KERNEL_EARLY_INIT terminal_replay_boot_log(void) {
+    size_t size;
 
-    if (console_is_initialized()) {
-        console_putchar_to(0, c);
-        return;
-    }
-
-    if (use_framebuffer) {
-        fb_write_char(c);
-        serial_putchar(c);
-        return;
-    }
-
-    uc = (unsigned char)c;
-
-    if (c == '\n') {
-        terminal_column = 0;
-        if (++terminal_row == VGA_HEIGHT) {
-            terminal_scroll();
-            terminal_row = VGA_HEIGHT - 1;
-        }
-        terminal_updatecursor();
-        serial_putchar(c);
-        return;
-    }
-
-    if (c == '\b') {
-        if (terminal_column > 0) terminal_column--;
-        terminal_updatecursor();
-        serial_putchar(c);
-        return;
-    }
-
-    terminal_putentryat(uc, terminal_color, terminal_column, terminal_row);
-    if (++terminal_column == VGA_WIDTH) {
-        terminal_column = 0;
-        if (++terminal_row == VGA_HEIGHT) {
-            terminal_scroll();
-            terminal_row = VGA_HEIGHT - 1;
-        }
-    }
-    terminal_updatecursor();
-    serial_putchar(c);
+    size = boot_console_size;
+    boot_console_size = SIZE_MAX;
+    if (size && size != SIZE_MAX && console_is_initialized())
+        console_write_to_fb_only(0, _boot_console_start, size);
 }
 
-void terminal_write(const char* data, size_t size) {
-	size_t i;
+void terminal_putchar(char c) {
+    terminal_write(&c, 1);
+}
 
-	if (console_is_initialized()) {
-		console_write_to(0, data, size);
-		return;
-	}
-	for (i = 0; i < size; i++)
-		terminal_putchar(data[i]);
+void terminal_write(const char *data, size_t size) {
+    size_t i;
+    size_t capacity;
+    size_t drop;
+    unsigned char c;
+
+    if (!size) return;
+    if (console_is_initialized()) {
+        console_write_to(0, data, size);
+        return;
+    }
+
+    capacity = (uintptr_t)_kernel_init_optional_end - (uintptr_t)_boot_console_start;
+    if (boot_console_size != SIZE_MAX && size <= capacity) {
+        if (boot_console_size > capacity - size) {
+            drop = boot_console_size - (capacity - size);
+            while (drop < boot_console_size && _boot_console_start[drop - 1] != '\n')
+                drop++;
+            boot_console_size -= drop;
+            memmove(_boot_console_start, _boot_console_start + drop, boot_console_size);
+        }
+        memcpy(_boot_console_start + boot_console_size, data, size);
+        boot_console_size += size;
+    }
+    for (i = 0; i < size; i++) {
+        c = (unsigned char)data[i];
+        if (use_framebuffer) {
+            fb_write_char((char)c);
+            continue;
+        }
+        if (c == '\b') {
+            if (terminal_column) terminal_column--;
+            continue;
+        }
+        if (c != '\n') {
+            terminal_putentryat(c, terminal_color, terminal_column, terminal_row);
+            if (++terminal_column < VGA_WIDTH) continue;
+        }
+        terminal_column = 0;
+        if (++terminal_row == VGA_HEIGHT) {
+            terminal_scroll();
+            terminal_row = VGA_HEIGHT - 1;
+        }
+    }
+    if (!use_framebuffer) terminal_updatecursor();
+    serial_write_direct(data, size);
 }
 
 void terminal_writestring(const char* data) {

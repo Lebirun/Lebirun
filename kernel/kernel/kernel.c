@@ -220,12 +220,6 @@ static void __attribute__((noinline, no_stack_protector)) KERNEL_INIT kernel_boo
     uint32_t mb2_total_size;
     uint64_t mb_end_page;
     uint64_t pg;
-    extern uint8_t unifont_glyphs_start[] __attribute__((weak));
-    extern uint8_t unifont_glyphs_end[] __attribute__((weak));
-    uintptr_t u_start;
-    uintptr_t u_end;
-    size_t unifont_size;
-    int font_loaded;
     extern int early_fb_valid;
     extern uint64_t early_fb_addr;
     extern uint32_t early_fb_width;
@@ -306,6 +300,10 @@ static void __attribute__((noinline, no_stack_protector)) KERNEL_INIT kernel_boo
         console_reinit();
     }
 
+    fb_reclaim_unused();
+    terminal_replay_boot_log();
+    fb_detect_vram();
+
 #if CONFIG_DRIVER_VIRTIO_VGA || CONFIG_DRIVER_VIRTIO_GPU_PCI
     if (!cmdline_get_text_mode()) {
         if (early_fb_valid &&
@@ -316,21 +314,6 @@ static void __attribute__((noinline, no_stack_protector)) KERNEL_INIT kernel_boo
                             cmdline_get_screen_height());
     }
 #endif
-
-    u_start = (uintptr_t)unifont_glyphs_start;
-    u_end = (uintptr_t)unifont_glyphs_end;
-    unifont_size = 0;
-    font_loaded = 0;
-    if (u_end > u_start) unifont_size = (size_t)(u_end - u_start);
-    if (!cmdline_get_text_mode() && fb_get()->addr && unifont_size > 0) {
-        font_loaded = terminal_load_embedded_font(unifont_glyphs_start,
-                                                  unifont_size) == 0;
-        if (font_loaded) {
-#if CONFIG_DRIVER_VIRTIO_VGA || CONFIG_DRIVER_VIRTIO_GPU_PCI
-            if (virtio_gpu_is_available()) virtio_gpu_flush();
-#endif
-        }
-    }
 
     kernel_reclaim_early_init_memory();
 
@@ -710,7 +693,6 @@ static void __attribute__((noinline, no_stack_protector)) KERNEL_INIT kernel_boo
     }
     kprint_flush();
     console_reclaim_unused();
-    fb_reclaim_unused();
     klog_reclaim_unused();
     kstack_reclaim_unused();
     {
@@ -764,6 +746,10 @@ static void kernel_idle_loop(void) {
         task_deferred_work();
         console_process_pending();
         asm volatile ("cli");
+        if (klog_console_pending()) {
+            asm volatile ("sti");
+            continue;
+        }
         smp_tick_idle();
         smp_cpu_idle();
     }

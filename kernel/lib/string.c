@@ -7,8 +7,7 @@
 #include <lebirun/vring.h>
 #include <lebirun/console.h>
 #include <lebirun/pit.h>
-
-extern void terminal_putchar(char c);
+#include <lebirun/tty.h>
 
 typedef uint64_t __attribute__((may_alias, aligned(1))) string_word_t;
 
@@ -181,16 +180,11 @@ char* strrchr(const char* s, int c) {
 }
 
 static void kprint(const char* data, size_t length) {
-	size_t i;
-
 	if (!data || length == 0) return;
-	if (console_is_initialized() && kprint_is_ready()) {
+	if (console_is_initialized() && kprint_is_ready())
 		kprint_write(0, data, length);
-		return;
-	}
-	for (i = 0; i < length; i++) {
-		terminal_putchar(data[i]);
-	}
+	else
+		terminal_write(data, length);
 }
 
 static void reverse(char* str, size_t len) {

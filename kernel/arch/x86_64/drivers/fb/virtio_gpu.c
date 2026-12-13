@@ -580,6 +580,8 @@ int KERNEL_INIT virtio_gpu_init(uint64_t preferred_width,
     uint32_t height;
     uint32_t features;
     uint32_t command;
+    uint64_t old_cols;
+    framebuffer_t *fb;
 
     if (gpu.active) return 0;
     memset(&gpu, 0, sizeof(gpu));
@@ -624,9 +626,15 @@ int KERNEL_INIT virtio_gpu_init(uint64_t preferred_width,
     if (!width || !height) return release_failed_device();
     if (create_scanout(width, height, 1) < 0) return release_failed_device();
     gpu.active = 1;
+    fb = fb_get();
+    old_cols = fb->cols;
     terminal_init_fb(gpu.framebuffer_phys, width, height,
                      (uint64_t)width * 4, 32, 1);
-    if (console_is_initialized()) console_force_redraw();
+    if (console_is_initialized()) {
+        if (old_cols != fb->cols) console_rewrap_all(old_cols, fb->cols, fb->rows);
+        console_clamp_cursors(fb->cols, fb->rows);
+        console_force_redraw();
+    }
     virtio_gpu_flush();
     command = pci_read32(gpu.bus, gpu.slot, gpu.function, 0x04);
     KERNEL_INIT_LOG("Virtio GPU: PCI %u:%u.%u, %ux%u, command=0x%04X\n",

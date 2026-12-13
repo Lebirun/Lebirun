@@ -114,6 +114,7 @@ int klog_enqueue_raw(const char *buf, size_t len);
 void klog_persist_enable(void);
 int klog_early_storage_reclaimable(void);
 void klog_reclaim_unused(void);
+bool klog_console_pending(void);
 int klog_drain_console0(uint64_t max_items);
 int klog_snapshot(char *buf, int bufsz);
 int klog_snapshot_range(char *buf, int offset, int count);
