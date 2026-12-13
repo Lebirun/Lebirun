@@ -354,7 +354,6 @@ extern void socket_poll_sequence_entry(const task_fd_t *entry, uint64_t *input,
 static int event_descriptor_poll_entry(int fd, const task_fd_t *descriptor,
                                        uint64_t *deadline);
 extern uint64_t socket_poll_key(int fd);
-extern int is_socket_fd(int fd);
 
 static int sys_epoll_create1(int flags) {
     task_fd_t *entry;
@@ -590,8 +589,9 @@ out:
 uint64_t epoll_target_key(int fd) {
     task_fd_t *descriptor;
 
-    if (is_socket_fd(fd)) return socket_poll_key(fd);
     descriptor = task_fd_get(current_task, fd);
+    if (descriptor && descriptor->type == FD_TYPE_SOCKET)
+        return socket_poll_key(fd);
     if (descriptor && FD_TYPE_IS_PIPE(descriptor->type))
         return (uint64_t)(uintptr_t)descriptor->private_data;
     if (descriptor && FD_TYPE_IS_PTY(descriptor->type))
@@ -666,14 +666,9 @@ static uint32_t epoll_watch_events(epoll_fd_entry_t *watch, int fd,
     int events;
 
     wanted = watch->events;
-    if (descriptor && descriptor->type == FD_TYPE_SOCKET)
-        events = socket_poll_events_entry(descriptor);
-    else {
-        events = event_descriptor_poll_entry(fd, descriptor, wanted & EPOLLIN ? deadline : NULL);
-        if (events < 0)
-            events = descriptor ? EPOLLIN | EPOLLOUT :
-                                                   EPOLLERR | EPOLLHUP;
-    }
+    events = event_descriptor_poll_entry(fd, descriptor, wanted & EPOLLIN ? deadline : NULL);
+    if (events < 0)
+        events = descriptor ? EPOLLIN | EPOLLOUT : EPOLLERR | EPOLLHUP;
     *ready = (uint32_t)events & (wanted | EPOLLERR | EPOLLHUP);
     if (!(wanted & EPOLLET)) return *ready;
     epoll_poll_sequence(fd, descriptor, input, output);
@@ -752,6 +747,7 @@ static int sys_epoll_wait(int epfd, const char *events_ptr, int maxevents) {
     uint64_t wait_ticks;
     uint64_t timer_deadline;
     uint64_t *keys;
+    uint64_t single_key;
     int key_count;
     uint64_t input_sequence;
     uint64_t output_sequence;
@@ -838,18 +834,23 @@ static int sys_epoll_wait(int epfd, const char *events_ptr, int maxevents) {
         }
         if (removed) epoll_compact_watches(ep, 0, -1);
         keys = NULL;
+        single_key = 0;
         key_count = 0;
         if (!count && timeout != 0) {
             for (i = 0; i < ep->fd_count; i++) {
                 if (!ep->fds[i].active) continue;
-                if (epoll_watch_fd(&ep->fds[i]) < 0 ||
-                    !epoll_target_key(ep->fds[i].poll_fd)) {
+                fd = epoll_watch_fd(&ep->fds[i]);
+                single_key = fd < 0 ? 0 : epoll_target_key(fd);
+                if (!single_key) {
                     key_count = 0;
                     break;
                 }
                 key_count++;
             }
-            if (key_count) keys = kmalloc((size_t)key_count * sizeof(*keys));
+            if (key_count > 1) {
+                keys = kmalloc((size_t)key_count * sizeof(*keys));
+                single_key = 0;
+            }
             key_count = 0;
             if (keys) {
                 for (i = 0; i < ep->fd_count; i++) {
@@ -905,8 +906,10 @@ static int sys_epoll_wait(int epfd, const char *events_ptr, int maxevents) {
             wait_ticks = timeout_ticks - elapsed_ticks;
         }
         wait_ticks = event_descriptor_wait_timeout(wait_ticks, timer_deadline);
-        descriptor_ready_wait_owned_keys(ready_generation, wait_ticks, keys,
-                                   key_count);
+        if (single_key)
+            descriptor_ready_wait_key(ready_generation, wait_ticks, single_key);
+        else
+            descriptor_ready_wait_owned_keys(ready_generation, wait_ticks, keys, key_count);
     }
 }
 
@@ -1396,6 +1399,8 @@ static int event_descriptor_poll_entry(int fd, const task_fd_t *descriptor,
     uint64_t pipe_flags;
     event_descriptor_t *event;
 
+    if (descriptor && descriptor->type == FD_TYPE_SOCKET)
+        return socket_poll_events_entry(descriptor);
     if (descriptor && FD_TYPE_IS_PIPE(descriptor->type)) {
         pipe = descriptor->private_data;
         if (!pipe) return EPOLLERR;

@@ -1,4 +1,5 @@
 #include <lebirun/pty.h>
+#include <lebirun/ring_copy.h>
 #include <lebirun/pit.h>
 #include <lebirun/tty.h>
 #include <lebirun/task.h>
@@ -101,8 +102,6 @@ static int pty_reserve_buffer(uint8_t **buffer, size_t *capacity,
     uint64_t required;
     size_t new_capacity;
     uint8_t *new_buffer;
-    size_t start;
-    size_t first;
 
     used = *tail - *head;
     if (used > SIZE_MAX || additional > SIZE_MAX - (size_t)used) return -12;
@@ -117,13 +116,7 @@ static int pty_reserve_buffer(uint8_t **buffer, size_t *capacity,
         new_buffer = (uint8_t *)kmalloc(new_capacity);
     }
     if (!new_buffer) return -12;
-    if (used) {
-        start = *head % *capacity;
-        first = *capacity - start;
-        if (first > used) first = used;
-        memcpy(new_buffer, *buffer + start, first);
-        if (used > first) memcpy(new_buffer + first, *buffer, used - first);
-    }
+    ring_copy_out(new_buffer, *buffer, *capacity, *head, used);
     kfree(*buffer);
     *buffer = new_buffer;
     *capacity = new_capacity;
@@ -479,14 +472,17 @@ static int pty_cc_matches(pty_t *pty, int index, uint8_t c) {
 static size_t pty_slave_readable(pty_t *pty, int *end_of_file) {
     size_t available;
     size_t i;
+    size_t slot;
     uint8_t c;
 
     if (end_of_file) *end_of_file = 0;
     available = buf_used(pty->master_head, pty->master_tail);
     if (pty->termios.c_lflag & ICANON) {
+        if (!available) return 0;
+        slot = pty->master_head % pty->master_capacity;
         for (i = 0; i < available; i++) {
-            c = pty->master_buf[
-                (pty->master_head + i) % pty->master_capacity];
+            c = pty->master_buf[slot];
+            if (++slot == pty->master_capacity) slot = 0;
             if (pty_cc_matches(pty, VEOF, c)) {
                 if (end_of_file) *end_of_file = 1;
                 return i;
@@ -566,9 +562,7 @@ static int pty_erase_input(pty_t *pty) {
 ssize_t pty_master_read(int fd, void *buf, size_t count) {
     size_t available;
     size_t to_read;
-    uint8_t *dst;
     uint8_t *released;
-    size_t i;
     pty_t *pty;
     int closed;
 
@@ -587,12 +581,8 @@ ssize_t pty_master_read(int fd, void *buf, size_t count) {
     }
     
     to_read = (count < available) ? count : available;
-    dst = (uint8_t *)buf;
-    
-    for (i = 0; i < to_read; i++) {
-        dst[i] = pty->slave_buf[pty->slave_head % pty->slave_capacity];
-        pty->slave_head++;
-    }
+    ring_copy_out(buf, pty->slave_buf, pty->slave_capacity, pty->slave_head, to_read);
+    pty->slave_head += to_read;
     released = pty_detach_empty_buffer(&pty->slave_buf,
                                        &pty->slave_capacity,
                                        &pty->slave_head,
@@ -702,12 +692,6 @@ ssize_t pty_master_write(int fd, const void *buf, size_t count) {
 
 ssize_t pty_slave_read(int fd, void *buf, size_t count, pty_read_wait_t *wait) {
     size_t available;
-    uint8_t *dst;
-    size_t read_count;
-    int found_line;
-    size_t line_end;
-    size_t i;
-    uint8_t c;
     size_t to_read;
     pty_t *pty;
     uint8_t *released;
@@ -733,45 +717,15 @@ ssize_t pty_slave_read(int fd, void *buf, size_t count, pty_read_wait_t *wait) {
         mutex_unlock(&pty_lock);
         return 0;
     }
-    available = buf_used(pty->master_head, pty->master_tail);
-
-    dst = (uint8_t *)buf;
-    read_count = 0;
-
+    eof_delimiter = 0;
     if (pty->termios.c_lflag & ICANON) {
-        found_line = 0;
-        line_end = 0;
-        eof_delimiter = 0;
-
-        for (i = 0; i < available; i++) {
-            c = pty->master_buf[(pty->master_head + i) % pty->master_capacity];
-            if (pty_cc_matches(pty, VEOF, c)) {
-                found_line = 1;
-                line_end = i;
-                eof_delimiter = 1;
-                break;
-            }
-            if (c == '\n' || pty_cc_matches(pty, VEOL, c)) {
-                found_line = 1;
-                line_end = i + 1;
-                break;
-            }
-        }
-
-        if (!found_line) {
+        available = pty_slave_readable(pty, &eof_delimiter);
+        if (!available && !eof_delimiter) {
             mutex_unlock(&pty_lock);
             return -11;
         }
-
-        to_read = (count < line_end) ? count : line_end;
-        for (i = 0; i < to_read; i++) {
-            dst[i] = pty->master_buf[pty->master_head % pty->master_capacity];
-            pty->master_head++;
-        }
-        if (eof_delimiter && to_read == line_end)
-            pty->master_head++;
-        read_count = to_read;
     } else {
+        available = buf_used(pty->master_head, pty->master_tail);
         vmin = pty->termios.c_cc[VMIN];
         vtime = pty->termios.c_cc[VTIME];
         required = vmin;
@@ -800,14 +754,11 @@ ssize_t pty_slave_read(int fd, void *buf, size_t count, pty_read_wait_t *wait) {
             mutex_unlock(&pty_lock);
             return !required && (wait || !vtime) ? 0 : -11;
         }
-
-        to_read = (count < available) ? count : available;
-        for (i = 0; i < to_read; i++) {
-            dst[i] = pty->master_buf[pty->master_head % pty->master_capacity];
-            pty->master_head++;
-        }
-        read_count = to_read;
     }
+    to_read = (count < available) ? count : available;
+    ring_copy_out(buf, pty->master_buf, pty->master_capacity, pty->master_head, to_read);
+    pty->master_head += to_read;
+    if (eof_delimiter && to_read == available) pty->master_head++;
     released = pty_detach_empty_buffer(&pty->master_buf,
                                        &pty->master_capacity,
                                        &pty->master_head,
@@ -816,13 +767,14 @@ ssize_t pty_slave_read(int fd, void *buf, size_t count, pty_read_wait_t *wait) {
     mutex_unlock(&pty_lock);
     kfree(released);
     descriptor_ready_notify_key(PTY_KEY(fd - pty_base_slave));
-    return read_count;
+    return to_read;
 }
 
 ssize_t pty_slave_write(int fd, const void *buf, size_t count) {
     size_t consumed;
     size_t output_size;
-    size_t character_size;
+    size_t slot;
+    size_t span;
     const uint8_t *src;
     size_t i;
     uint8_t c;
@@ -839,27 +791,39 @@ ssize_t pty_slave_write(int fd, const void *buf, size_t count) {
         return -32;
     }
     
-    consumed = 0;
-    output_size = 0;
-    src = (const uint8_t *)buf;
-
-    for (i = 0; i < count; i++) {
-        c = src[i];
-        character_size = (pty->termios.c_oflag & OPOST) &&
-                         c == '\n' && (pty->termios.c_oflag & ONLCR) ? 2 : 1;
-        if (character_size > SIZE_MAX - output_size) break;
-        output_size += character_size;
-        consumed++;
+    consumed = count;
+    if (!count) goto done;
+    src = buf;
+    output_size = count;
+    if ((pty->termios.c_oflag & OPOST) && (pty->termios.c_oflag & ONLCR)) {
+        output_size = 0;
+        for (consumed = 0; consumed < count; consumed++) {
+            span = src[consumed] == '\n' ? 2 : 1;
+            if (span > SIZE_MAX - output_size) break;
+            output_size += span;
+        }
     }
-    if (output_size > 0 && pty_ensure_slave_buf(pty, output_size) < 0) {
+    if (pty_ensure_slave_buf(pty, output_size) < 0) {
         mutex_unlock(&pty_lock);
         return -12;
     }
-    for (i = 0; i < consumed; i++) {
-        c = src[i];
-        pty_append_slave_output(pty, c);
+    if (output_size == consumed) {
+        ring_copy_in(pty->slave_buf, pty->slave_capacity, pty->slave_tail, src, consumed);
+    } else {
+        slot = pty->slave_tail % pty->slave_capacity;
+        for (i = 0; i < consumed; i++) {
+            c = src[i];
+            if (c == '\n') {
+                pty->slave_buf[slot] = '\r';
+                if (++slot == pty->slave_capacity) slot = 0;
+            }
+            pty->slave_buf[slot] = c;
+            if (++slot == pty->slave_capacity) slot = 0;
+        }
     }
-
+    pty->slave_tail += output_size;
+    pty->slave_sequence += output_size;
+done:
     mutex_unlock(&pty_lock);
     descriptor_ready_notify_key(PTY_KEY(fd - pty_base_slave));
     return consumed;

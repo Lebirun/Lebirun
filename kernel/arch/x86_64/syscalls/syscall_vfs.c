@@ -141,9 +141,8 @@ static char *resolve_cwd_path_alloc(const char *pathname) {
     char *path;
     char *input;
 
-    input = copy_string_from_user_alloc(pathname);
+    input = copy_string_from_user_alloc_len(pathname, &path_len);
     if (!input) return NULL;
-    path_len = strlen(input);
     if (input[0] == '/') return input;
     cwd = current_task && current_task->cwd && current_task->cwd[0] ?
           current_task->cwd : "/";
@@ -204,8 +203,8 @@ int ramfs_err_to_errno(int r) {
     return r < -11 ? r : -EIO;
 }
 
-int syscall_vfs_open_resolved(char *path, int flags, int mode) {    uint64_t create_mode;
-    char *split_path;
+int syscall_vfs_open_resolved(char *path, int flags, int mode) {
+    uint64_t create_mode;
     char *parent_path;
     char *filename;
     int fd;
@@ -248,42 +247,32 @@ int syscall_vfs_open_resolved(char *path, int flags, int mode) {    uint64_t cre
         create_mode &= ~current_task->creation_mask;
         if (flags & VFS_O_EXCL) create_mode |= VFS_CREATE_EXCL;
 
-        split_path = (char *)kmalloc(strlen(path) + 1);
-        if (!split_path) {
-            kfree(path);
-            return -ENOMEM;
-        }
-        strcpy(split_path, path);
-        ret = split_parent_child_inplace(split_path, &parent_path, &filename);
+        ret = split_parent_child_inplace(path, &parent_path, &filename);
         if (ret < 0) {
-            kfree(split_path);
             kfree(path);
             return ret;
         }
 
         parent = vfs_namei(parent_path);
         if (!parent) {
-            kfree(split_path);
             kfree(path);
             return -ENOENT;
         }
         if (vfs_get_mount_flags_for_node(parent) & VFS_MS_RDONLY) {
             vfs_release(parent);
-            kfree(split_path);
             kfree(path);
             return -EROFS;
         }
         perm_ret = vfs_check_perm(parent, VFS_PERM_WRITE | VFS_PERM_EXEC);
         if (perm_ret < 0) {
             vfs_release(parent);
-            kfree(split_path);
             kfree(path);
             return perm_ret;
         }
 
         ret = vfs_create(parent, filename, create_mode);
         vfs_release(parent);
-        kfree(split_path);
+        if (parent_path == path) filename[-1] = '/';
         if (ret == 0) {
             node = vfs_namei(path);
             created = 1;

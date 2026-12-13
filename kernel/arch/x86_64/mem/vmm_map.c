@@ -741,17 +741,17 @@ int vmm_map_page_in_pml4(uint64_t pml4_phys, uint64_t virt_addr, uint64_t phys_a
     return 0;
 }
 
-void vmm_map_range_in_pml4(uint64_t pd_phys, uint64_t virt_addr, uint64_t size, uint64_t flags) {
+uint64_t vmm_map_range_in_pml4(uint64_t pd_phys, uint64_t virt_addr, uint64_t size, uint64_t flags) {
     uint64_t start;
     uint64_t end;
     uint64_t v;
     uint64_t mapped;
     uint64_t phys_page;
 
-    if (size == 0) return;
-    if (size > UINT64_MAX - virt_addr) return;
+    if (size == 0) return 0;
+    if (size > UINT64_MAX - virt_addr) return 0;
     mapped = virt_addr + size;
-    if (mapped > UINT64_MAX - (PAGE_SIZE - 1)) return;
+    if (mapped > UINT64_MAX - (PAGE_SIZE - 1)) return 0;
 
     start = virt_addr & ~(PAGE_SIZE - 1);
     end = (mapped + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
@@ -764,100 +764,26 @@ void vmm_map_range_in_pml4(uint64_t pd_phys, uint64_t virt_addr, uint64_t size, 
         phys_page = pfa_alloc();
         if (!phys_page) {
             printf("vmm_map_range_in_pml4: Failed to alloc phys page\n");
-            while (v > start) {
-                v -= PAGE_SIZE;
-                phys_page = vmm_unmap_page_in_pml4(pd_phys, v);
-                if (phys_page) pfa_free(phys_page);
-            }
-            vmm_prune_user_range(pd_phys, start, end - start);
-            return;
+            mapped = v;
+            goto rollback;
         }
         pmm_zero_page_phys(phys_page);
         if (vmm_map_page_in_pml4(pd_phys, v, phys_page, flags) < 0) {
             pfa_free(phys_page);
-            while (v > start) {
-                v -= PAGE_SIZE;
-                phys_page = vmm_unmap_page_in_pml4(pd_phys, v);
-                if (phys_page) pfa_free(phys_page);
-            }
-            vmm_prune_user_range(pd_phys, start, end - start);
-            return;
+            mapped = v + PAGE_SIZE;
+            goto rollback;
         }
     }
-}
+    return (end - start) / PAGE_SIZE;
 
-uint64_t* vmm_map_range_in_pml4_tracked(uint64_t pd_phys, uint64_t virt_addr, uint64_t size, uint64_t flags, uint64_t *out_count) {
-    uint64_t start;
-    uint64_t end;
-    uint64_t num_pages;
-    uint64_t *pages;
-    uint64_t idx;
-    uint64_t v;
-    uint64_t phys_page;
-    uint64_t mapped;
-    uint64_t i;
-
-    if (size == 0) {
-        if (out_count) *out_count = 0;
-        return NULL;
+rollback:
+    while (v > start) {
+        v -= PAGE_SIZE;
+        phys_page = vmm_unmap_page_in_pml4(pd_phys, v);
+        if (phys_page) pfa_free(phys_page);
     }
-    if (size > UINT64_MAX - virt_addr) {
-        if (out_count) *out_count = 0;
-        return NULL;
-    }
-    mapped = virt_addr + size;
-    if (mapped > UINT64_MAX - (PAGE_SIZE - 1)) {
-        if (out_count) *out_count = 0;
-        return NULL;
-    }
-
-    start = virt_addr & ~(PAGE_SIZE - 1);
-    end = (mapped + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
-    num_pages = (end - start) / PAGE_SIZE;
-
-    if (start >= KERNEL_VMA) {
-        flags &= ~0x4;
-    }
-    
-    pages = (uint64_t *)kmalloc(num_pages * sizeof(uint64_t));
-    if (!pages) {
-        printf("vmm_map_range_in_pml4_tracked: kmalloc failed for %u pages (%u bytes)\n",
-               num_pages, num_pages * sizeof(uint64_t));
-        if (out_count) *out_count = 0;
-        return NULL;
-    }
-
-    idx = 0;
-    for (v = start; v < end; v += PAGE_SIZE) {
-        phys_page = pfa_alloc();
-        if (!phys_page) {
-            printf("vmm_map_range_in_pml4_tracked: Failed to alloc phys page %u/%u (free=%u)\n", idx, num_pages, pfa_count_free());
-            for (i = 0; i < idx; i++) {
-                vmm_unmap_page_in_pml4(pd_phys, start + i * PAGE_SIZE);
-                pfa_free(pages[i]);
-            }
-            vmm_prune_user_range(pd_phys, start, idx * PAGE_SIZE);
-            kfree(pages);
-            if (out_count) *out_count = 0;
-            return NULL;
-        }
-        pmm_zero_page_phys(phys_page);
-        if (vmm_map_page_in_pml4(pd_phys, v, phys_page, flags) < 0) {
-            pfa_free(phys_page);
-            for (i = 0; i < idx; i++) {
-                vmm_unmap_page_in_pml4(pd_phys, start + i * PAGE_SIZE);
-                pfa_free(pages[i]);
-            }
-            vmm_prune_user_range(pd_phys, start, (idx + 1) * PAGE_SIZE);
-            kfree(pages);
-            if (out_count) *out_count = 0;
-            return NULL;
-        }
-        pages[idx++] = phys_page;
-    }
-    
-    if (out_count) *out_count = num_pages;
-    return pages;
+    vmm_prune_user_range(pd_phys, start, mapped - start);
+    return 0;
 }
 
 int vmm_access_user_in_pml4(uint64_t pml4_phys, uint64_t addr, void *buf,

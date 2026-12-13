@@ -150,7 +150,8 @@ static int posix_user_read_u64(uint64_t addr, uint64_t *out) {
     return 0;
 }
 
-static int posix_copy_user_string(char **out, const char *src_user, uint64_t max_len) {
+static int posix_copy_user_string(char **out, const char *src_user,
+                                  uint64_t max_len, uint64_t *length) {
     char *dst;
     char scratch[64];
     uint64_t addr;
@@ -183,10 +184,12 @@ static int posix_copy_user_string(char **out, const char *src_user, uint64_t max
                 alloc_len = i + j + 1;
                 dst = (char *)kmalloc(alloc_len);
                 if (!dst) return -ENOMEM;
-                if (copy_from_user(dst, src_user, (size_t)alloc_len) != 0) {
+                if (i && copy_from_user(dst, src_user, (size_t)i) != 0) {
                     kfree(dst);
                     return -EFAULT;
                 }
+                memcpy(dst + i, scratch, j + 1);
+                if (length) *length = alloc_len;
                 *out = dst;
                 return 0;
             }
@@ -196,24 +199,12 @@ static int posix_copy_user_string(char **out, const char *src_user, uint64_t max
     return -ENAMETOOLONG;
 }
 
-static char *posix_kstrdup(const char *src) {
-    char *dst;
-    size_t len;
-
-    if (!src) return NULL;
-    len = strlen(src);
-    dst = (char *)kmalloc(len + 1);
-    if (!dst) return NULL;
-    memcpy(dst, src, len + 1);
-    return dst;
-}
-
 static int posix_read_shebang(vfs_node_t *node, uint64_t size,
+                              uint8_t *header, uint64_t capacity,
                               char **interp_out, char **arg_out) {
     uint8_t *line;
     uint8_t *new_line;
-    uint64_t capacity;
-    uint64_t read_len;
+    uint64_t next;
     uint64_t line_end;
     uint64_t i;
     uint64_t start;
@@ -224,35 +215,29 @@ static int posix_read_shebang(vfs_node_t *node, uint64_t size,
 
     *interp_out = NULL;
     *arg_out = NULL;
-    capacity = size < 256 ? size : 256;
-    if (capacity < 2) return -ENOEXEC;
-    line = (uint8_t *)kmalloc((size_t)capacity + 1);
-    if (!line) return -ENOMEM;
-
+    line = header;
+    line_end = 2;
     for (;;) {
-        read_len = vfs_read(node, 0, capacity, line);
-        if (read_len != capacity) {
+        while (line_end < capacity && line[line_end] != '\n' &&
+               line[line_end] != '\r') line_end++;
+        if (line_end < capacity || capacity == size) break;
+        next = capacity > size / 2 ? size : capacity * 2;
+        if (line == header) {
+            new_line = kmalloc(next);
+            if (new_line) memcpy(new_line, header, capacity);
+        } else {
+            new_line = krealloc(line, next);
+        }
+        if (!new_line) {
+            if (line != header) kfree(line);
+            return -ENOMEM;
+        }
+        line = new_line;
+        if (vfs_read(node, capacity, next - capacity, line + capacity) != next - capacity) {
             kfree(line);
             return -EIO;
         }
-        line_end = 2;
-        while (line_end < read_len && line[line_end] != '\n' &&
-               line[line_end] != '\r') line_end++;
-        if (line_end < read_len || read_len == size) break;
-        if (capacity > SIZE_MAX / 2) {
-            kfree(line);
-            return -ENOMEM;
-        }
-        read_len = capacity * 2;
-        if (read_len > size) read_len = size;
-        new_line = (uint8_t *)kmalloc((size_t)read_len + 1);
-        if (!new_line) {
-            kfree(line);
-            return -ENOMEM;
-        }
-        kfree(line);
-        line = new_line;
-        capacity = read_len;
+        capacity = next;
     }
 
     i = 2;
@@ -261,12 +246,12 @@ static int posix_read_shebang(vfs_node_t *node, uint64_t size,
     while (i < line_end && line[i] != ' ' && line[i] != '\t') i++;
     interp_len = i - start;
     if (interp_len == 0) {
-        kfree(line);
+        if (line != header) kfree(line);
         return -ENOEXEC;
     }
     interp = (char *)kmalloc((size_t)interp_len + 1);
     if (!interp) {
-        kfree(line);
+        if (line != header) kfree(line);
         return -ENOMEM;
     }
     memcpy(interp, line + start, (size_t)interp_len);
@@ -284,13 +269,13 @@ static int posix_read_shebang(vfs_node_t *node, uint64_t size,
         arg = (char *)kmalloc((size_t)arg_len + 1);
         if (!arg) {
             kfree(interp);
-            kfree(line);
+            if (line != header) kfree(line);
             return -ENOMEM;
         }
         memcpy(arg, line + start, (size_t)arg_len);
         arg[arg_len] = '\0';
     }
-    kfree(line);
+    if (line != header) kfree(line);
     *interp_out = interp;
     *arg_out = arg;
     return 0;
@@ -324,27 +309,10 @@ static int posix_copy_user_string_array(char ***out, int *out_count,
     *out = NULL;
     *out_count = 0;
     if (!array_addr) return 0;
-    cap = 8;
-    arr = (char **)kmalloc(cap * sizeof(char *));
-    if (!arr) return -ENOMEM;
-    memset(arr, 0, cap * sizeof(char *));
+    cap = 0;
+    arr = NULL;
     count = 0;
     while (count < INT32_MAX) {
-        if (count + 1 >= cap) {
-            if (cap > INT32_MAX / 2) {
-                posix_free_string_array(arr, count);
-                return -E2BIG;
-            }
-            new_cap = cap * 2;
-            new_arr = (char **)krealloc(arr, new_cap * sizeof(char *));
-            if (!new_arr) {
-                posix_free_string_array(arr, count);
-                return -ENOMEM;
-            }
-            memset(new_arr + cap, 0, (new_cap - cap) * sizeof(char *));
-            arr = new_arr;
-            cap = new_cap;
-        }
         slot_addr = array_addr + (uint64_t)count * sizeof(uint64_t);
         if (slot_addr < array_addr) {
             posix_free_string_array(arr, count);
@@ -360,13 +328,26 @@ static int posix_copy_user_string_array(char ***out, int *out_count,
             posix_free_string_array(arr, count);
             return -E2BIG;
         }
+        if (count + 1 >= cap) {
+            if (cap > INT32_MAX / 2) {
+                posix_free_string_array(arr, count);
+                return -E2BIG;
+            }
+            new_cap = cap ? cap * 2 : 8;
+            new_arr = (char **)krealloc(arr, new_cap * sizeof(char *));
+            if (!new_arr) {
+                posix_free_string_array(arr, count);
+                return -ENOMEM;
+            }
+            arr = new_arr;
+            cap = new_cap;
+        }
         ret = posix_copy_user_string(&arr[count], (const char *)str_addr,
-                                     *remaining - sizeof(uint64_t));
+                                     *remaining - sizeof(uint64_t), &string_len);
         if (ret != 0) {
             posix_free_string_array(arr, count);
             return ret;
         }
-        string_len = strlen(arr[count]) + 1u;
         used = (string_len + 7u) & ~7u;
         if (used > *remaining - sizeof(uint64_t)) {
             kfree(arr[count]);
@@ -380,7 +361,7 @@ static int posix_copy_user_string_array(char ***out, int *out_count,
         posix_free_string_array(arr, count);
         return -E2BIG;
     }
-    arr[count] = NULL;
+    if (arr) arr[count] = NULL;
     *out = arr;
     *out_count = count;
     return 0;
@@ -593,7 +574,7 @@ static int sys_chdir(uint64_t path_ptr, const char *unused1, int unused2) {
 
     (void)unused1; (void)unused2;
     addr = (uint64_t)path_ptr;
-    ret = posix_copy_user_string(&path, (const char *)addr, UINT64_MAX);
+    ret = posix_copy_user_string(&path, (const char *)addr, UINT64_MAX, NULL);
     if (ret < 0) return ret;
     if (strncmp(path, "/ro", 3) == 0 && (path[3] == '\0' || path[3] == '/')) {
         kfree(path);
@@ -623,7 +604,7 @@ static int sys_chroot(const char *path_arg, int unused1, int unused2) {
     (void)unused2;
     if (!current_task) return -ESRCH;
     if (!creds_has_capability(current_task, 18)) return -EPERM;
-    result = posix_copy_user_string(&path, path_arg, UINT64_MAX);
+    result = posix_copy_user_string(&path, path_arg, UINT64_MAX, NULL);
     if (result < 0) return result;
     node = vfs_namei(path);
     kfree(path);
@@ -659,9 +640,9 @@ static int sys_pivot_root(const char *new_root_arg, const char *put_old_arg,
     (void)unused;
     if (!current_task) return -ESRCH;
     if (!creds_has_capability(current_task, 21)) return -EPERM;
-    result = posix_copy_user_string(&new_root, new_root_arg, UINT64_MAX);
+    result = posix_copy_user_string(&new_root, new_root_arg, UINT64_MAX, NULL);
     if (result < 0) return result;
-    result = posix_copy_user_string(&put_old, put_old_arg, UINT64_MAX);
+    result = posix_copy_user_string(&put_old, put_old_arg, UINT64_MAX, NULL);
     if (result < 0) {
         kfree(new_root);
         return result;
@@ -1074,10 +1055,8 @@ static int sys_execve(uint64_t path_ptr, const char *argv_ptr,
     int envc;
     int result;
     int ret;
-    int i;
     int new_argc;
-    int na;
-    int kern_args;
+    int prefix;
     uint64_t exec_budget;
     uint64_t stack_limit;
     char *shebang_interp;
@@ -1106,7 +1085,7 @@ static int sys_execve(uint64_t path_ptr, const char *argv_ptr,
     stack_limit = task_rlimit_get(current_task, 3, 0);
     exec_budget = USER_STACK_TOP - USER_STACK_FLOOR;
     if (stack_limit < exec_budget) exec_budget = stack_limit;
-    ret = posix_copy_user_string(&path, (const char *)path_addr, exec_budget);
+    ret = posix_copy_user_string(&path, (const char *)path_addr, exec_budget, NULL);
     if (ret != 0) return ret;
 
     ret = posix_copy_user_string_array(&argv, &argc, argv_addr,
@@ -1114,22 +1093,6 @@ static int sys_execve(uint64_t path_ptr, const char *argv_ptr,
     if (ret != 0) {
         kfree(path);
         return ret;
-    }
-
-    if (argc == 0) {
-        argv = (char **)kmalloc(2 * sizeof(char *));
-        if (!argv) {
-            kfree(path);
-            return -ENOMEM;
-        }
-        argv[0] = posix_kstrdup(path);
-        if (!argv[0]) {
-            kfree(argv);
-            kfree(path);
-            return -ENOMEM;
-        }
-        argv[1] = NULL;
-        argc = 1;
     }
 
     ret = posix_copy_user_string_array(&envp, &envc, envp_addr,
@@ -1186,7 +1149,8 @@ static int sys_execve(uint64_t path_ptr, const char *argv_ptr,
     }
 
     if (header_size >= 2 && header[0] == '#' && header[1] == '!') {
-        ret = posix_read_shebang(node, size, &shebang_interp, &shebang_arg);
+        ret = posix_read_shebang(node, size, header, header_size,
+                                 &shebang_interp, &shebang_arg);
         if (ret != 0) {
             vfs_close(node);
             posix_free_string_array(envp, envc);
@@ -1229,8 +1193,9 @@ static int sys_execve(uint64_t path_ptr, const char *argv_ptr,
             return -ENOEXEC;
         }
 
-        new_argc = 1 + shebang_has_arg + 1 + (argc > 1 ? argc - 1 : 0);
-        new_argv = (char **)kmalloc((new_argc + 1) * sizeof(char *));
+        prefix = 2 + shebang_has_arg;
+        new_argc = prefix + (argc > 1 ? argc - 1 : 0);
+        new_argv = krealloc(argv, (size_t)(new_argc + 1) * sizeof(*argv));
         if (!new_argv) {
             vfs_close(interp_node);
             if (shebang_arg) kfree(shebang_arg);
@@ -1240,91 +1205,29 @@ static int sys_execve(uint64_t path_ptr, const char *argv_ptr,
             kfree(path);
             return -ENOMEM;
         }
-        memset(new_argv, 0, (new_argc + 1) * sizeof(char *));
-
-        na = 0;
-        new_argv[na] = posix_kstrdup(shebang_interp);
-        if (!new_argv[na]) {
-            kfree(new_argv);
-            vfs_close(interp_node);
-            if (shebang_arg) kfree(shebang_arg);
-            kfree(shebang_interp);
+        argv = new_argv;
+        if (argc) kfree(argv[0]);
+        if (argc > 1)
+            memmove(argv + prefix, argv + 1, (size_t)(argc - 1) * sizeof(*argv));
+        argv[0] = shebang_interp;
+        if (shebang_has_arg) argv[1] = shebang_arg;
+        argv[prefix - 1] = path;
+        argc = new_argc;
+        argv[argc] = NULL;
+        node = interp_node;
+    } else if (!argc) {
+        argv = kmalloc(2 * sizeof(*argv));
+        if (!argv) {
+            vfs_close(node);
             posix_free_string_array(envp, envc);
-            posix_free_string_array(argv, argc);
             kfree(path);
             return -ENOMEM;
         }
-        na++;
-
-        if (shebang_has_arg) {
-            new_argv[na] = posix_kstrdup(shebang_arg);
-            if (!new_argv[na]) {
-                for (i = 0; i < na; i++) kfree(new_argv[i]);
-                kfree(new_argv);
-                vfs_close(interp_node);
-                kfree(shebang_arg);
-                kfree(shebang_interp);
-                posix_free_string_array(envp, envc);
-                posix_free_string_array(argv, argc);
-                kfree(path);
-                return -ENOMEM;
-            }
-            na++;
-        }
-
-        new_argv[na] = posix_kstrdup(path);
-        if (!new_argv[na]) {
-            for (i = 0; i < na; i++) kfree(new_argv[i]);
-            kfree(new_argv);
-            vfs_close(interp_node);
-            if (shebang_arg) kfree(shebang_arg);
-            kfree(shebang_interp);
-            posix_free_string_array(envp, envc);
-            posix_free_string_array(argv, argc);
-            kfree(path);
-            return -ENOMEM;
-        }
-        na++;
-        kern_args = na;
-
-        for (i = 1; i < argc; i++) {
-            new_argv[na] = argv[i];
-            na++;
-        }
-        new_argv[na] = NULL;
-        if (shebang_arg) kfree(shebang_arg);
-        kfree(shebang_interp);
-        shebang_arg = NULL;
-        shebang_interp = NULL;
-
-        regs = current_task->syscall_frame;
-        if (!regs) {
-            for (i = 0; i < kern_args; i++) kfree(new_argv[i]);
-            kfree(new_argv);
-            vfs_close(interp_node);
-            posix_free_string_array(envp, envc);
-            posix_free_string_array(argv, argc);
-            kfree(path);
-            return -EFAULT;
-        }
-
-        result = task_exec_node_with_owned_args(interp_node, regs, na,
-                                                new_argv, envc, envp);
-        vfs_close(interp_node);
-        if (argv) {
-            if (argv[0]) kfree(argv[0]);
-            kfree(argv);
-        }
+        argv[0] = path;
+        argv[1] = NULL;
+        argc = 1;
+    } else {
         kfree(path);
-
-        if (result == 0) {
-            syscall_set_exec_completed();
-            if (current_task) {
-                current_task->exec_completed = 1;
-            }
-            __asm__ volatile ("" ::: "memory");
-        }
-        return result;
     }
 
     regs = current_task->syscall_frame;
@@ -1332,14 +1235,12 @@ static int sys_execve(uint64_t path_ptr, const char *argv_ptr,
         vfs_close(node);
         posix_free_string_array(envp, envc);
         posix_free_string_array(argv, argc);
-        kfree(path);
         return -EFAULT;
     }
 
     result = task_exec_node_with_owned_args(node, regs, argc, argv,
                                             envc, envp);
     vfs_close(node);
-    kfree(path);
 
     if (result == 0) {
         syscall_set_exec_completed();
@@ -1709,7 +1610,7 @@ static int sys_truncate(uint64_t path_ptr, const char *len_ptr, int unused) {
     if (length > INT64_MAX) return -EINVAL;
     result = posix_copy_user_string(&path,
                                     (const char *)(uintptr_t)path_ptr,
-                                    UINT64_MAX);
+                                    UINT64_MAX, NULL);
     if (result < 0) return result;
     node = vfs_namei(path);
     kfree(path);

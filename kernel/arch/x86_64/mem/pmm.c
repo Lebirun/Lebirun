@@ -11,6 +11,7 @@ extern uint64_t kernel_reserved_frames;
 extern int scheduler_initialized;
 extern void task_memory_pressure_request(void);
 extern int pt_direct_map_ok(uint64_t phys_addr);
+extern void *pt_direct_ptr(uint64_t phys_addr);
 
 uint8_t *pfa_bitmap = 0;
 static uint32_t pfa_inline_directory[PFA_INLINE_DIRECTORY_ENTRIES];
@@ -889,8 +890,27 @@ void *pmm_alloc_low_page(void) {
     return NULL;
 }
 
+uint8_t *pmm_map_page(uint64_t phys, uint64_t *flags) {
+    uint8_t *page;
+    uint64_t address;
+
+    page = pt_direct_ptr(phys);
+    *flags = 0;
+    if (page) return page;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(*flags) :: "memory");
+    address = TEMP_SLOT(5);
+    temp_map_raw(address, phys);
+    return (uint8_t *)address;
+}
+
+void pmm_unmap_page(uint8_t *page, uint64_t flags) {
+    if (!flags) return;
+    temp_unmap_raw((uint64_t)page);
+    if (flags & (1ULL << 9)) __asm__ volatile("sti" ::: "memory");
+}
+
 void pmm_zero_page_phys(uint64_t phys_addr) {
-    uint64_t temp_virt;
+    uint8_t *page;
     uint64_t saved_flags;
     extern uint64_t pt_temp_pt_ready_check(void);
 
@@ -901,33 +921,30 @@ void pmm_zero_page_phys(uint64_t phys_addr) {
         return;
     }
 
+    page = pt_direct_ptr(phys_addr);
+    if (page) {
+        memset(page, 0, PAGE_SIZE);
+        return;
+    }
     __asm__ volatile ("pushfq; pop %0; cli" : "=r"(saved_flags) :: "memory");
-
-    temp_virt = TEMP_SLOT(6);
-
-    temp_map_raw(temp_virt, phys_addr);
-    memset((void *)temp_virt, 0, PAGE_SIZE);
-    temp_unmap_raw(temp_virt);
-
+    page = (uint8_t *)TEMP_SLOT(6);
+    temp_map_raw((uint64_t)page, phys_addr);
+    memset(page, 0, PAGE_SIZE);
+    temp_unmap_raw((uint64_t)page);
     if (saved_flags & (1 << 9)) __asm__ volatile ("sti" ::: "memory");
 }
 
 void pmm_copy_to_page_phys(uint64_t phys_addr, uint64_t offset,
                            const void *source, uint64_t size) {
-    uint64_t temp_virt;
+    uint8_t *page;
     uint64_t saved_flags;
 
     if (!source || offset > PAGE_SIZE || size > PAGE_SIZE - offset) return;
     if (size == 0) return;
 
-    __asm__ volatile ("pushfq; pop %0; cli"
-                      : "=r"(saved_flags) :: "memory");
-    temp_virt = TEMP_SLOT(5);
-    temp_map_raw(temp_virt, phys_addr);
-    memcpy((void *)(uintptr_t)(temp_virt + offset), source, (size_t)size);
-    temp_unmap_raw(temp_virt);
-    if (saved_flags & (1ULL << 9))
-        __asm__ volatile ("sti" ::: "memory");
+    page = pmm_map_page(phys_addr, &saved_flags);
+    memcpy(page + offset, source, (size_t)size);
+    pmm_unmap_page(page, saved_flags);
 }
 
 void KERNEL_EARLY_INIT pfa_init_internal_setup(
@@ -1236,14 +1253,11 @@ void pfa_copy_mapped_file(vfs_node_t *node, uint64_t offset, uint64_t size,
         if (chunk > size) chunk = size;
         phys = pfa_shared_file_page(node, offset - within, 0);
         if (phys) {
-            __asm__ volatile ("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
-            page = (uint8_t *)(uintptr_t)TEMP_SLOT(5);
-            temp_map_raw((uint64_t)(uintptr_t)page, phys);
+            page = pmm_map_page(phys, &flags);
             if (!buffer) memset(page + within, 0, chunk);
             else if (write) memcpy(page + within, buffer, chunk);
             else memcpy(buffer, page + within, chunk);
-            temp_unmap_raw((uint64_t)(uintptr_t)page);
-            if (flags & (1ULL << 9)) __asm__ volatile ("sti" ::: "memory");
+            pmm_unmap_page(page, flags);
             pfa_cow_release64(phys);
         }
         if (buffer) buffer += chunk;
@@ -1256,18 +1270,15 @@ void pfa_zero_mapped_file_tail(vfs_node_t *node, uint64_t size) {
     uint64_t offset;
     uint64_t phys;
     uint64_t flags;
-    uint64_t slot;
+    uint8_t *page;
 
     offset = size & (PAGE_SIZE - 1);
     if (!offset || !pfa_has_mapped_files()) return;
     phys = pfa_shared_file_page(node, size - offset, 0);
     if (!phys) return;
-    __asm__ volatile ("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
-    slot = TEMP_SLOT(5);
-    temp_map_raw(slot, phys);
-    memset((void *)(uintptr_t)(slot + offset), 0, PAGE_SIZE - offset);
-    temp_unmap_raw(slot);
-    if (flags & (1ULL << 9)) __asm__ volatile ("sti" ::: "memory");
+    page = pmm_map_page(phys, &flags);
+    memset(page + offset, 0, PAGE_SIZE - offset);
+    pmm_unmap_page(page, flags);
     pfa_cow_release64(phys);
 }
 

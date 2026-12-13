@@ -228,7 +228,7 @@ int copy_string_from_user(char *dest, const char *src, size_t dest_size) {
     return 0;
 }
 
-char *copy_string_from_user_alloc(const char *src) {
+char *copy_string_from_user_alloc_len(const char *src, size_t *length_out) {
     uint64_t address;
     size_t maximum;
     size_t length;
@@ -248,16 +248,26 @@ char *copy_string_from_user_alloc(const char *src) {
     for (length = 0; length < chunk; length++) {
         if (buf[length] != '\0') continue;
         copy = (char *)kmalloc(length + 1);
-        if (copy) memcpy(copy, buf, length + 1);
+        if (!copy) return NULL;
+        memcpy(copy, buf, length + 1);
+        if (length_out) *length_out = length;
         return copy;
     }
-    if (strnlen_user(src, maximum, &length) < 0) return NULL;
-    if (length == SIZE_MAX) return NULL;
-    copy = (char *)kmalloc(length + 1);
+    if (chunk == maximum || strnlen_user(src + chunk, maximum - chunk, &length) < 0)
+        return NULL;
+    length += chunk;
+    copy = kmalloc(length + 1);
     if (!copy) return NULL;
-    if (copy_from_user(copy, src, length + 1) < 0) {
+    memcpy(copy, buf, chunk);
+    if (length > chunk && copy_from_user(copy + chunk, src + chunk, length - chunk) < 0) {
         kfree(copy);
         return NULL;
     }
+    copy[length] = '\0';
+    if (length_out) *length_out = length;
     return copy;
+}
+
+char *copy_string_from_user_alloc(const char *src) {
+    return copy_string_from_user_alloc_len(src, NULL);
 }

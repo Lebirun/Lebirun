@@ -11,7 +11,6 @@
 extern mutex_t print_lock;
 extern void serial_write_direct(const char *buf, size_t len);
 extern int task_has_pending_signals(void);
-extern int is_socket_fd(int fd);
 extern int socket_write(int fd, const void *buf, int len);
 extern int socket_read(int fd, void *buf, int len);
 extern int event_descriptor_write(int fd, const void *buffer, int length);
@@ -42,9 +41,10 @@ static uint8_t *sys_rw_buffer(task_fd_t *tfd, uint64_t *size) {
     uint8_t *buf;
 
     max = SYS_RW_HEAP_MIN;
-    if (tfd && tfd->type == FD_TYPE_FILE &&
-        pfa_count_free() / 64 * PAGE_SIZE > max)
+    if (*size > max && tfd && tfd->type == FD_TYPE_FILE) {
         max = pfa_count_free() / 64 * PAGE_SIZE;
+        if (max < SYS_RW_HEAP_MIN) max = SYS_RW_HEAP_MIN;
+    }
     if (*size > max) *size = max;
     for (;;) {
         buf = *size >= PAGE_SIZE ? (uint8_t *)slab_page_alloc(*size) :
@@ -472,11 +472,8 @@ static int syscall_core_console_write_user(const char *buf, int len) {
     uint64_t remaining;
     uint64_t total;
     uint64_t chunk;
-    uint64_t done;
-    uint64_t i;
     uint8_t stack_buf[64];
     int con_id;
-    int term_chunk;
     int written;
     framebuffer_t *fb;
 
@@ -511,17 +508,9 @@ static int syscall_core_console_write_user(const char *buf, int len) {
             if (copy_from_user(stack_buf, (const void *)(buf_addr + total),
                                (size_t)chunk) != 0)
                 return total ? (int)total : -EFAULT;
-            done = 0;
-            while (done < chunk) {
-                term_chunk = (int)(chunk - done);
-                if (term_chunk > 64) term_chunk = 64;
-                asm volatile("cli");
-                for (i = 0; i < (uint64_t)term_chunk; i++) {
-                    terminal_putchar((char)stack_buf[done + i]);
-                }
-                asm volatile("sti");
-                done += (uint64_t)term_chunk;
-            }
+            asm volatile("cli" ::: "memory");
+            terminal_write((const char *)stack_buf, (size_t)chunk);
+            asm volatile("sti" ::: "memory");
         }
         total += chunk;
         remaining -= chunk;
@@ -702,7 +691,7 @@ static int __attribute__((optimize("Oz"))) sys_write_impl(
     total = 0;
     remaining = (uint64_t)len;
 
-    if (is_socket_fd(fd)) {
+    if (tfd && tfd->type == FD_TYPE_SOCKET) {
         while (remaining > 0) {
             chunk = remaining;
             if (chunk > work_size) chunk = work_size;
@@ -933,8 +922,7 @@ static int __attribute__((optimize("Oz"))) sys_read_impl(
     tfd = task_fd_get(current_task, fd);
     if (vectors && (!tfd || tfd->type == FD_TYPE_PIPE_W ||
                     !FD_TYPE_IS_PIPE(tfd->type))) return -EBADF;
-    if (event_descriptor_is_entry(task_fd_get(current_task, fd)) ||
-        inotify_is_fd(fd))
+    if (event_descriptor_is_entry(tfd) || inotify_is_fd(fd))
         return event_descriptor_read(fd, buf, len);
 
     if (tfd) {
@@ -990,22 +978,25 @@ static int __attribute__((optimize("Oz"))) sys_read_impl(
         }
     }
 
-    if (tfd && tfd->type == FD_TYPE_FILE && tfd->node &&
-        (tfd->flags & 3) == VFS_O_WRONLY) return -EBADF;
-    if (tfd && tfd->type == FD_TYPE_FILE && tfd->node &&
-        (((vfs_node_t *)tfd->node)->flags & VFS_USER_READ)) {
-        bytes = vfs_read((vfs_node_t *)tfd->node, task_fd_position_get(tfd),
-                         (uint64_t)len, (uint8_t *)buf);
-        if ((int64_t)bytes < 0) return (int)(int64_t)bytes;
-        task_fd_position_add(tfd, bytes);
-        return (int)bytes;
+    if (tfd && tfd->type == FD_TYPE_FILE && tfd->node) {
+        if ((tfd->flags & 3) == VFS_O_WRONLY) return -EBADF;
+        node = tfd->node;
+        if (node->flags & VFS_USER_READ) {
+            bytes = vfs_read(node, task_fd_position_get(tfd),
+                             (uint64_t)len, (uint8_t *)buf);
+            if ((int64_t)bytes < 0) return (int)(int64_t)bytes;
+            task_fd_position_add(tfd, bytes);
+            return (int)bytes;
+        }
+        if (node->length == 0 && task_fd_position_is_eof(tfd)) return 0;
+        if (node->length > 0 && task_fd_position_get(tfd) >= node->length) return 0;
     }
 
     work_size = (uint64_t)len;
     heap_buf = 0;
     kbuf = stack_buf;
-    if (work_size > SYS_RW_STACK_BUF &&
-        (is_socket_fd(fd) || (tfd && tfd->type == FD_TYPE_FILE && tfd->node))) {
+    if (work_size > SYS_RW_STACK_BUF && tfd &&
+        (tfd->type == FD_TYPE_SOCKET || (tfd->type == FD_TYPE_FILE && tfd->node))) {
         kbuf = sys_rw_buffer(tfd, &work_size);
         if (!kbuf) return -ENOMEM;
         heap_buf = 1;
@@ -1015,7 +1006,7 @@ static int __attribute__((optimize("Oz"))) sys_read_impl(
     total = 0;
     remaining = (uint64_t)len;
 
-    if (is_socket_fd(fd)) {
+    if (tfd && tfd->type == FD_TYPE_SOCKET) {
         while (remaining > 0) {
             chunk = remaining;
             if (chunk > work_size) chunk = work_size;
@@ -1078,6 +1069,16 @@ pipe_wait:
                 if (heap_buf) sys_rw_free(kbuf, work_size);
                 return -EIO;
             }
+            if (!heap_buf && p->count > work_size && p->count <= (uint64_t)len &&
+                p->count == p->buf_size && p->read_pos == 0) {
+                to_read = p->count;
+                kbuf = p->buffer;
+                p->buffer = NULL;
+                p->buf_size = 0;
+                p->write_pos = 0;
+                p->count = 0;
+                goto pipe_consumed;
+            }
             if (!heap_buf && (uint64_t)len > work_size && p->count > work_size) {
                 work_size = p->count < (uint64_t)len ? p->count : (uint64_t)len;
                 pipe_unlock_irqrestore(p, pipe_flags);
@@ -1100,28 +1101,21 @@ pipe_wait:
             else
                 p->read_pos += to_read;
             p->count -= to_read;
-            p->write_sequence++;
             pipe_shrink_after_read(p);
+pipe_consumed:
+            p->write_sequence++;
             if (p->write_waitq.head) waitq_wake_all(&p->write_waitq);
             pipe_unlock_irqrestore(p, pipe_flags);
             descriptor_ready_notify_key((uint64_t)(uintptr_t)p);
             result = vectors ? pipe_copy_vectors(vectors, vector_count, kbuf, to_read, 0) :
                                copy_to_user((void *)buf_addr, kbuf, to_read);
             if (heap_buf) sys_rw_free(kbuf, work_size);
+            else if (kbuf != stack_buf) kfree(kbuf);
             if (result < 0) return -EFAULT;
             return vectors ? result : (int)to_read;
         }
         if (tfd->type == FD_TYPE_FILE && tfd->node) {
             node = (vfs_node_t *)tfd->node;
-            if (node->length == 0 && task_fd_position_is_eof(tfd)) {
-                if (heap_buf) sys_rw_free(kbuf, work_size);
-                return 0;
-            }
-            if (node->length > 0 &&
-                task_fd_position_get(tfd) >= node->length) {
-                if (heap_buf) sys_rw_free(kbuf, work_size);
-                return 0;
-            }
             if ((task_fd_status_flags(tfd) & VFS_O_NONBLOCK) &&
                 evdev_is_node(node)) {
                 bytes = evdev_read_nonblocking(node, work_size, kbuf);

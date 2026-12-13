@@ -25,6 +25,7 @@ int clear_user(void *dest, size_t size);
 int uaccess_fixup(uint64_t *rip);
 int strnlen_user(const char *src, size_t max_size, size_t *length);
 int copy_string_from_user(char *dest, const char *src, size_t dest_size);
+char *copy_string_from_user_alloc_len(const char *src, size_t *length_out);
 char *copy_string_from_user_alloc(const char *src);
 
 #endif

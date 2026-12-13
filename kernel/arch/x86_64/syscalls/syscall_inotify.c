@@ -1,5 +1,6 @@
 #include "syscall_defs.h"
 #include <lebirun/inotify.h>
+#include <stddef.h>
 
 #define INOTIFY_BASE_FD 0x78000000
 #define INOTIFY_NONBLOCK 0x800
@@ -8,8 +9,8 @@
 #define INOTIFY_MASK_CREATE 0x10000000
 #define INOTIFY_IGNORED 0x00008000
 typedef struct {
-    int wd;
     vfs_node_t *node;
+    int wd;
     uint32_t mask;
 } inotify_watch_t;
 
@@ -21,6 +22,9 @@ typedef struct inotify_queued_event {
     uint32_t name_length;
     char name[];
 } inotify_queued_event_t;
+
+_Static_assert(offsetof(inotify_queued_event_t, name) -
+               offsetof(inotify_queued_event_t, wd) == 16, "inotify event ABI");
 
 typedef struct {
     int in_use;
@@ -83,11 +87,14 @@ static int inotify_grow(void) {
 static int inotify_allocate(void) {
     int index;
 
-    for (index = 0; index < inotify_capacity; index++) {
-        if (!inotify_instances[index].in_use) return index;
+    if (inotify_instance_count < inotify_capacity) {
+        for (index = 0; index < inotify_capacity; index++) {
+            if (!inotify_instances[index].in_use) return index;
+        }
     }
+    index = inotify_capacity;
     if (inotify_grow() < 0) return -1;
-    return inotify_capacity / 2;
+    return index;
 }
 
 static inotify_instance_t *inotify_get(int fd) {
@@ -102,39 +109,40 @@ static inotify_instance_t *inotify_get(int fd) {
     return instance;
 }
 
-static void inotify_queue(inotify_instance_t *instance, int wd, uint32_t mask,
+static int inotify_queue(inotify_instance_t *instance, int wd, uint32_t mask,
                           const char *name) {
     inotify_queued_event_t *event;
     size_t length;
     size_t padded_length;
     size_t allocation_size;
 
-    if (!instance) return;
+    if (instance->overflowed && instance->queue_count >= inotify_max_queued) return 0;
     length = name ? strlen(name) : 0;
-    if (length > UINT32_MAX - 4) return;
+    if (length > UINT32_MAX - 4) return 0;
     padded_length = name ? (length + 1 + 3) & ~(size_t)3 : 0;
     event = instance->tail;
     if (event && event->wd == wd && event->mask == mask &&
         event->name_length == padded_length &&
-        (!name || strcmp(event->name, name) == 0)) return;
+        (!name || strcmp(event->name, name) == 0)) return 0;
     if (instance->queue_count >= inotify_max_queued) {
-        if (instance->overflowed) return;
         mask = INOTIFY_Q_OVERFLOW;
         wd = -1;
         name = NULL;
         length = 0;
         padded_length = 0;
     }
-    if (padded_length > SIZE_MAX - sizeof(inotify_queued_event_t)) return;
+    if (padded_length > SIZE_MAX - sizeof(inotify_queued_event_t)) return 0;
     allocation_size = sizeof(inotify_queued_event_t) + padded_length;
     event = (inotify_queued_event_t *)kmalloc(allocation_size);
-    if (!event) return;
-    memset(event, 0, allocation_size);
+    if (!event) return 0;
+    event->next = NULL;
+    event->cookie = 0;
+    event->name_length = (uint32_t)padded_length;
     event->wd = wd;
     event->mask = mask;
     if (name) {
         memcpy(event->name, name, length);
-        event->name_length = (uint32_t)padded_length;
+        memset(event->name + length, 0, padded_length - length);
     }
     if (instance->tail) {
         instance->tail->next = event;
@@ -145,19 +153,15 @@ static void inotify_queue(inotify_instance_t *instance, int wd, uint32_t mask,
     instance->queue_count++;
     instance->sequence++;
     if (mask == INOTIFY_Q_OVERFLOW) instance->overflowed = 1;
+    return 1;
 }
 
 static int inotify_create(int flags) {
     int index;
-    int count;
 
     if (flags & ~(INOTIFY_NONBLOCK | INOTIFY_CLOEXEC)) return -EINVAL;
     mutex_lock(&inotify_lock);
-    count = 0;
-    for (index = 0; index < inotify_capacity; index++) {
-        if (inotify_instances[index].in_use) count++;
-    }
-    if ((uint64_t)count >= inotify_max_instances) {
+    if ((uint64_t)inotify_instance_count >= inotify_max_instances) {
         mutex_unlock(&inotify_lock);
         return -EMFILE;
     }
@@ -166,12 +170,11 @@ static int inotify_create(int flags) {
         mutex_unlock(&inotify_lock);
         return -EMFILE;
     }
-    memset(&inotify_instances[index], 0, sizeof(inotify_instance_t));
     inotify_instances[index].in_use = 1;
     inotify_instances[index].owner_pid = current_task ? current_task->pid : 0;
     inotify_instances[index].flags = flags;
     inotify_instances[index].next_wd = 1;
-    inotify_instance_count++;
+    __atomic_add_fetch(&inotify_instance_count, 1, __ATOMIC_RELEASE);
     mutex_unlock(&inotify_lock);
     return INOTIFY_BASE_FD + index;
 }
@@ -346,7 +349,6 @@ int inotify_poll_fd(int fd) {
 int inotify_read_fd(int fd, void *buffer, int length) {
     inotify_instance_t *instance;
     inotify_queued_event_t *event;
-    uint8_t output[16];
     uint32_t output_size;
     int flags;
 
@@ -375,11 +377,6 @@ retry_read:
         mutex_unlock(&inotify_lock);
         return -EFAULT;
     }
-    memset(output, 0, sizeof(output));
-    memcpy(output, &event->wd, sizeof(event->wd));
-    memcpy(output + 4, &event->mask, sizeof(event->mask));
-    memcpy(output + 8, &event->cookie, sizeof(event->cookie));
-    memcpy(output + 12, &event->name_length, sizeof(event->name_length));
     instance->head = event->next;
     if (!instance->head) {
         instance->tail = NULL;
@@ -387,10 +384,8 @@ retry_read:
     }
     instance->queue_count--;
     mutex_unlock(&inotify_lock);
-    if (copy_to_user(buffer, output, sizeof(output)) < 0 ||
-        (event->name_length &&
-         copy_to_user((uint8_t *)buffer + sizeof(output), event->name,
-                      event->name_length) < 0)) {
+    if (copy_to_user(buffer, (uint8_t *)event + offsetof(inotify_queued_event_t, wd),
+                     output_size) < 0) {
         kfree(event);
         return -EFAULT;
     }
@@ -398,146 +393,95 @@ retry_read:
     return (int)output_size;
 }
 
-int inotify_close_fd(int fd) {
-    inotify_instance_t *instance;
+static void inotify_close_locked(inotify_instance_t *instance, int fd) {
     inotify_queued_event_t *event;
     inotify_queued_event_t *next;
     inotify_watch_t *watches;
+    pid_t pid;
     int watch_count;
     int i;
-    int any_in_use;
 
-    watches = NULL;
-    watch_count = 0;
+    pid = instance->owner_pid;
+    watches = instance->watches;
+    watch_count = instance->watch_count;
+    event = instance->head;
+    memset(instance, 0, sizeof(*instance));
+    if (!__atomic_sub_fetch(&inotify_instance_count, 1, __ATOMIC_RELEASE)) {
+        kfree(inotify_instances);
+        inotify_instances = NULL;
+        inotify_capacity = 0;
+    }
+    mutex_unlock(&inotify_lock);
+    if (fd >= 0) epoll_forget_special_fd(pid, fd);
+    while (event) {
+        next = event->next;
+        kfree(event);
+        event = next;
+    }
+    for (i = 0; i < watch_count; i++) vfs_close(watches[i].node);
+    kfree(watches);
+}
+
+int inotify_close_fd(int fd) {
+    inotify_instance_t *instance;
+
     mutex_lock(&inotify_lock);
     instance = inotify_get(fd);
     if (!instance) {
         mutex_unlock(&inotify_lock);
         return -EBADF;
     }
-    watches = instance->watches;
-    watch_count = instance->watch_count;
-    event = instance->head;
-    while (event) {
-        next = event->next;
-        kfree(event);
-        event = next;
-    }
-    memset(instance, 0, sizeof(inotify_instance_t));
-    if (inotify_instance_count > 0) inotify_instance_count--;
-    any_in_use = 0;
-    for (i = 0; i < inotify_capacity; i++) {
-        if (inotify_instances[i].in_use) {
-            any_in_use = 1;
-            break;
-        }
-    }
-    if (!any_in_use) {
-        kfree(inotify_instances);
-        inotify_instances = NULL;
-        inotify_capacity = 0;
-    }
-    mutex_unlock(&inotify_lock);
-    epoll_forget_special_fd(current_task->pid, fd);
-    for (i = 0; i < watch_count; i++) vfs_close(watches[i].node);
-    kfree(watches);
+    inotify_close_locked(instance, fd);
     return 0;
 }
 
-void inotify_close_range(unsigned int first, unsigned int last, int cloexec) {
-    unsigned int fd;
-    int capacity;
-    int i;
+enum inotify_close_mode {
+    INOTIFY_CLOSE_RANGE,
+    INOTIFY_MARK_CLOEXEC,
+    INOTIFY_CLOSE_EXEC,
+    INOTIFY_CLOSE_EXIT
+};
 
-    if (!current_task) return;
-    if (cloexec) {
-        mutex_lock(&inotify_lock);
-        for (i = 0; i < inotify_capacity; i++) {
-            fd = (unsigned int)(INOTIFY_BASE_FD + i);
-            if (fd < first || fd > last || !inotify_instances[i].in_use ||
-                inotify_instances[i].owner_pid != current_task->pid)
-                continue;
-            inotify_instances[i].flags |= INOTIFY_CLOEXEC;
+static void inotify_close_matching(pid_t pid, unsigned int first, unsigned int last,
+                                   enum inotify_close_mode mode) {
+    inotify_instance_t *instance;
+    int i;
+    int start;
+
+    if (last < INOTIFY_BASE_FD || first > INT32_MAX || first > last) return;
+    if (!__atomic_load_n(&inotify_instance_count, __ATOMIC_ACQUIRE)) return;
+    start = first > INOTIFY_BASE_FD ? first - INOTIFY_BASE_FD : 0;
+    mutex_lock(&inotify_lock);
+    i = inotify_capacity;
+    if (last - INOTIFY_BASE_FD < (unsigned int)i)
+        i = last - INOTIFY_BASE_FD + 1;
+    while (i > start) {
+        instance = &inotify_instances[--i];
+        if (!instance->in_use || instance->owner_pid != pid) continue;
+        if (mode == INOTIFY_MARK_CLOEXEC) {
+            instance->flags |= INOTIFY_CLOEXEC;
+            continue;
         }
-        mutex_unlock(&inotify_lock);
-        return;
+        if (mode == INOTIFY_CLOSE_EXEC && !(instance->flags & INOTIFY_CLOEXEC)) continue;
+        inotify_close_locked(instance, mode == INOTIFY_CLOSE_EXIT ? -1 : INOTIFY_BASE_FD + i);
+        mutex_lock(&inotify_lock);
+        if (i > inotify_capacity) i = inotify_capacity;
     }
-    capacity = inotify_capacity;
-    for (i = capacity - 1; i >= 0; i--) {
-        fd = (unsigned int)(INOTIFY_BASE_FD + i);
-        if (fd >= first && fd <= last && inotify_is_fd((int)fd))
-            inotify_close_fd((int)fd);
-    }
+    mutex_unlock(&inotify_lock);
+}
+
+void inotify_close_range(unsigned int first, unsigned int last, int cloexec) {
+    if (current_task)
+        inotify_close_matching(current_task->pid, first, last,
+                               cloexec ? INOTIFY_MARK_CLOEXEC : INOTIFY_CLOSE_RANGE);
 }
 
 void inotify_close_cloexec(pid_t pid) {
-    int capacity;
-    int fd;
-    int i;
-
-    capacity = inotify_capacity;
-    for (i = capacity - 1; i >= 0; i--) {
-        if (!inotify_instances[i].in_use ||
-            inotify_instances[i].owner_pid != pid ||
-            !(inotify_instances[i].flags & INOTIFY_CLOEXEC))
-            continue;
-        fd = INOTIFY_BASE_FD + i;
-        inotify_close_fd(fd);
-    }
+    inotify_close_matching(pid, 0, INT32_MAX, INOTIFY_CLOSE_EXEC);
 }
 
 void inotify_close_task(pid_t pid) {
-    inotify_queued_event_t *event;
-    inotify_queued_event_t *next;
-    inotify_watch_t *watches;
-    int watch_count;
-    int index;
-    int i;
-    int any_in_use;
-
-    for (;;) {
-        watches = NULL;
-        watch_count = 0;
-        event = NULL;
-        index = -1;
-        mutex_lock(&inotify_lock);
-        for (i = 0; i < inotify_capacity; i++) {
-            if (inotify_instances[i].in_use &&
-                inotify_instances[i].owner_pid == pid) {
-                index = i;
-                break;
-            }
-        }
-        if (index >= 0) {
-            watches = inotify_instances[index].watches;
-            watch_count = inotify_instances[index].watch_count;
-            event = inotify_instances[index].head;
-            memset(&inotify_instances[index], 0,
-                   sizeof(inotify_instance_t));
-            if (inotify_instance_count > 0) inotify_instance_count--;
-        }
-        any_in_use = 0;
-        for (i = 0; i < inotify_capacity; i++) {
-            if (inotify_instances[i].in_use) {
-                any_in_use = 1;
-                break;
-            }
-        }
-        if (!any_in_use) {
-            kfree(inotify_instances);
-            inotify_instances = NULL;
-            inotify_capacity = 0;
-        }
-        mutex_unlock(&inotify_lock);
-        while (event) {
-            next = event->next;
-            kfree(event);
-            event = next;
-        }
-        for (i = 0; i < watch_count; i++) vfs_close(watches[i].node);
-        kfree(watches);
-        if (index < 0) return;
-    }
+    inotify_close_matching(pid, 0, INT32_MAX, INOTIFY_CLOSE_EXIT);
 }
 
 void inotify_notify(vfs_node_t *node, uint32_t mask, const char *name) {
@@ -547,7 +491,7 @@ void inotify_notify(vfs_node_t *node, uint32_t mask, const char *name) {
     int j;
     int queued;
 
-    if (!node) return;
+    if (!node || !__atomic_load_n(&inotify_instance_count, __ATOMIC_ACQUIRE)) return;
     queued = 0;
     mutex_lock(&inotify_lock);
     for (i = 0; i < inotify_capacity; i++) {
@@ -555,10 +499,10 @@ void inotify_notify(vfs_node_t *node, uint32_t mask, const char *name) {
         if (!instance->in_use) continue;
         for (j = 0; j < instance->watch_count; j++) {
             watch = &instance->watches[j];
-            if (watch->node == node && (watch->mask & mask)) {
-                inotify_queue(instance, watch->wd, mask, name);
-                queued = 1;
-            }
+            if (watch->node != node) continue;
+            if (watch->mask & mask)
+                queued |= inotify_queue(instance, watch->wd, mask, name);
+            break;
         }
     }
     mutex_unlock(&inotify_lock);
@@ -571,7 +515,7 @@ void inotify_invalidate_node(vfs_node_t *node) {
     int j;
     vfs_node_t *watched;
 
-    if (!node) return;
+    if (!node || !__atomic_load_n(&inotify_instance_count, __ATOMIC_ACQUIRE)) return;
     mutex_lock(&inotify_lock);
     for (i = 0; i < inotify_capacity; i++) {
         instance = &inotify_instances[i];
@@ -612,7 +556,7 @@ void inotify_invalidate_mount(void *mount) {
     int j;
     vfs_node_t *watched;
 
-    if (!mount) return;
+    if (!mount || !__atomic_load_n(&inotify_instance_count, __ATOMIC_ACQUIRE)) return;
     m = (vfs_mount_t *)mount;
     mutex_lock(&inotify_lock);
     for (i = 0; i < inotify_capacity; i++) {

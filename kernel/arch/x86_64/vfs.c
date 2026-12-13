@@ -1145,19 +1145,17 @@ int vfs_readdir_next_copy(vfs_node_t *node, uint64_t *cookie,
                           dirent_t *entry) {
     const char *name;
     dirent_t *result;
-    int direct;
     int status;
 
     if (!node || !cookie || !entry) return -1;
     mutex_lock(&vfs_lock);
-    direct = node->ops && node->ops->readdir_next &&
-             !vfs_has_mount_children(node);
-    mutex_unlock(&vfs_lock);
-    if (direct) return node->ops->readdir_next(node, cookie, entry);
-    mutex_lock(&vfs_lock);
+    if (node->ops && node->ops->readdir_next && !vfs_has_mount_children(node)) {
+        mutex_unlock(&vfs_lock);
+        return node->ops->readdir_next(node, cookie, entry);
+    }
     result = vfs_readdir(node, *cookie);
-    if (result) (*cookie)++;
     if (result) {
+        (*cookie)++;
         name = vfs_dirent_name(result);
         entry->inode = result->inode;
         entry->type = result->type;
@@ -1176,9 +1174,9 @@ int vfs_readdir_next_copy(vfs_node_t *node, uint64_t *cookie,
 
 vfs_node_t *vfs_finddir(vfs_node_t *node, const char *name) {
     char *path;
-    char *grown;
+    const char *mounted;
+    vfs_mnt_ns_t *ns;
     size_t dir_len;
-    size_t name_len;
     int i;
     vfs_node_t *result;
 
@@ -1204,37 +1202,19 @@ vfs_node_t *vfs_finddir(vfs_node_t *node, const char *name) {
         path[--dir_len] = '\0';
     }
 
-    name_len = strlen(name);
-    if (dir_len > SIZE_MAX - name_len - 2) {
-        kfree(path);
-        return NULL;
-    }
-
-    grown = (char *)krealloc(path, dir_len + name_len + 2);
-    if (!grown) {
-        kfree(path);
-        return NULL;
-    }
-    path = grown;
-
-    path[dir_len] = '/';
-    memcpy(path + dir_len + 1, name, name_len);
-    path[dir_len + 1 + name_len] = '\0';
-
-    {
-        vfs_mnt_ns_t *ns = vfs_task_ns();
-        for (i = 0; i < ns->capacity; i++) {
-            if (!ns->mounts[i].in_use)
-                continue;
-            if (strcmp(ns->mounts[i].path, path) == 0) {
-                kfree(path);
-                return ns->mounts[i].root;
-            }
+    ns = vfs_task_ns();
+    result = NULL;
+    for (i = 0; i < ns->capacity; i++) {
+        if (!ns->mounts[i].in_use) continue;
+        mounted = ns->mounts[i].path;
+        if (strncmp(mounted, path, dir_len) == 0 && mounted[dir_len] == '/' &&
+            strcmp(mounted + dir_len + 1, name) == 0) {
+            result = ns->mounts[i].root;
+            break;
         }
     }
-
     kfree(path);
-    return NULL;
+    return result;
 }
 
 int vfs_create(vfs_node_t *parent, const char *name, uint64_t flags) {
@@ -1420,7 +1400,8 @@ static void vfs_normalize_path(char *path) {
         if (comp_len == 1 && comp_start[0] == '.') continue;
 
         if (dst > path + 1) *dst++ = '/';
-        while (comp_len--) *dst++ = *comp_start++;
+        if (dst != comp_start) memmove(dst, comp_start, comp_len);
+        dst += comp_len;
     }
 
     *dst = '\0';
@@ -1439,6 +1420,7 @@ static int vfs_apply_task_root(char **path_ptr, int redirected_before) {
         return 0;
     path = *path_ptr;
     root = current_task->root;
+    if (path[0] == '/' && root[0] == '/' && !root[1]) return 0;
     root_len = strlen(root);
     if (redirected_before && strncmp(path, root, root_len) == 0 &&
         (path[root_len] == '\0' || path[root_len] == '/')) return 0;
@@ -1478,10 +1460,9 @@ static char *vfs_readlink_node(vfs_node_t *node) {
     return buf;
 }
 
-static char *vfs_build_symlink_path(const char *base_dir,
+static char *vfs_build_symlink_path(const char *base_dir, size_t base_len,
                                     const char *target,
                                     const char *rest_raw) {
-    size_t base_len;
     size_t target_len;
     size_t rest_len;
     size_t length;
@@ -1489,7 +1470,7 @@ static char *vfs_build_symlink_path(const char *base_dir,
     char *path;
 
     if (!base_dir || !target || !rest_raw) return NULL;
-    base_len = target[0] == '/' ? 0 : strlen(base_dir);
+    if (target[0] == '/') base_len = 0;
     target_len = strlen(target);
     rest_len = strlen(rest_raw);
     if (base_len > SIZE_MAX - target_len - 2 ||
@@ -1511,25 +1492,17 @@ static char *vfs_build_symlink_path(const char *base_dir,
 }
 
 
-static vfs_node_t *vfs_namei_once_dynamic(const char *in_path,
+static vfs_node_t *vfs_namei_once_dynamic(char *resolved,
                                           int follow_final,
                                           int redirected_before,
                                           char **redirect,
                                           int *did_redirect) {
-    char *resolved;
-    char *prefix;
     char *component;
     char *target;
     char *newpath;
-    const char *remaining;
-    const char *component_start;
-    const char *rest_raw;
-    const char *rest_non_slash;
-    char *last;
+    char *remaining;
+    char separator;
     size_t plen;
-    size_t component_len;
-    size_t addition;
-    int has_more;
     int node_is_transient;
     int next_ephemeral;
     int i;
@@ -1539,12 +1512,8 @@ static vfs_node_t *vfs_namei_once_dynamic(const char *in_path,
     vfs_node_t *next;
     size_t root_len;
 
-    if (!in_path || !redirect || !did_redirect) return NULL;
     *redirect = NULL;
     *did_redirect = 0;
-    resolved = vfs_resolve_path(in_path);
-    if (!resolved) return NULL;
-    vfs_normalize_path(resolved);
     if (vfs_apply_task_root(&resolved, redirected_before) != 0) {
         kfree(resolved);
         return NULL;
@@ -1567,66 +1536,28 @@ static vfs_node_t *vfs_namei_once_dynamic(const char *in_path,
     mount = find_mount_for_path(resolved);
     if (mount && mount->root) {
         node = mount->root;
-        plen = strlen(mount->path);
-        prefix = (char *)kmalloc(strlen(resolved) + 1);
-        if (!prefix) {
-            kfree(resolved);
-            return NULL;
-        }
-        memcpy(prefix, mount->path, plen + 1);
-        remaining = resolved + plen;
+        remaining = resolved + strlen(mount->path);
         if (*remaining == '/') remaining++;
-        if (plen > 1 && prefix[plen - 1] == '/') prefix[--plen] = '\0';
     } else {
         node = vfs_root;
-        prefix = (char *)kmalloc(strlen(resolved) + 1);
-        if (!prefix) {
-            kfree(resolved);
-            return NULL;
-        }
-        prefix[0] = '/';
-        prefix[1] = '\0';
-        plen = 1;
         remaining = resolved + 1;
-    }
-    if (*remaining == '\0') {
-        kfree(prefix);
-        kfree(resolved);
-        return node;
-    }
-
-    component = (char *)kmalloc(strlen(remaining) + 1);
-    if (!component) {
-        kfree(prefix);
-        kfree(resolved);
-        return NULL;
     }
     node_is_transient = 0;
     ns = vfs_task_ns();
     while (*remaining) {
-        while (*remaining == '/') remaining++;
-        if (*remaining == '\0') break;
-        component_start = remaining;
+        component = remaining;
+        plen = component - resolved;
+        if (plen > 1) plen--;
         while (*remaining && *remaining != '/') remaining++;
-        component_len = (size_t)(remaining - component_start);
-        if (component_len == SIZE_MAX) break;
-        memcpy(component, component_start, component_len);
-        component[component_len] = '\0';
-
-        if (strcmp(component, ".") == 0) {
-            continue;
-        }
-        if (strcmp(component, "..") == 0) {
+        if (remaining - component == 2 && component[0] == '.' && component[1] == '.') {
             root_len = current_task && current_task->is_user &&
                        current_task->root ? strlen(current_task->root) : 0;
             while (root_len > 1 && current_task->root[root_len - 1] == '/')
                 root_len--;
             for (;;) {
                 if (plen > 1 && (root_len <= 1 || plen > root_len)) {
-                    last = strrchr(prefix, '/');
-                    plen = last && last != prefix ?
-                           (size_t)(last - prefix) : 1;
-                    prefix[plen] = '\0';
+                    while (plen > 1 && resolved[plen - 1] != '/') plen--;
+                    if (plen > 1) plen--;
                 }
                 while (*remaining == '/' || (remaining[0] == '.' &&
                        (remaining[1] == '/' || remaining[1] == '\0')))
@@ -1637,14 +1568,12 @@ static vfs_node_t *vfs_namei_once_dynamic(const char *in_path,
             }
             newpath = (char *)kmalloc(plen + strlen(remaining) + 2);
             if (newpath) {
-                memcpy(newpath, prefix, plen);
+                memcpy(newpath, resolved, plen);
                 newpath[plen] = '/';
                 strcpy(newpath + plen + 1, remaining);
                 vfs_normalize_path(newpath);
             }
-            kfree(component);
             if (node_is_transient) vfs_release(node);
-            kfree(prefix);
             kfree(resolved);
             if (!newpath) return NULL;
             *redirect = newpath;
@@ -1652,18 +1581,15 @@ static vfs_node_t *vfs_namei_once_dynamic(const char *in_path,
             return NULL;
         }
 
-        rest_raw = remaining;
-        rest_non_slash = rest_raw;
-        while (*rest_non_slash == '/') rest_non_slash++;
-        has_more = *rest_non_slash != '\0';
+        separator = *remaining;
+        *remaining = '\0';
         next = !current_task || !current_task->is_user ||
                !(node->mask & ~7ULL) ||
                vfs_check_perm(node, VFS_PERM_EXEC) == 0 ?
                vfs_finddir(node, component) : NULL;
+        *remaining = separator;
         if (!next) {
-            kfree(component);
             if (node_is_transient) vfs_release(node);
-            kfree(prefix);
             kfree(resolved);
             return NULL;
         }
@@ -1680,16 +1606,14 @@ static vfs_node_t *vfs_namei_once_dynamic(const char *in_path,
         }
 
         if (VFS_GET_TYPE(next->flags) == VFS_SYMLINK &&
-            (has_more || follow_final)) {
+            (separator || follow_final)) {
             target = vfs_readlink_node(next);
             if (target) {
                 next_ephemeral = (next->flags & VFS_DYNAMIC) != 0;
-                newpath = vfs_build_symlink_path(prefix, target, rest_raw);
+                newpath = vfs_build_symlink_path(resolved, plen, target, remaining);
                 kfree(target);
-                kfree(component);
                 if (node_is_transient) vfs_release(node);
                 if (next_ephemeral) vfs_release(next);
-                kfree(prefix);
                 kfree(resolved);
                 if (!newpath) return NULL;
                 *redirect = newpath;
@@ -1701,21 +1625,9 @@ static vfs_node_t *vfs_namei_once_dynamic(const char *in_path,
         if (node_is_transient) vfs_release(node);
         node = next;
         node_is_transient = (next->flags & VFS_DYNAMIC) != 0;
-        addition = component_len + (plen > 1 ? 1 : 0);
-        if (addition > SIZE_MAX - plen - 1) {
-            kfree(component);
-            if (node_is_transient) vfs_release(node);
-            kfree(prefix);
-            kfree(resolved);
-            return NULL;
-        }
-        if (plen > 1) prefix[plen++] = '/';
-        memcpy(prefix + plen, component, component_len + 1);
-        plen += component_len;
+        if (separator) remaining++;
     }
 
-    kfree(component);
-    kfree(prefix);
     kfree(resolved);
     return node;
 }
@@ -1729,19 +1641,15 @@ static vfs_node_t *vfs_namei_internal(const char *path, int follow_final) {
     int links;
     int did_redirect;
 
-    if (!path) return NULL;
-    current = NULL;
+    current = vfs_resolve_path(path);
+    if (!current) return NULL;
+    vfs_normalize_path(current);
     links = 0;
+    did_redirect = 0;
     for (;;) {
-        redirect = NULL;
-        result = vfs_namei_once_dynamic(current ? current : path, follow_final,
-                                        current != NULL, &redirect,
-                                        &did_redirect);
-        kfree(current);
-        if (!did_redirect) {
-            kfree(redirect);
-            return result;
-        }
+        result = vfs_namei_once_dynamic(current, follow_final, did_redirect,
+                                        &redirect, &did_redirect);
+        if (!did_redirect) return result;
         if (did_redirect == 1 && ++links > VFS_SYMLOOP_MAX) {
             kfree(redirect);
             return NULL;

@@ -26,46 +26,32 @@ uint64_t task_align_up(uint64_t v, uint64_t align) {
     return (v + align - 1u) & ~(align - 1u);
 }
 
-static uint64_t task_initial_stack_size(int argc, char **argv, int envc, char **envp, const char *fallback_name, int aux_entries) {
+enum { EXEC_AUX_PAIRS = 12 };
+
+static uint64_t task_stack_string_bytes(int count, char **strings, uint64_t *lengths) {
+    uint64_t bytes;
+    uint64_t len;
+    int i;
+
+    bytes = 0;
+    for (i = 0; i < count; i++) {
+        len = strings && strings[i] ? strlen(strings[i]) + 1 : 0;
+        if (lengths) lengths[i] = len;
+        bytes += task_align_up(len, 8);
+    }
+    return bytes;
+}
+
+static uint64_t task_initial_stack_size(int argc, char **argv, int envc, char **envp,
+                                        uint64_t *lengths) {
     uint64_t bytes;
     uint64_t size;
-    int i;
-    int len;
-    const char *s;
 
-    bytes = 16;
-    bytes += 16;
-    bytes += (uint64_t)aux_entries * 16;
-    bytes += 8;
-    bytes += 8;
-    bytes += ((uint64_t)envc + 1u) * 8u;
-    bytes += ((uint64_t)argc + 1u) * 8u;
-    bytes += 8;
-
-    if (argc > 0 && argv) {
-        for (i = 0; i < argc; i++) {
-            len = 0;
-            if (argv[i]) {
-                while (argv[i][len]) len++;
-            }
-            bytes += task_align_up((uint64_t)len + 1u, 8);
-        }
-    } else {
-        s = fallback_name ? fallback_name : "program";
-        len = 0;
-        while (s[len]) len++;
-        bytes += task_align_up((uint64_t)len + 1u, 8);
-    }
-
-    if (envc > 0 && envp) {
-        for (i = 0; i < envc; i++) {
-            len = 0;
-            if (envp[i]) {
-                while (envp[i][len]) len++;
-            }
-            bytes += task_align_up((uint64_t)len + 1u, 8);
-        }
-    }
+    bytes = 16 + 16 + EXEC_AUX_PAIRS * 16;
+    bytes += ((uint64_t)argc + envc + 3) * 8;
+    bytes += task_stack_string_bytes(argc, argv, lengths ? lengths + 1 : NULL);
+    bytes += task_stack_string_bytes(envc, envp, lengths ? lengths + argc + 2 : NULL);
+    if (!argc || !argv) bytes += sizeof("program");
 
     size = task_align_up(bytes, PAGE_SIZE);
     if (size < USER_STACK_INITIAL_MIN) size = USER_STACK_INITIAL_MIN;
@@ -340,7 +326,8 @@ static int task_exec_with_args_common(
     uint8_t *kernel_bin;
     char **k_argv;
     char **k_envp;
-    int i, len;
+    int i;
+    size_t len;
     int elf_valid;
     uint64_t old_pd;
     uint64_t stack_top;
@@ -350,7 +337,6 @@ static int task_exec_with_args_common(
     uint64_t elf_page_count;
     int load_result;
     uint64_t stack_page_count;
-    uint64_t *stack_pages;
     uint64_t total_pages;
     uint64_t sp;
     uint8_t random_bytes[16];
@@ -470,7 +456,13 @@ static int task_exec_with_args_common(
         return -KERR_ENOEXEC;
     }
 
-    stack_size = task_initial_stack_size(argc, k_argv, envc, k_envp, "program", 11);
+    argv_table_index = 1;
+    envp_table_index = argc + 2;
+    tbl_idx = envp_table_index + envc + 1;
+    tbl_cap = tbl_idx + EXEC_AUX_PAIRS * 2;
+    tbl_heap = tbl_cap > (int)(sizeof(tbl_stack) / sizeof(tbl_stack[0]));
+    stack_size = task_initial_stack_size(argc, k_argv, envc, k_envp,
+                                         tbl_heap ? NULL : tbl_stack);
     stack_limit = task_rlimit_get(current_task, 3, 0);
     if (stack_limit > USER_STACK_TOP - USER_STACK_FLOOR - USER_STACK_GAP)
         stack_limit = USER_STACK_TOP - USER_STACK_FLOOR - USER_STACK_GAP;
@@ -516,13 +508,13 @@ static int task_exec_with_args_common(
         vfs_close(bin_node);
         held_node = 0;
     }
+    if (elf_pages) kfree(elf_pages);
     if (load_result != 0) {
         load_errno = (load_result == -10 || load_result == -12) ?
                      KERR_ENOMEM : KERR_ENOEXEC;
         task_error("task_exec_with_args: ELF loading failed code=%d\n", load_result);
         task_file_map_list_release(&new_file_maps);
         kfree(new_vm);
-        if (elf_pages) kfree(elf_pages);
         vmm_free_pml4(new_pd);
         task_free_owned_exec_args(argc, k_argv, envc, k_envp);
         if (kernel_bin) kfree(kernel_bin);
@@ -532,31 +524,13 @@ static int task_exec_with_args_common(
 
     if (kernel_bin) kfree(kernel_bin);
 
-    stack_page_count = 0;
-    stack_pages = vmm_map_range_in_pml4_tracked(new_pd, stack_top - USER_STACK_GAP - stack_size, stack_size, 0x7 | VMM_PTE_NX, &stack_page_count);
-    if (!stack_pages) {
-        task_error("task_exec_with_args: failed to map stack\n");
-        task_file_map_list_release(&new_file_maps);
-        kfree(new_vm);
-        if (elf_pages) kfree(elf_pages);
-        vmm_free_pml4(new_pd);
-        task_free_owned_exec_args(argc, k_argv, envc, k_envp);
-        task_set_exec_state(current_task, 0);
-        return -KERR_ENOMEM;
-    }
-
-    new_user_brk = (elf_info.bss_end + 0xFFF) & ~0xFFFu;
-    if (new_user_brk < USER_DYNAMIC_LIMIT - 0x100000ULL)
-        new_user_brk += (rng_get_u32() & 0xFFULL) * PAGE_SIZE;
-
+    stack_page_count = stack_size / PAGE_SIZE;
     total_pages = elf_page_count + stack_page_count;
     if (elf_page_count > UINT64_MAX - stack_page_count ||
         total_pages == 0 || total_pages > SIZE_MAX / sizeof(uint64_t)) {
         task_error("task_exec_with_args: invalid total_pages=%u\n", total_pages);
         task_file_map_list_release(&new_file_maps);
         kfree(new_vm);
-        kfree(elf_pages);
-        kfree(stack_pages);
         task_free_owned_exec_args(argc, k_argv, envc, k_envp);
         vmm_free_pml4(new_pd);
         task_set_exec_state(current_task, 0);
@@ -567,31 +541,31 @@ static int task_exec_with_args_common(
         !task_memory_total_allows(current_task, total_pages * PAGE_SIZE)) {
         task_file_map_list_release(&new_file_maps);
         kfree(new_vm);
-        kfree(elf_pages);
-        kfree(stack_pages);
         task_free_owned_exec_args(argc, k_argv, envc, k_envp);
         vmm_free_pml4(new_pd);
         task_set_exec_state(current_task, 0);
         return -KERR_ENOMEM;
     }
 
-    kfree(elf_pages);
-    kfree(stack_pages);
+    if (!vmm_map_range_in_pml4(new_pd, stack_top - USER_STACK_GAP - stack_size,
+                               stack_size, 0x7 | VMM_PTE_NX)) {
+        task_error("task_exec_with_args: failed to map stack\n");
+        task_file_map_list_release(&new_file_maps);
+        kfree(new_vm);
+        vmm_free_pml4(new_pd);
+        task_free_owned_exec_args(argc, k_argv, envc, k_envp);
+        task_set_exec_state(current_task, 0);
+        return -KERR_ENOMEM;
+    }
+
+    new_user_brk = (elf_info.bss_end + 0xFFF) & ~0xFFFu;
+    if (new_user_brk < USER_DYNAMIC_LIMIT - 0x100000ULL)
+        new_user_brk += (rng_get_u32() & 0xFFULL) * PAGE_SIZE;
 
     sp = stack_top - USER_STACK_GAP - 16;
 
-    tbl_buf = NULL;
-    tbl_idx = 0;
-    tbl_bytes = 0;
-    tbl_cap = argc + envc + 32;
-    tbl_heap = 0;
-
-    if (tbl_cap <= (int)(sizeof(tbl_stack) / sizeof(tbl_stack[0]))) {
-        tbl_buf = tbl_stack;
-    } else {
-        tbl_buf = (uint64_t *)kmalloc((uint64_t)tbl_cap * sizeof(uint64_t));
-        tbl_heap = 1;
-    }
+    tbl_buf = tbl_stack;
+    if (tbl_heap) tbl_buf = kmalloc((uint64_t)tbl_cap * sizeof(*tbl_buf));
     if (!tbl_buf) {
         task_file_map_list_release(&new_file_maps);
         kfree(new_vm);
@@ -601,29 +575,34 @@ static int task_exec_with_args_common(
         return -KERR_ENOMEM;
     }
 
-    tbl_buf[tbl_idx++] = (uint64_t)argc;
-    argv_table_index = tbl_idx;
-    for (i = 0; i <= argc; i++) tbl_buf[tbl_idx++] = 0;
-    envp_table_index = tbl_idx;
-    for (i = 0; i <= envc; i++) tbl_buf[tbl_idx++] = 0;
+    tbl_buf[0] = (uint64_t)argc;
+    tbl_buf[envp_table_index - 1] = 0;
+    tbl_buf[tbl_idx - 1] = 0;
+    base = NULL;
 
-    if (envc > 0 && k_envp) {
-        for (i = envc - 1; i >= 0; i--) {
-            len = 0;
-            while (k_envp[i][len]) len++;
-            sp -= (len + 1 + 7) & ~7;
-            vmm_copy_to_pml4(new_pd, sp, k_envp[i], len + 1);
-            tbl_buf[envp_table_index + i] = sp;
+    for (i = envc - 1; i >= 0; i--) {
+        if (!k_envp || !k_envp[i]) {
+            tbl_buf[envp_table_index + i] = 0;
+            continue;
         }
+        len = tbl_heap ? strlen(k_envp[i]) + 1 : tbl_buf[envp_table_index + i];
+        sp -= task_align_up(len, 8);
+        vmm_copy_to_pml4(new_pd, sp, k_envp[i], len);
+        tbl_buf[envp_table_index + i] = sp;
     }
 
-    if (argc > 0 && k_argv) {
-        for (i = argc - 1; i >= 0; i--) {
-            len = 0;
-            while (k_argv[i][len]) len++;
-            sp -= (len + 1 + 7) & ~7;
-            vmm_copy_to_pml4(new_pd, sp, k_argv[i], len + 1);
-            tbl_buf[argv_table_index + i] = sp;
+    for (i = argc - 1; i >= 0; i--) {
+        if (!k_argv || !k_argv[i]) {
+            tbl_buf[argv_table_index + i] = 0;
+            continue;
+        }
+        len = tbl_heap ? strlen(k_argv[i]) + 1 : tbl_buf[argv_table_index + i];
+        sp -= task_align_up(len, 8);
+        vmm_copy_to_pml4(new_pd, sp, k_argv[i], len);
+        tbl_buf[argv_table_index + i] = sp;
+        if (!i) {
+            base = k_argv[0] + len - 1;
+            while (base > k_argv[0] && base[-1] != '/') base--;
         }
     }
 
@@ -715,12 +694,7 @@ static int task_exec_with_args_common(
         return -KERR_ENOMEM;
     }
 
-    if (k_argv && k_argv[0]) {
-        base = k_argv[0];
-        for (i = 0; k_argv[0][i]; i++) {
-            if (k_argv[0][i] == '/')
-                base = &k_argv[0][i + 1];
-        }
+    if (base) {
         for (n = 0; n < 15 && base[n]; n++)
             current_task->name[n] = base[n];
         current_task->name[n] = '\0';

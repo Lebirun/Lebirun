@@ -822,7 +822,6 @@ static int sys_net_http_get_alloc(uint64_t req_ptr, const char *unused1,
     uint64_t alloc_size;
     uint64_t base;
     uint64_t page_count;
-    uint64_t *new_pages;
     http_get_alloc_req_t req;
 
     (void)unused1; (void)unused2;
@@ -902,11 +901,10 @@ static int sys_net_http_get_alloc(uint64_t req_ptr, const char *unused1,
         return -1;
     }
 
-    page_count = 0;
-    new_pages = vmm_map_range_in_pml4_tracked(
-        current_task->pml4_phys, base, alloc_size, 0x7, &page_count);
+    page_count = vmm_map_range_in_pml4(
+        current_task->pml4_phys, base, alloc_size, 0x7);
 
-    if (!new_pages) {
+    if (!page_count) {
         task_unmap_vm_areas(current_task, base, alloc_size);
         kfree(kbuf);
         task_vm_unlock(current_task);
@@ -914,7 +912,6 @@ static int sys_net_http_get_alloc(uint64_t req_ptr, const char *unused1,
     }
 
     current_task->vm->user_pages_count += page_count;
-    kfree(new_pages);
 
     current_task->vm->mmap_next_addr = base;
     task_vm_unlock(current_task);

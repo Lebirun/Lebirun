@@ -171,15 +171,11 @@ static int user_range_free_mem(uint64_t addr, uint64_t size, uint64_t allow_base
 }
 
 static int map_user_pages(uint64_t base, uint64_t size, uint64_t flags) {
-    uint64_t *pages;
     uint64_t count;
 
-    count = 0;
-    pages = vmm_map_range_in_pml4_tracked(current_task->pml4_phys, base,
-                                          size, flags, &count);
-    if (!pages) return -ENOMEM;
+    count = vmm_map_range_in_pml4(current_task->pml4_phys, base, size, flags);
+    if (!count) return -ENOMEM;
     current_task->vm->user_pages_count += count;
-    kfree(pages);
     return 0;
 }
 
@@ -286,8 +282,6 @@ static int64_t sys_mmap(int a1, const char *a2, int a3) {
 static int64_t sys_mmap2(void *addr, size_t length, int prot, int flags, int fd, int64_t pgoffset) {
     uint64_t size;
     uint64_t base;
-    uint64_t page_count;
-    uint64_t *new_pages;
     vfs_node_t *fnode;
     uint64_t file_off;
     framebuffer_t *fb_dev;
@@ -420,22 +414,9 @@ static int64_t sys_mmap2(void *addr, size_t length, int prot, int flags, int fd,
         }
     }
 
-    page_count = 0;
-    new_pages = NULL;
-    if (!vma_node && (flags & 0x1))
-        new_pages = vmm_map_range_in_pml4_tracked(
-            current_task->pml4_phys, base, size, pte_flags, &page_count);
-
-    if (!vma_node && (flags & 0x1) && !new_pages) {
+    if (!vma_node && (flags & 0x1) && map_user_pages(base, size, pte_flags) < 0) {
         task_memory_pressure_reclaim_now();
-        new_pages = vmm_map_range_in_pml4_tracked(
-            current_task->pml4_phys, base, size, pte_flags, &page_count);
-        if (!new_pages) return -ENOMEM;
-    }
-
-    if (new_pages) {
-        current_task->vm->user_pages_count += page_count;
-        kfree(new_pages);
+        if (map_user_pages(base, size, pte_flags) < 0) return -ENOMEM;
     }
 
     if (task_add_vm_area(current_task, vma_node, base, size,

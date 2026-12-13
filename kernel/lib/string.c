@@ -187,87 +187,45 @@ static void kprint(const char* data, size_t length) {
 		terminal_write(data, length);
 }
 
-static void reverse(char* str, size_t len) {
-	size_t i;
-	size_t j;
-	char tmp;
-	if (len == 0) return;
-	i = 0;
-	j = len - 1;
-	while (i < j) {
-		tmp = str[i];
-		str[i] = str[j];
-		str[j] = tmp;
-		i++; j--;
+static size_t format_pad(char *buf, size_t capacity, size_t written, size_t count, char c) {
+	size_t room;
+
+	if (written < capacity) {
+		room = capacity - written;
+		memset(buf + written, c, count < room ? count : room);
 	}
-}
-
-static size_t utoa64(uint64_t value, char* buf, int base, bool uppercase) {
-	char* p;
-	char a;
-	uint64_t digit;
-	size_t len;
-
-	if (base < 2 || base > 36) { buf[0] = '\0'; return 0; }
-	p = buf;
-	a = uppercase ? 'A' : 'a';
-	do {
-		digit = value % (uint64_t)base;
-		*p++ = (digit < 10) ? (char)('0' + digit) : (char)(a + digit - 10);
-		value /= (uint64_t)base;
-	} while (value);
-	*p = '\0';
-	len = (size_t)(p - buf);
-	reverse(buf, len);
-	return len;
-}
-
-static size_t itoa64(int64_t value, char* buf, int base, bool* is_negative) {
-	uint64_t uval;
-
-	*is_negative = false;
-	if (value < 0 && base == 10) {
-		*is_negative = true;
-		uval = (uint64_t)(-(value + 1)) + 1;
-	} else {
-		uval = (uint64_t)value;
-	}
-	return utoa64(uval, buf, base, false);
+	return written + count;
 }
 
 int vsnprintf(char* buf, size_t size, const char* format, va_list ap) {
 	size_t written;
-	char numbuf[68];
+	size_t capacity;
+	char numbuf[sizeof(uint64_t) * 3];
+	char *digits;
 	int left, zero, plus, space, alt;
 	int width;
 	int prec;
 	int length;
 	char spec;
-	int i;
-	size_t si;
 	char c;
+	char sign;
 	const char *s;
-	size_t slen;
+	size_t len;
+	size_t pad;
+	size_t room;
 	int64_t ival;
 	uint64_t uval;
-	bool neg;
-	size_t len;
-	char prefix[2];
-	int plen;
-	int total;
-	int pad;
-	int upper;
-	void *ptr;
-	const char *nil;
+	unsigned digit;
 
 	if (!format) return -1;
 	written = 0;
-	
+	capacity = buf && size ? size - 1 : 0;
+
 	#define PUTC(ch) do { \
-		if (buf && size > 0 && written < size - 1) buf[written] = (ch); \
+		if (written < capacity) buf[written] = (ch); \
 		written++; \
 	} while(0)
-	
+
 	while (*format) {
 		if (*format != '%') {
 			PUTC(*format);
@@ -323,85 +281,91 @@ int vsnprintf(char* buf, size_t size, const char* format, va_list ap) {
 		spec = *format++;
 		if (!spec) break;
 		
+		sign = 0;
+		digits = numbuf + sizeof(numbuf);
 		switch (spec) {
 		case 'c':
 			c = (char)va_arg(ap, int);
-			if (!left) { for (i = 1; i < width; i++) PUTC(' '); }
-			PUTC(c);
-			if (left) { for (i = 1; i < width; i++) PUTC(' '); }
+			s = &c;
+			len = 1;
+			zero = 0;
 			break;
 		case 's':
 			s = va_arg(ap, const char*);
 			if (!s) s = "(null)";
-			slen = strlen(s);
-			if (prec >= 0 && (size_t)prec < slen) slen = (size_t)prec;
-			if (!left) { for (si = slen; si < (size_t)width; si++) PUTC(' '); }
-			for (si = 0; si < slen; si++) PUTC(s[si]);
-			if (left) { for (si = slen; si < (size_t)width; si++) PUTC(' '); }
+			if (prec < 0) len = strlen(s);
+			else for (len = 0; len < (size_t)prec && s[len]; len++);
+			zero = 0;
 			break;
 		case 'd':
 		case 'i':
-			if (length == 2) ival = va_arg(ap, long long);
-			else if (length == 1) ival = va_arg(ap, long);
-			else if (length == 3) ival = (int64_t)va_arg(ap, size_t);
-			else ival = va_arg(ap, int);
-			len = itoa64(ival, numbuf, 10, &neg);
-			prefix[0] = 0; prefix[1] = 0;
-			plen = 0;
-			if (neg) { prefix[0] = '-'; plen = 1; }
-			else if (plus) { prefix[0] = '+'; plen = 1; }
-			else if (space) { prefix[0] = ' '; plen = 1; }
-			total = plen + (int)len;
-			pad = (width > total) ? (width - total) : 0;
-			if (!left && !zero) { for (i = 0; i < pad; i++) PUTC(' '); }
-			for (i = 0; i < plen; i++) PUTC(prefix[i]);
-			if (!left && zero) { for (i = 0; i < pad; i++) PUTC('0'); }
-			for (si = 0; si < len; si++) PUTC(numbuf[si]);
-			if (left) { for (i = 0; i < pad; i++) PUTC(' '); }
-			break;
 		case 'u':
-			if (length == 2) uval = va_arg(ap, unsigned long long);
-			else if (length == 1) uval = va_arg(ap, unsigned long);
-			else if (length == 3) uval = va_arg(ap, size_t);
-			else uval = va_arg(ap, unsigned int);
-			len = utoa64(uval, numbuf, 10, 0);
-			pad = (width > (int)len) ? (width - (int)len) : 0;
-			if (!left && !zero) { for (i = 0; i < pad; i++) PUTC(' '); }
-			if (!left && zero) { for (i = 0; i < pad; i++) PUTC('0'); }
-			for (si = 0; si < len; si++) PUTC(numbuf[si]);
-			if (left) { for (i = 0; i < pad; i++) PUTC(' '); }
-			break;
 		case 'x':
 		case 'X':
-			upper = (spec == 'X');
-			if (length == 2) uval = va_arg(ap, unsigned long long);
-			else if (length == 1) uval = va_arg(ap, unsigned long);
-			else if (length == 3) uval = va_arg(ap, size_t);
-			else uval = va_arg(ap, unsigned int);
-			len = utoa64(uval, numbuf, 16, upper);
-			pad = (width > (int)len) ? (width - (int)len) : 0;
-			if (!left && !zero) { for (i = 0; i < pad; i++) PUTC(' '); }
-			if (!left && zero) { for (i = 0; i < pad; i++) PUTC('0'); }
-			for (si = 0; si < len; si++) PUTC(numbuf[si]);
-			if (left) { for (i = 0; i < pad; i++) PUTC(' '); }
-			break;
 		case 'p':
-			ptr = va_arg(ap, void*);
-			if (!ptr) {
-				nil = "(nil)";
-				for (i = 0; nil[i]; i++) PUTC(nil[i]);
+			if (spec == 'p') {
+				uval = (uintptr_t)va_arg(ap, void*);
+				width = 0;
+				if (!uval) {
+					s = "(nil)";
+					len = 5;
+					break;
+				}
+			} else if (spec == 'd' || spec == 'i') {
+				if (length == 2) ival = va_arg(ap, long long);
+				else if (length == 1) ival = va_arg(ap, long);
+				else if (length == 3) ival = (int64_t)va_arg(ap, size_t);
+				else ival = va_arg(ap, int);
+				uval = (uint64_t)ival;
+				if (ival < 0) {
+					sign = '-';
+					uval = -uval;
+				} else if (plus) sign = '+';
+				else if (space) sign = ' ';
 			} else {
-				PUTC('0'); PUTC('x');
-				len = utoa64((uintptr_t)ptr, numbuf, 16, 0);
-				for (si = 0; si < len; si++) PUTC(numbuf[si]);
+				if (length == 2) uval = va_arg(ap, unsigned long long);
+				else if (length == 1) uval = va_arg(ap, unsigned long);
+				else if (length == 3) uval = va_arg(ap, size_t);
+				else uval = va_arg(ap, unsigned int);
 			}
+			if (spec == 'x' || spec == 'X' || spec == 'p') {
+				do {
+					digit = uval & 15;
+					*--digits = digit < 10 ? '0' + digit :
+						(spec == 'X' ? 'A' : 'a') + digit - 10;
+					uval >>= 4;
+				} while (uval);
+				if (spec == 'p') {
+					*--digits = 'x';
+					*--digits = '0';
+				}
+			} else {
+				do {
+					*--digits = '0' + uval % 10;
+					uval /= 10;
+				} while (uval);
+			}
+			s = digits;
+			len = numbuf + sizeof(numbuf) - digits;
 			break;
 		default:
 			PUTC(spec);
-			break;
+			continue;
 		}
+
+		pad = len + (sign != 0);
+		pad = width > 0 && (size_t)width > pad ? (size_t)width - pad : 0;
+		if (pad && !left && !zero) written = format_pad(buf, capacity, written, pad, ' ');
+		if (sign) PUTC(sign);
+		if (pad && !left && zero) written = format_pad(buf, capacity, written, pad, '0');
+		if (written < capacity && len) {
+			room = capacity - written;
+			memcpy(buf + written, s, len < room ? len : room);
+		}
+		written += len;
+		if (pad && left) written = format_pad(buf, capacity, written, pad, ' ');
 	}
-	
+
 	if (buf && size > 0) {
 		buf[(written < size) ? written : size - 1] = '\0';
 	}

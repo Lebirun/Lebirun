@@ -262,8 +262,7 @@ uint64_t vmm_unmap_page_range_step(uint64_t pml4_phys, uint64_t virt_addr,
                                     uint64_t *flags_out, uint64_t *next_address);
 uint64_t vmm_unmap_page_in_pml4_flags(uint64_t pml4_phys, uint64_t virt_addr,
                                     uint64_t *flags_out);
-uint64_t *vmm_map_range_in_pml4_tracked(uint64_t pml4_phys, uint64_t virt_addr, uint64_t size, uint64_t flags, uint64_t *out_count);
-void vmm_map_range_in_pml4(uint64_t pml4_phys, uint64_t virt_addr, uint64_t size, uint64_t flags);
+uint64_t vmm_map_range_in_pml4(uint64_t pml4_phys, uint64_t virt_addr, uint64_t size, uint64_t flags);
 void vmm_copy_to_pml4(uint64_t pml4_phys, uint64_t dest_virt, const void *src, uint64_t size);
 void vmm_read_from_pml4(uint64_t pml4_phys, uint64_t src_virt, void *dest, uint64_t size);
 int vmm_access_user_in_pml4(uint64_t pml4_phys, uint64_t addr, void *buf,
@@ -275,6 +274,8 @@ int vmm_clear_user_page(uint64_t pml4_phys, uint64_t addr, uint64_t size);
 void vmm_temp_map_raw(uint64_t temp_virt, uint64_t phys_addr);
 void vmm_temp_unmap_raw(uint64_t temp_virt);
 
+uint8_t *pmm_map_page(uint64_t phys, uint64_t *flags);
+void pmm_unmap_page(uint8_t *page, uint64_t flags);
 void pmm_zero_page_phys(uint64_t phys_addr);
 void pmm_copy_to_page_phys(uint64_t phys_addr, uint64_t offset,
                            const void *source, uint64_t size);

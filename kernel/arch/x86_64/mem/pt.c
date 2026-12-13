@@ -158,8 +158,6 @@ static int pt_split_huge_page(uint64_t *pd, uint64_t pd_idx) {
     if (!pt_page) return -1;
     pt_phys = (uint64_t)pt_page;
 
-    pt_zero_page(pt_phys);
-
     __asm__ volatile ("pushf; pop %0" : "=r"(eflags));
     __asm__ volatile ("cli");
     temp_map_raw(PT_TEMP_ZERO_VIRT, pt_phys);

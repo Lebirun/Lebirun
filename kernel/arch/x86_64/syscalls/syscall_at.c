@@ -31,7 +31,7 @@ static char *resolve_at_path_alloc(int dirfd, const char *pathname) {
     size_t input_length;
     size_t position;
 
-    input = copy_string_from_user_alloc(pathname);
+    input = copy_string_from_user_alloc_len(pathname, &input_length);
     if (!input) return NULL;
     if (input[0] == '/') return input;
     base_alloc = NULL;
@@ -59,7 +59,6 @@ static char *resolve_at_path_alloc(int dirfd, const char *pathname) {
         base = base_alloc;
     }
     base_length = strlen(base);
-    input_length = strlen(input);
     if (input_length > SIZE_MAX - 2 ||
         base_length > SIZE_MAX - input_length - 2) {
         if (base_alloc) kfree(base_alloc);

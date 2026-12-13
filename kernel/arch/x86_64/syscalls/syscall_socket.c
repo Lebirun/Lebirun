@@ -1,5 +1,6 @@
 #include "syscall_defs.h"
 #include <lebirun/task.h>
+#include <lebirun/ring_copy.h>
 #include <lebirun/pit.h>
 #include <lebirun/drivers/net/tcp.h>
 #include <lebirun/drivers/net/udp.h>
@@ -714,7 +715,6 @@ static int socket_reserve_buffer(uint8_t **buffer, uint32_t *capacity,
     uint64_t required;
     uint32_t new_capacity;
     uint8_t *new_buffer;
-    uint64_t i;
 
     used = *tail - *head;
     if (used > limit) return -ENOMEM;
@@ -724,9 +724,7 @@ static int socket_reserve_buffer(uint8_t **buffer, uint32_t *capacity,
     new_capacity = (uint32_t)required;
     new_buffer = (uint8_t *)kmalloc(new_capacity);
     if (!new_buffer) return -ENOMEM;
-    for (i = 0; i < used; i++) {
-        new_buffer[i] = (*buffer)[(*head + i) % *capacity];
-    }
+    ring_copy_out(new_buffer, *buffer, *capacity, *head, used);
     kfree(*buffer);
     *buffer = new_buffer;
     *capacity = new_capacity;
@@ -758,9 +756,7 @@ static int recv_buf_write(socket_t *sock, const void *data, size_t len) {
     size_t space;
     size_t amount;
     size_t header;
-    size_t i;
     uint64_t packet_length;
-    const uint8_t *source;
 
     socket_recv_lock(sock);
     space = recv_buf_free(sock);
@@ -775,16 +771,12 @@ static int recv_buf_write(socket_t *sock, const void *data, size_t len) {
         return -ENOMEM;
     }
     packet_length = len;
-    for (i = 0; i < header; i++) {
-        sock->recv_buf[sock->recv_tail % sock->recv_capacity] =
-            ((const uint8_t *)&packet_length)[i];
-        sock->recv_tail++;
-    }
-    source = data;
-    for (i = 0; i < amount; i++) {
-        sock->recv_buf[sock->recv_tail % sock->recv_capacity] = source[i];
-        sock->recv_tail++;
-    }
+    if (header)
+        ring_copy_in(sock->recv_buf, sock->recv_capacity, sock->recv_tail,
+                     &packet_length, header);
+    ring_copy_in(sock->recv_buf, sock->recv_capacity, sock->recv_tail + header,
+                 data, amount);
+    sock->recv_tail += header + amount;
     sock->read_sequence++;
     socket_recv_unlock(sock);
     return (int)amount;
@@ -874,9 +866,6 @@ static size_t recv_buf_read(socket_t *sock, void *data, size_t len, int flags) {
     size_t used;
     size_t amount;
     size_t header;
-    size_t i;
-    uint8_t *destination;
-    uint64_t head;
     uint64_t packet_length;
 
     socket_recv_lock(sock);
@@ -886,27 +875,18 @@ static size_t recv_buf_read(socket_t *sock, void *data, size_t len, int flags) {
         socket_recv_unlock(sock);
         return 0;
     }
-    head = sock->recv_head;
     packet_length = used;
-    if (header) {
-        packet_length = 0;
-        for (i = 0; i < header; i++) {
-            ((uint8_t *)&packet_length)[i] =
-                sock->recv_buf[head % sock->recv_capacity];
-            head++;
-        }
-    }
+    if (header)
+        ring_copy_out(&packet_length, sock->recv_buf, sock->recv_capacity,
+                      sock->recv_head, header);
     amount = len < packet_length ? len : (size_t)packet_length;
-    destination = data;
-    for (i = 0; i < amount; i++) {
-        destination[i] = sock->recv_buf[head % sock->recv_capacity];
-        head++;
-    }
+    ring_copy_out(data, sock->recv_buf, sock->recv_capacity,
+                  sock->recv_head + header, amount);
     if (!(flags & MSG_PEEK)) {
         sock->recv_head += header ? header + packet_length : amount;
         socket_release_empty_recv_buffer(sock);
+        sock->write_sequence++;
     }
-    if (!(flags & MSG_PEEK)) sock->write_sequence++;
     socket_recv_unlock(sock);
     if (header && (flags & MSG_TRUNC)) return (size_t)packet_length;
     return amount;
@@ -3068,10 +3048,6 @@ int socket_poll_events_entry(const task_fd_t *entry) {
     return events;
 }
 
-int socket_poll_events(int fd) {
-    return socket_poll_events_entry(task_fd_get(current_task, fd));
-}
-
 int is_socket_fd(int fd) {
     int result;
 
@@ -3089,7 +3065,6 @@ int socket_ioctl(int fd, unsigned long request, uint64_t arg) {
     socket_t *sock;
     netif_t *netif;
     uint64_t available;
-    size_t i;
     int value;
     uint8_t ifreq[32];
 
@@ -3148,12 +3123,9 @@ int socket_ioctl(int fd, unsigned long request, uint64_t arg) {
     }
     socket_recv_lock(sock);
     available = recv_buf_used(sock);
-    if (sock->domain == AF_UNIX && sock->type != SOCK_STREAM && available) {
-        available = 0;
-        for (i = 0; i < sizeof(available); i++)
-            ((uint8_t *)&available)[i] = sock->recv_buf[
-                (sock->recv_head + i) % sock->recv_capacity];
-    }
+    if (sock->domain == AF_UNIX && sock->type != SOCK_STREAM && available >= sizeof(available))
+        ring_copy_out(&available, sock->recv_buf, sock->recv_capacity,
+                      sock->recv_head, sizeof(available));
     socket_recv_unlock(sock);
     if (sock->tcp)
         available = sock->tcp->recv_buffer_tail -

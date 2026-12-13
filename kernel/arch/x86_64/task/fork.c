@@ -345,7 +345,6 @@ static pid_t task_create_thread_locked(void *(*entry)(void *), void *arg) {
     uint64_t thread_stack_base;
     uint64_t thread_stack_top;
     uint64_t stack_page_count;
-    uint64_t *stack_pages;
     uint64_t zero_val;
     uint64_t arg_val;
     uint64_t *stack_ptr;
@@ -410,12 +409,12 @@ static pid_t task_create_thread_locked(void *(*entry)(void *), void *arg) {
         !task_stack_allows(new_task, thread_stack_size)) goto fail;
     if (task_affinity_copy(new_task, current_task) < 0) goto fail;
 
-    stack_page_count = 0;
-    stack_pages = vmm_map_range_in_pml4_tracked(current_task->pml4_phys, thread_stack_base, thread_stack_size, 0x7 | VMM_PTE_NX, &stack_page_count);
-    if (!stack_pages) goto fail;
-    for (i = 0; i < stack_page_count; i++)
-        task_track_user_page(current_task, stack_pages[i]);
-    kfree(stack_pages);
+    stack_page_count = vmm_map_range_in_pml4(current_task->pml4_phys, thread_stack_base,
+                                              thread_stack_size, 0x7 | VMM_PTE_NX);
+    if (!stack_page_count) goto fail;
+    current_task->vm->user_pages_count += stack_page_count;
+    if (current_task->maxrss_kb < current_task->vm->user_pages_count * 4ULL)
+        current_task->maxrss_kb = current_task->vm->user_pages_count * 4ULL;
     new_task->stack_size = thread_stack_size;
     
     current_task->vm->user_brk = thread_stack_top + 0x1000;

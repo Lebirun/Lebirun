@@ -33,6 +33,7 @@ static void test_formatting_and_truncation(void)
 {
     char text[64];
     char short_text[5];
+    const char slice[] = { 'a', 'b', 'c' };
     const char expected[] = "-9223372036854775808 0x2a abc   +7";
 
     assert(snprintf(text, sizeof(text), "%lld 0x%x %-5.3s %+d",
@@ -41,6 +42,11 @@ static void test_formatting_and_truncation(void)
     assert(snprintf(short_text, sizeof(short_text), "%08x!", 42u) == 9);
     assert(strcmp(short_text, "0000") == 0);
     assert(snprintf(NULL, 0, "%s:%u", "test", 42u) == 7);
+    assert(snprintf(text, sizeof(text), "%.*s:%+06d:%016llX",
+                    3, slice, 42, ULLONG_MAX) == 27);
+    assert(strcmp(text, "abc:+00042:FFFFFFFFFFFFFFFF") == 0);
+    assert(snprintf(short_text, sizeof(short_text), "%-1000000s", "ab") == 1000000);
+    assert(strcmp(short_text, "ab  ") == 0);
 }
 
 int main(void)

@@ -117,7 +117,6 @@ static task_t* KERNEL_INIT launch_user_binary_common(
     uint64_t *elf_pages;
     uint64_t elf_page_count;
     uint64_t stack_page_count;
-    uint64_t *stack_pages;
     uint64_t initial_useresp;
     int elf_valid;
     int load_result;
@@ -148,23 +147,24 @@ static task_t* KERNEL_INIT launch_user_binary_common(
 
     load_result = elf_load_to_pd(new_pd, bin_start, size, &elf_info,
                                  &elf_pages, &elf_page_count);
+    if (elf_pages) kfree(elf_pages);
     if (load_result != 0) {
         printf("launch_user_binary: ELF loading failed (%d)\n", load_result);
-        if (elf_pages) kfree(elf_pages);
         vmm_free_pml4(new_pd);
         return NULL;
     }
 
-    stack_page_count = 0;
-    stack_pages = vmm_map_range_in_pml4_tracked(
+    stack_page_count = vmm_map_range_in_pml4(
         new_pd, USER_STACK_TOP - USER_STACK_GAP - USER_STACK_SIZE,
-        USER_STACK_SIZE, 0x7 | VMM_PTE_NX, &stack_page_count);
+        USER_STACK_SIZE, 0x7 | VMM_PTE_NX);
+    if (!stack_page_count) {
+        vmm_free_pml4(new_pd);
+        return NULL;
+    }
 
     initial_useresp = USER_STACK_TOP - USER_STACK_GAP - 16u;
     if (setup_initial_stack_with_elf(new_pd, argv0, &elf_info, &initial_useresp) != 0) {
         printf("launch_user_binary: failed to setup initial user stack\n");
-        if (elf_pages) kfree(elf_pages);
-        if (stack_pages) kfree(stack_pages);
         vmm_free_pml4(new_pd);
         return NULL;
     }
@@ -175,8 +175,6 @@ static task_t* KERNEL_INIT launch_user_binary_common(
                              true, new_pd);
     if (!t) {
         printf("launch_user_binary: create_task failed\n");
-        if (elf_pages) kfree(elf_pages);
-        if (stack_pages) kfree(stack_pages);
         vmm_free_pml4(new_pd);
         return NULL;
     }
@@ -202,9 +200,6 @@ static task_t* KERNEL_INIT launch_user_binary_common(
 
     t->vm->user_pages_count = elf_page_count + stack_page_count;
 
-    if (elf_pages) kfree(elf_pages);
-    if (stack_pages) kfree(stack_pages);
-
     t->state = TASK_READY;
     lock_scheduler();
     add_task_to_runqueue(t);
@@ -226,7 +221,6 @@ task_t* KERNEL_INIT launch_user_path_state(const char *path, int console_id,
     elf_info_t elf_info;
     uint64_t *elf_pages;
     uint64_t elf_page_count;
-    uint64_t *stack_pages;
     uint64_t stack_page_count;
     uint64_t initial_useresp;
     uint64_t total_pages;
@@ -274,24 +268,20 @@ task_t* KERNEL_INIT launch_user_path_state(const char *path, int console_id,
                                       &elf_pages, &elf_page_count);
     vfs_release(node);
 
+    if (elf_pages) kfree(elf_pages);
     if (load_result != 0) {
         printf("launch_user_path: ELF load failed (%d) for '%s'\n", load_result, path);
         task_file_map_list_release(&file_maps);
-        if (elf_pages) kfree(elf_pages);
         vmm_free_pml4(new_pd);
         return NULL;
     }
 
-    stack_page_count = 0;
-    stack_pages = vmm_map_range_in_pml4_tracked(new_pd,
+    stack_page_count = vmm_map_range_in_pml4(new_pd,
         USER_STACK_TOP - USER_STACK_GAP - USER_STACK_SIZE, USER_STACK_SIZE,
-        0x7 | VMM_PTE_NX,
-        &stack_page_count);
-    if (!stack_pages || stack_page_count == 0) {
+        0x7 | VMM_PTE_NX);
+    if (!stack_page_count) {
         printf("launch_user_path: stack mapping failed for '%s'\n", path);
         task_file_map_list_release(&file_maps);
-        if (elf_pages) kfree(elf_pages);
-        if (stack_pages) kfree(stack_pages);
         vmm_free_pml4(new_pd);
         return NULL;
     }
@@ -300,8 +290,6 @@ task_t* KERNEL_INIT launch_user_path_state(const char *path, int console_id,
     if (setup_initial_stack_with_elf(new_pd, path, &elf_info, &initial_useresp) != 0) {
         printf("launch_user_path: stack setup failed for '%s'\n", path);
         task_file_map_list_release(&file_maps);
-        if (elf_pages) kfree(elf_pages);
-        if (stack_pages) kfree(stack_pages);
         vmm_free_pml4(new_pd);
         return NULL;
     }
@@ -311,8 +299,6 @@ task_t* KERNEL_INIT launch_user_path_state(const char *path, int console_id,
         total_pages == 0 || total_pages > SIZE_MAX / sizeof(uint64_t)) {
         printf("launch_user_path: invalid total_pages=%u for '%s'\n", total_pages, path);
         task_file_map_list_release(&file_maps);
-        if (elf_pages) kfree(elf_pages);
-        if (stack_pages) kfree(stack_pages);
         vmm_free_pml4(new_pd);
         return NULL;
     }
@@ -323,8 +309,6 @@ task_t* KERNEL_INIT launch_user_path_state(const char *path, int console_id,
     if (!t) {
         printf("launch_user_path: create_task failed for '%s'\n", path);
         task_file_map_list_release(&file_maps);
-        if (elf_pages) kfree(elf_pages);
-        if (stack_pages) kfree(stack_pages);
         vmm_free_pml4(new_pd);
         return NULL;
     }
@@ -347,9 +331,6 @@ task_t* KERNEL_INIT launch_user_path_state(const char *path, int console_id,
     frame->rsp = initial_useresp;
 
     t->vm->user_pages_count = total_pages;
-
-    if (elf_pages) kfree(elf_pages);
-    if (stack_pages) kfree(stack_pages);
 
     t->state = initial_state;
     lock_scheduler();
