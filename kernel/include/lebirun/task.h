@@ -371,6 +371,8 @@ void descriptor_ready_notify(void);
 void descriptor_ready_notify_key(uint64_t key);
 void descriptor_ready_notify_irq(void);
 int descriptor_ready_wait(uint64_t generation, uint64_t timeout_ticks);
+int descriptor_ready_wait_borrowed_keys(uint64_t generation, uint64_t timeout_ticks,
+                                        const uint64_t *keys, int count);
 int descriptor_ready_wait_key(uint64_t generation, uint64_t timeout_ticks,
                               uint64_t key);
 int descriptor_ready_wait_owned_keys(uint64_t generation, uint64_t timeout_ticks,

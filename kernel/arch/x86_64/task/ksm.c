@@ -10,6 +10,7 @@ typedef struct {
     uint64_t address;
     uint64_t flags;
     task_t *task;
+    uint64_t next;
 } ksm_item_t;
 
 static uint64_t ksm_cursor;
@@ -63,6 +64,7 @@ static int ksm_merge(ksm_item_t *target, ksm_item_t *source) {
 uint64_t task_ksm_merge(uint64_t max_pages) {
     task_file_map_t *area;
     ksm_item_t *items;
+    uint64_t *buckets;
     task_t *task;
     uint64_t start;
     uint64_t end;
@@ -76,12 +78,16 @@ uint64_t task_ksm_merge(uint64_t max_pages) {
     uint64_t first;
     uint64_t i;
     uint64_t j;
+    uint64_t bucket;
     uint8_t *page;
     int k;
 
-    if (!max_pages) return 0;
-    items = (ksm_item_t *)kmalloc(max_pages * sizeof(ksm_item_t));
+    if (!max_pages || max_pages > SIZE_MAX / (sizeof(*items) + sizeof(*buckets)))
+        return 0;
+    items = kmalloc(max_pages * (sizeof(*items) + sizeof(*buckets)));
     if (!items) return 0;
+    buckets = (uint64_t *)(items + max_pages);
+    memset(buckets, 0, max_pages * sizeof(*buckets));
     start = ksm_cursor;
     end = start + KSM_SPAN;
     next = UINT64_MAX;
@@ -127,15 +133,19 @@ uint64_t task_ksm_merge(uint64_t max_pages) {
         }
         if (count == first) task_vm_unlock(task);
     }
-    for (i = 1; i < count; i++) {
-        for (j = 0; j < i; j++) {
-            if (items[j].hash != items[i].hash ||
-                items[j].phys == items[i].phys ||
-                memcmp(pt_direct_ptr(items[j].phys),
-                       pt_direct_ptr(items[i].phys), PAGE_SIZE))
-                continue;
-            merged += ksm_merge(&items[j], &items[i]);
+    for (i = 0; i < count; i++) {
+        bucket = (items[i].hash ^ (items[i].hash >> 32)) % max_pages;
+        for (j = buckets[bucket]; j; j = items[j - 1].next) {
+            if (items[j - 1].hash != items[i].hash) continue;
+            if (items[j - 1].phys == items[i].phys) break;
+            if (memcmp(pt_direct_ptr(items[j - 1].phys),
+                       pt_direct_ptr(items[i].phys), PAGE_SIZE)) continue;
+            merged += ksm_merge(&items[j - 1], &items[i]);
             break;
+        }
+        if (!j || items[j - 1].phys != items[i].phys) {
+            items[i].next = buckets[bucket];
+            buckets[bucket] = i + 1;
         }
     }
     for (i = 0; i < count; i++)

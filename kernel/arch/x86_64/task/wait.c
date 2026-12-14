@@ -358,6 +358,11 @@ int descriptor_ready_wait_owned_keys(uint64_t generation, uint64_t timeout_ticks
     return descriptor_ready_wait_keys(generation, timeout_ticks, keys, count, 1, 1);
 }
 
+int descriptor_ready_wait_borrowed_keys(uint64_t generation, uint64_t timeout_ticks,
+                                        const uint64_t *keys, int count) {
+    return descriptor_ready_wait_keys(generation, timeout_ticks, keys, count, 1, 0);
+}
+
 int descriptor_ready_wait_key(uint64_t generation, uint64_t timeout_ticks,
                               uint64_t key) {
     return descriptor_ready_wait_keys(generation, timeout_ticks, &key, 1, 1, 0);

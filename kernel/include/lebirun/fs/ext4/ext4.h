@@ -18,6 +18,7 @@ typedef struct {
     bool dirty;
     uint32_t ref_count;
     uint32_t last_access;
+    uint32_t hash_next;
 } ext4_block_cache_entry_t;
 
 typedef struct ext4_io {
@@ -58,6 +59,8 @@ typedef struct ext4_fs {
     uint32_t desc_size;
     ext4_block_cache_entry_t *block_cache;
     uint32_t block_cache_count;
+    uint32_t block_cache_buckets;
+    uint32_t *block_cache_hash;
     ext4_inode_cache_t *inode_cache;
     uint32_t itable_group;
     uint64_t itable_block;

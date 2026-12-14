@@ -754,6 +754,9 @@ static int sys_epoll_wait(int epfd, const char *events_ptr, int maxevents) {
     uint32_t ready;
     epoll_event_t *out;
     int cap;
+    epoll_event_t inline_events[16];
+    int inline_deliveries[16];
+    uint64_t inline_keys[16];
 
     events = (epoll_event_t *)(uintptr_t)events_ptr;
     if (maxevents <= 0) return -EINVAL;
@@ -782,8 +785,9 @@ static int sys_epoll_wait(int epfd, const char *events_ptr, int maxevents) {
         count = 0;
         timer_deadline = UINT64_MAX;
         cap = maxevents < ep->fd_count ? maxevents : ep->fd_count;
-        out = NULL;
-        deliveries = NULL;
+        out = cap <= (int)(sizeof(inline_events) / sizeof(*inline_events)) ?
+              inline_events : NULL;
+        deliveries = out ? inline_deliveries : NULL;
         removed = 0;
         for (remaining = ep->fd_count; remaining && count < cap; remaining--) {
             i = ep->next_ready;
@@ -824,7 +828,7 @@ static int sys_epoll_wait(int epfd, const char *events_ptr, int maxevents) {
             }
             watch->pending_events |= revents;
             if (watch->pending_events) {
-                if (!count) deliveries = (int *)(out + cap);
+                if (!deliveries) deliveries = (int *)(out + cap);
                 deliveries[count] = i;
                 out[count].events = watch->pending_events;
                 out[count].data = watch->event.data;
@@ -837,26 +841,24 @@ static int sys_epoll_wait(int epfd, const char *events_ptr, int maxevents) {
         single_key = 0;
         key_count = 0;
         if (!count && timeout != 0) {
+            keys = inline_keys;
             for (i = 0; i < ep->fd_count; i++) {
                 if (!ep->fds[i].active) continue;
                 fd = epoll_watch_fd(&ep->fds[i]);
                 single_key = fd < 0 ? 0 : epoll_target_key(fd);
-                if (!single_key) {
-                    key_count = 0;
-                    break;
+                if (!single_key) break;
+                if (keys == inline_keys &&
+                    key_count == (int)(sizeof(inline_keys) / sizeof(*inline_keys))) {
+                    keys = kmalloc((size_t)ep->fd_count * sizeof(*keys));
+                    if (!keys) break;
+                    memcpy(keys, inline_keys, sizeof(inline_keys));
                 }
-                key_count++;
+                keys[key_count++] = single_key;
             }
-            if (key_count > 1) {
-                keys = kmalloc((size_t)key_count * sizeof(*keys));
-                single_key = 0;
-            }
-            key_count = 0;
-            if (keys) {
-                for (i = 0; i < ep->fd_count; i++) {
-                    if (ep->fds[i].active)
-                        keys[key_count++] = epoll_target_key(ep->fds[i].poll_fd);
-                }
+            if (i != ep->fd_count) {
+                if (keys != inline_keys) kfree(keys);
+                keys = NULL;
+                key_count = 0;
             }
         }
         mutex_unlock(&epoll_lock);
@@ -883,31 +885,31 @@ static int sys_epoll_wait(int epfd, const char *events_ptr, int maxevents) {
                 if (wake) ep->delivery_waiting = 0;
             }
             mutex_unlock(&epoll_lock);
-            kfree(out);
+            if (out != inline_events) kfree(out);
             if (wake) descriptor_ready_notify();
             return count;
         }
         if (timeout == 0) return 0;
         if (timeout > 0 && tick_count - start_tick >= timeout_ticks) {
-            kfree(keys);
+            if (keys != inline_keys) kfree(keys);
             return 0;
         }
         if (task_has_pending_signals()) {
-            kfree(keys);
+            if (keys != inline_keys) kfree(keys);
             return -EINTR;
         }
         wait_ticks = UINT64_MAX;
         if (timeout > 0) {
             elapsed_ticks = tick_count - start_tick;
             if (elapsed_ticks >= timeout_ticks) {
-                kfree(keys);
+                if (keys != inline_keys) kfree(keys);
                 return 0;
             }
             wait_ticks = timeout_ticks - elapsed_ticks;
         }
         wait_ticks = event_descriptor_wait_timeout(wait_ticks, timer_deadline);
-        if (single_key)
-            descriptor_ready_wait_key(ready_generation, wait_ticks, single_key);
+        if (keys == inline_keys)
+            descriptor_ready_wait_borrowed_keys(ready_generation, wait_ticks, keys, key_count);
         else
             descriptor_ready_wait_owned_keys(ready_generation, wait_ticks, keys, key_count);
     }

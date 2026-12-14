@@ -39,6 +39,9 @@ typedef struct ramfs_pages {
 static ramfs_node_t *ramfs_root = NULL;
 static vfs_node_t *ramfs_vfs_root = NULL;
 static dirent_t ramfs_dirent;
+static ramfs_node_t *ramfs_dir_cursor_parent;
+static ramfs_node_t *ramfs_dir_cursor_child;
+static uint64_t ramfs_dir_cursor_index;
 static uint64_t ramfs_next_inode = 1;
 
 static ramfs_stats_t ramfs_stats;
@@ -190,6 +193,7 @@ static void ramfs_destroy_entry_locked(ramfs_node_t *entry) {
     ramfs_node_t **link;
     vfs_node_t *vn;
 
+    if (ramfs_dir_cursor_parent == entry) ramfs_dir_cursor_parent = NULL;
     inode = entry->link_target;
     if (inode) {
         link = &inode->hardlinks;
@@ -758,6 +762,7 @@ int ramfs_create_file(const char *path, uint16_t permissions) {
     node->length = 0;
     
     node->next_sibling = parent->children;
+    ramfs_dir_cursor_parent = NULL;
     parent->children = node;
     parent->mtime = ramfs_get_time();
     
@@ -839,6 +844,7 @@ int ramfs_create_symlink(const char *path, const char *target) {
     node->data_capacity = (uint64_t)target_length + 1;
     node->length = (uint64_t)target_length;
     node->next_sibling = parent->children;
+    ramfs_dir_cursor_parent = NULL;
     parent->children = node;
     parent->mtime = ramfs_get_time();
     ramfs_stats.used_size += node->data_capacity;
@@ -919,6 +925,7 @@ int ramfs_create_symlink_node(vfs_node_t *parent, const char *name,
     node->data_capacity = (uint64_t)target_length + 1;
     node->length = (uint64_t)target_length;
     node->next_sibling = prn->children;
+    ramfs_dir_cursor_parent = NULL;
     prn->children = node;
     prn->mtime = ramfs_get_time();
     ramfs_stats.used_size += node->data_capacity;
@@ -970,6 +977,7 @@ int ramfs_link_node(vfs_node_t *source, vfs_node_t *parent,
     entry->parent = directory;
     entry->limits = directory->limits;
     entry->next_sibling = directory->children;
+    ramfs_dir_cursor_parent = NULL;
     directory->children = entry;
     inode->ctime = ramfs_get_time();
     directory->mtime = inode->ctime;
@@ -1028,6 +1036,7 @@ int ramfs_create_dir(const char *path, uint16_t permissions) {
     node->children = NULL;
     
     node->next_sibling = parent->children;
+    ramfs_dir_cursor_parent = NULL;
     parent->children = node;
     parent->mtime = ramfs_get_time();
     
@@ -1074,6 +1083,7 @@ int ramfs_unlink(const char *path) {
     pp = &parent->children;
     while (*pp) {
         if (*pp == node) {
+            ramfs_dir_cursor_parent = NULL;
             *pp = node->next_sibling;
             break;
         }
@@ -1161,6 +1171,7 @@ static int ramfs_rename_locked(ramfs_node_t *old_parent, const char *old_name,
     new_name_copy = ramfs_strdup_name(new_name, new_len);
     if (!new_name_copy) return RAMFS_ERR_NOMEM;
 
+    ramfs_dir_cursor_parent = NULL;
     if (existing) {
         link = &new_parent->children;
         while (*link != existing) link = &(*link)->next_sibling;
@@ -1897,6 +1908,7 @@ int ramfs_mknod_node(vfs_node_t *parent, const char *name, uint64_t mode) {
     node->mtime = node->atime;
     node->ctime = node->atime;
     node->next_sibling = prn->children;
+    ramfs_dir_cursor_parent = NULL;
     prn->children = node;
     prn->mtime = node->mtime;
     ramfs_limits_add(prn->limits, 0, 1);
@@ -1944,6 +1956,7 @@ int ramfs_exchange_nodes(vfs_node_t *old_parent, const char *old_name,
         new_link = &new_prn->children;
         while (*new_link && *new_link != new_node)
             new_link = &(*new_link)->next_sibling;
+        ramfs_dir_cursor_parent = NULL;
         *old_link = old_node->next_sibling;
         *new_link = new_node->next_sibling;
         old_node->next_sibling = new_prn->children;
@@ -1971,56 +1984,46 @@ int ramfs_exchange_nodes(vfs_node_t *old_parent, const char *old_name,
 }
 
 static dirent_t *ramfs_vfs_readdir(vfs_node_t *node, uint64_t index) {
-    uint64_t adjusted_index;
-    ramfs_node_t *rn;
+    ramfs_node_t *directory;
     ramfs_node_t *child;
     uint64_t count;
-    
+    dirent_t *entry;
+
     if (!node || VFS_GET_TYPE(node->flags) != VFS_DIRECTORY) return NULL;
-    
-    rn = (ramfs_node_t *)node->private_data;
-    if (!rn || rn->type != 1) return NULL;
-    
-    adjusted_index = index;
+    directory = node->private_data;
+    if (!directory || directory->type != RAMFS_NODE_DIR) return NULL;
 
     ramfs_lock();
-    ramfs_node_lock(rn);
-
-    child = rn->children;
-    count = 0;
-
-    while (child) {
-        if (count == adjusted_index) {
-            if (vfs_dirent_set_name_n(&ramfs_dirent, child->name, child->name_len) != 0) {
-                ramfs_node_unlock(rn);
-                ramfs_unlock();
-                return NULL;
-            }
-            ramfs_dirent.inode = (uint64_t)(uintptr_t)child;
-            if (child->type == RAMFS_NODE_DIR) {
-                ramfs_dirent.type = VFS_DIRECTORY;
-            } else if (child->type == RAMFS_NODE_SYMLINK) {
-                ramfs_dirent.type = VFS_SYMLINK;
-            } else if (child->type == RAMFS_NODE_FIFO) {
-                ramfs_dirent.type = VFS_PIPE;
-            } else if (child->type == RAMFS_NODE_SOCKET) {
-                ramfs_dirent.type = VFS_SOCKET;
-            } else {
-                ramfs_dirent.type = VFS_FILE;
-            }
-
-            ramfs_node_unlock(rn);
-            ramfs_unlock();
-            return &ramfs_dirent;
-        }
-        count++;
-        child = child->next_sibling;
+    ramfs_node_lock(directory);
+    if (ramfs_dir_cursor_parent == directory && index >= ramfs_dir_cursor_index) {
+        child = ramfs_dir_cursor_child;
+        count = ramfs_dir_cursor_index;
+    } else {
+        child = directory->children;
+        count = 0;
     }
-
-    ramfs_node_unlock(rn);
+    while (child && count < index) {
+        child = child->next_sibling;
+        count++;
+    }
+    entry = NULL;
+    if (child && vfs_dirent_set_name_n(&ramfs_dirent, child->name, child->name_len) == 0) {
+        entry = &ramfs_dirent;
+        entry->inode = (uint64_t)(uintptr_t)child;
+        if (child->type == RAMFS_NODE_DIR) entry->type = VFS_DIRECTORY;
+        else if (child->type == RAMFS_NODE_SYMLINK) entry->type = VFS_SYMLINK;
+        else if (child->type == RAMFS_NODE_FIFO) entry->type = VFS_PIPE;
+        else if (child->type == RAMFS_NODE_SOCKET) entry->type = VFS_SOCKET;
+        else entry->type = VFS_FILE;
+    }
+    if (!child || entry) {
+        ramfs_dir_cursor_parent = directory;
+        ramfs_dir_cursor_child = child ? child->next_sibling : NULL;
+        ramfs_dir_cursor_index = count + (child != NULL);
+    }
+    ramfs_node_unlock(directory);
     ramfs_unlock();
-
-    return NULL;
+    return entry;
 }
 
 static vfs_node_t *ramfs_vfs_finddir(vfs_node_t *node, const char *name) {
@@ -2040,27 +2043,17 @@ static vfs_node_t *ramfs_vfs_finddir(vfs_node_t *node, const char *name) {
     ramfs_lock();
     ramfs_node_lock(rn);
     
-    child = rn->children;
-    while (child) {
-        if (strcmp(child->name, name) == 0) {
-            result = ramfs_get_vfs_node(child, node);
-            if (result) {
-                result->length = child->length;
-                result->atime = child->atime;
-                result->mtime = child->mtime;
-                result->ctime = child->ctime;
-            }
-            ramfs_node_unlock(rn);
-            ramfs_unlock();
-            return result;
-        }
-        child = child->next_sibling;
+    child = ramfs_find_child(rn, name);
+    result = child ? ramfs_get_vfs_node(child, node) : NULL;
+    if (result) {
+        result->length = child->length;
+        result->atime = child->atime;
+        result->mtime = child->mtime;
+        result->ctime = child->ctime;
     }
-    
     ramfs_node_unlock(rn);
     ramfs_unlock();
-    
-    return NULL;
+    return result;
 }
 
 static void ramfs_setup_vfs_file_callbacks(vfs_node_t *vn) {
@@ -2134,6 +2127,7 @@ static int ramfs_vfs_create(vfs_node_t *parent, const char *name, uint64_t flags
     node->length = 0;
     
     node->next_sibling = prn->children;
+    ramfs_dir_cursor_parent = NULL;
     prn->children = node;
     prn->mtime = ramfs_get_time();
     ramfs_limits_add(prn->limits, 0, 1);
@@ -2420,6 +2414,7 @@ static int ramfs_vfs_unlink(vfs_node_t *parent, const char *name) {
     pp = &prn->children;
     while (*pp) {
         if (*pp == node) {
+            ramfs_dir_cursor_parent = NULL;
             *pp = node->next_sibling;
             break;
         }
@@ -2480,6 +2475,7 @@ static int ramfs_vfs_mkdir(vfs_node_t *parent, const char *name, uint64_t perms)
     node->children = NULL;
     
     node->next_sibling = prn->children;
+    ramfs_dir_cursor_parent = NULL;
     prn->children = node;
     prn->mtime = ramfs_get_time();
     ramfs_limits_add(prn->limits, 0, 1);

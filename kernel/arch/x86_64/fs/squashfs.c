@@ -39,6 +39,14 @@ static uint64_t sqfs_decomp_padded = 0;
 static squashfs_vfs_node_t *sqfs_all_nodes = NULL;
 static int sqfs_access_blocked = 0;
 static squashfs_transfer_cache_t *sqfs_transfer_cache = NULL;
+static uint8_t *sqfs_read_block;
+static uint64_t sqfs_read_block_capacity;
+static uint64_t sqfs_read_block_position = UINT64_MAX;
+static uint64_t sqfs_read_block_stored;
+static int sqfs_read_block_size;
+static uint64_t sqfs_read_inode = UINT64_MAX;
+static uint64_t sqfs_read_index;
+static uint64_t sqfs_read_position;
 
 static void sqfs_track_node(squashfs_vfs_node_t *snode) {
     if (!snode) return;
@@ -182,6 +190,10 @@ KERNEL_RESIDENT void squashfs_flush_cache(void) {
 
     if (!squashfs_initialized) return;
     mutex_lock(&squashfs_lock);
+    kfree(sqfs_read_block);
+    sqfs_read_block = NULL;
+    __atomic_store_n(&sqfs_read_block_capacity, 0, __ATOMIC_RELAXED);
+    sqfs_read_block_position = UINT64_MAX;
     do {
         removed = 0;
         i = 0;
@@ -232,7 +244,7 @@ KERNEL_RESIDENT void squashfs_cache_stats(uint64_t *nodes, uint64_t *capacity, u
     squashfs_vfs_node_t *snode;
     uint8_t *cached_data;
 
-    data = 0;
+    data = __atomic_load_n(&sqfs_read_block_capacity, __ATOMIC_RELAXED);
     for (i = 0; i < sqfs_node_cache_count; i++) {
         if (!sqfs_node_cache[i].node) continue;
         snode = (squashfs_vfs_node_t *)sqfs_node_cache[i].node->private_data;
@@ -973,6 +985,7 @@ static uint64_t squashfs_read_file_data(uint64_t inode_ref, uint64_t offset,
     uint64_t temp_pages;
     int meta_need_free;
     int direct_decomp;
+    int use_read_block;
     int fragment_cached;
 
     metadata = NULL;
@@ -1047,7 +1060,12 @@ static uint64_t squashfs_read_file_data(uint64_t inode_ref, uint64_t offset,
     if (sqfs_transfer_cache && first_block < block_count)
         sqfs_transfer_cache->fragment_valid = 0;
 
-    for (i = 0; i < first_block; i++) {
+    i = 0;
+    if (sqfs_read_inode == inode_ref && sqfs_read_index <= first_block) {
+        i = sqfs_read_index;
+        data_pos = sqfs_read_position;
+    }
+    for (; i < first_block; i++) {
         entry_size = read_u32(block_list + i * 4);
         stored_size = entry_size & 0x00FFFFFF;
         if (stored_size == 0 || stored_size > block_size * 2) {
@@ -1060,6 +1078,10 @@ static uint64_t squashfs_read_file_data(uint64_t inode_ref, uint64_t offset,
         }
         data_pos += stored_size;
     }
+
+    sqfs_read_inode = inode_ref;
+    sqfs_read_index = first_block;
+    sqfs_read_position = data_pos;
 
     for (i = first_block; i < block_count && bytes_read < to_read; i++) {
         entry_size = read_u32(block_list + i * 4);
@@ -1092,6 +1114,7 @@ static uint64_t squashfs_read_file_data(uint64_t inode_ref, uint64_t offset,
             }
 
             if (compressed) {
+                use_read_block = 0;
                 direct_decomp = block_offset == 0 &&
                                 copy_len == uncompressed_size &&
                                 bytes_read + uncompressed_size <=
@@ -1099,27 +1122,40 @@ static uint64_t squashfs_read_file_data(uint64_t inode_ref, uint64_t offset,
                 if (direct_decomp) {
                     temp = buffer + bytes_read;
                     temp_size = uncompressed_size;
-                    temp_phys = 0;
-                    temp_pages = 0;
                 } else {
                     temp_size = uncompressed_size + SQFS_DECOMP_PAD;
-                    if (temp_size == 0) temp_size = 1;
-                    temp = sqfs_temp_alloc(temp_size, &temp_phys,
-                                           &temp_pages);
-                    if (!temp) break;
+                    if (temp_size > sqfs_read_block_capacity) {
+                        temp = krealloc(sqfs_read_block, temp_size);
+                        if (!temp) break;
+                        sqfs_read_block = temp;
+                        __atomic_store_n(&sqfs_read_block_capacity, temp_size,
+                                         __ATOMIC_RELAXED);
+                    }
+                    temp = sqfs_read_block;
+                    use_read_block = 1;
                 }
-                decomp_ret = squashfs_decompress(squashfs_ctx.base + data_pos, stored_size, temp, temp_size, squashfs_ctx.compression_id);
+                if (use_read_block && sqfs_read_block_position == data_pos &&
+                    sqfs_read_block_stored == stored_size) {
+                    decomp_ret = sqfs_read_block_size;
+                } else {
+                    if (use_read_block) sqfs_read_block_position = UINT64_MAX;
+                    decomp_ret = squashfs_decompress(squashfs_ctx.base + data_pos,
+                        stored_size, temp, temp_size, squashfs_ctx.compression_id);
+                }
                 if (decomp_ret < 0) {
                     sqfs_decomp_failures++;
                     printf("SQUASHFS: decompression failed for block[%u] stored=%u uncomp=%u\n", i, stored_size, uncompressed_size);
-                    if (temp_phys) sqfs_temp_free(temp, temp_phys, temp_pages);
                     break;
                 }
                 if ((uint64_t)decomp_ret > uncompressed_size) {
                     sqfs_decomp_oversize++;
                     printf("SQUASHFS: decompression failed for block[%u] stored=%u uncomp=%u\n", i, stored_size, uncompressed_size);
-                    if (temp_phys) sqfs_temp_free(temp, temp_phys, temp_pages);
                     break;
+                }
+                if (use_read_block) {
+                    sqfs_read_block_size = decomp_ret;
+                    sqfs_read_block_stored = stored_size;
+                    sqfs_read_block_position = data_pos;
                 }
                 if ((uint64_t)decomp_ret > uncompressed_size - (uncompressed_size < SQFS_DECOMP_PAD ? uncompressed_size : SQFS_DECOMP_PAD)) {
                     sqfs_decomp_padded++;
@@ -1134,7 +1170,6 @@ static uint64_t squashfs_read_file_data(uint64_t inode_ref, uint64_t offset,
                 if (copy_len > 0 && !direct_decomp) {
                     memcpy(buffer + bytes_read, temp + block_offset, copy_len);
                 }
-                if (temp_phys) sqfs_temp_free(temp, temp_phys, temp_pages);
             } else {
                 if (data_pos + block_offset + copy_len > squashfs_ctx.size) {
                     printf("SQUASHFS: uncompressed read exceeds image\n");
@@ -1145,6 +1180,10 @@ static uint64_t squashfs_read_file_data(uint64_t inode_ref, uint64_t offset,
             bytes_read += copy_len;
         }
 
+        if (bytes_read < to_read) {
+            sqfs_read_index = i + 1;
+            sqfs_read_position = data_pos + stored_size;
+        }
         data_pos += stored_size;
         cur_offset += uncompressed_size;
     }
@@ -1854,6 +1893,7 @@ void KERNEL_INIT squashfs_init(uint64_t mod_start, uint64_t mod_end) {
     squashfs_vfs_node_t *root_snode;
 
     mutex_init(&squashfs_lock);
+    sqfs_read_inode = UINT64_MAX;
     mod_size = mod_end - mod_start;
     start_page = mod_start & ~0xFFF;
     end_page = (mod_end + 0xFFF) & ~0xFFF;

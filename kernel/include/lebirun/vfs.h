@@ -161,6 +161,7 @@ typedef struct vfs_fs_type {
 typedef struct {
     char *path;
     char *device;
+    size_t path_length;
     vfs_node_t *root;
     vfs_node_t *covered;
     vfs_fs_type_t *fs_type;

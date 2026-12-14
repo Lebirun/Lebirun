@@ -75,20 +75,21 @@ int ipv4_is_local(netif_t *netif, ipv4_addr_t ip) {
     return (local & mask) == (target & mask);
 }
 
-int ipv4_send(netif_t *netif, ipv4_addr_t dest, uint8_t protocol, uint8_t *data, uint64_t len, uint8_t ttl) {
+int ipv4_send_frame(netif_t *netif, ipv4_addr_t dest, uint8_t protocol,
+                    uint8_t *frame, uint64_t len, uint8_t ttl) {
     uint64_t total_len;
     uint8_t *packet;
     ipv4_header_t *ip;
     mac_addr_t dest_mac;
     ipv4_addr_t next_hop;
-    int result;
+    netif_t *lo;
+    uint8_t *transport;
 
-    if (!netif || (!data && len != 0)) return -1;
+    if (!netif || !frame) return -1;
     if (len > ETH_MTU - sizeof(ipv4_header_t)) return -1;
 
     total_len = sizeof(ipv4_header_t) + len;
-    packet = (uint8_t *)kmalloc(total_len);
-    if (!packet) return -1;
+    packet = frame + ETH_HEADER_LEN;
 
     ip = (ipv4_header_t *)packet;
     ip->version_ihl = 0x45;
@@ -104,13 +105,10 @@ int ipv4_send(netif_t *netif, ipv4_addr_t dest, uint8_t protocol, uint8_t *data,
 
     ip->checksum = ipv4_checksum(ip, sizeof(ipv4_header_t));
 
-    memcpy(packet + sizeof(ipv4_header_t), data, len);
-
     if (dest.octets[0] == 127) {
-        netif_t *lo = netif_find("lo");
+        lo = netif_find("lo");
         if (lo && lo->link_up) {
             if (ip->src.octets[0] != 127) {
-                uint8_t *transport;
                 ip->src = lo->ipv4;
                 transport = packet + sizeof(ipv4_header_t);
                 if (protocol == IP_PROTO_UDP && len >= 8) {
@@ -130,10 +128,8 @@ int ipv4_send(netif_t *netif, ipv4_addr_t dest, uint8_t protocol, uint8_t *data,
                 ip->checksum = ipv4_checksum(ip, sizeof(ipv4_header_t));
             }
             ipv4_receive(lo, packet, total_len);
-            kfree(packet);
             return 0;
         }
-        kfree(packet);
         return -1;
     }
 
@@ -150,19 +146,30 @@ int ipv4_send(netif_t *netif, ipv4_addr_t dest, uint8_t protocol, uint8_t *data,
             if (ipv4_eq(next_hop, dest) && !ipv4_eq(netif->gateway, IPV4_ZERO)) {
                 next_hop = netif->gateway;
                 if (arp_resolve(netif, next_hop, &dest_mac) < 0) {
-                    kfree(packet);
                     return -1;
                 }
             } else {
-                kfree(packet);
                 return -1;
             }
         }
     }
 
-    result = eth_send(netif, dest_mac, ETH_TYPE_IPV4, packet, total_len);
-    kfree(packet);
+    return eth_send_frame(netif, dest_mac, ETH_TYPE_IPV4, frame,
+                          total_len + ETH_HEADER_LEN);
+}
 
+int ipv4_send(netif_t *netif, ipv4_addr_t dest, uint8_t protocol,
+              uint8_t *data, uint64_t len, uint8_t ttl) {
+    uint8_t *frame;
+    int result;
+
+    if (!netif || (!data && len) || len > ETH_MTU - sizeof(ipv4_header_t))
+        return -1;
+    frame = kmalloc(IPV4_TX_HEADROOM + len);
+    if (!frame) return -1;
+    if (len) memcpy(frame + IPV4_TX_HEADROOM, data, len);
+    result = ipv4_send_frame(netif, dest, protocol, frame, len, ttl);
+    kfree(frame);
     return result;
 }
 

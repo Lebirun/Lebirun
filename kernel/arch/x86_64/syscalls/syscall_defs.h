@@ -498,6 +498,7 @@ int syscall_faccessat(int dirfd, const char *path, int mode);
 #define SYSCALL_PTRACE 357
 #define SYSCALL_GETCPU 358
 #define SYSCALL_RMDIR 359
+#define SYSCALL_SENDMMSG 10059
 
 #define NR_SYSCALLS 300
 

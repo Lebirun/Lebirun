@@ -1088,9 +1088,27 @@ static int sys_execve(uint64_t path_ptr, const char *argv_ptr,
     ret = posix_copy_user_string(&path, (const char *)path_addr, exec_budget, NULL);
     if (ret != 0) return ret;
 
+    node = vfs_namei(path);
+    if (!node) {
+        kfree(path);
+        return -ENOENT;
+    }
+    if (vfs_get_mount_flags_for_node(node) & VFS_MS_NOEXEC) {
+        vfs_release(node);
+        kfree(path);
+        return -EACCES;
+    }
+    vfs_open(node, 0);
+    if (VFS_GET_TYPE(node->flags) == VFS_DIRECTORY ||
+        ((node->mask & ~7ULL) && vfs_check_perm(node, VFS_PERM_EXEC) < 0)) {
+        vfs_close(node);
+        kfree(path);
+        return -EACCES;
+    }
     ret = posix_copy_user_string_array(&argv, &argc, argv_addr,
                                        &exec_budget);
     if (ret != 0) {
+        vfs_close(node);
         kfree(path);
         return ret;
     }
@@ -1099,33 +1117,11 @@ static int sys_execve(uint64_t path_ptr, const char *argv_ptr,
                                        &exec_budget);
     if (ret != 0) {
         posix_free_string_array(argv, argc);
+        vfs_close(node);
         kfree(path);
         return ret;
     }
 
-    node = vfs_namei(path);
-    if (!node) {
-        posix_free_string_array(envp, envc);
-        posix_free_string_array(argv, argc);
-        kfree(path);
-        return -ENOENT;
-    }
-    if (vfs_get_mount_flags_for_node(node) & VFS_MS_NOEXEC) {
-        vfs_release(node);
-        posix_free_string_array(envp, envc);
-        posix_free_string_array(argv, argc);
-        kfree(path);
-        return -EACCES;
-    }
-    vfs_open(node, 0);
-    if (VFS_GET_TYPE(node->flags) == VFS_DIRECTORY ||
-        ((node->mask & ~7ULL) && vfs_check_perm(node, VFS_PERM_EXEC) < 0)) {
-        vfs_close(node);
-        posix_free_string_array(envp, envc);
-        posix_free_string_array(argv, argc);
-        kfree(path);
-        return -EACCES;
-    }
     size = node->length;
     if (size == 0) {
         vfs_close(node);

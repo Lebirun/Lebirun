@@ -50,16 +50,18 @@ int udp_send(netif_t *netif, ipv4_addr_t dest, uint16_t src_port, uint16_t dest_
 
 int udp_send_from(netif_t *netif, ipv4_addr_t src, ipv4_addr_t dest, uint16_t src_port, uint16_t dest_port, uint8_t *data, uint64_t len, uint8_t ttl) {
     uint64_t udp_len;
+    uint8_t *frame;
     uint8_t *packet;
     udp_header_t *udp;
     int result;
 
     if (!netif || (!data && len != 0)) return -1;
-    if (len > UINT16_MAX - sizeof(udp_header_t)) return -1;
+    if (len > ETH_MTU - sizeof(ipv4_header_t) - sizeof(udp_header_t)) return -1;
 
     udp_len = sizeof(udp_header_t) + len;
-    packet = (uint8_t *)kmalloc(udp_len);
-    if (!packet) return -1;
+    frame = kmalloc(IPV4_TX_HEADROOM + udp_len);
+    if (!frame) return -1;
+    packet = frame + IPV4_TX_HEADROOM;
 
     udp = (udp_header_t *)packet;
     udp->src_port = htons(src_port);
@@ -73,8 +75,8 @@ int udp_send_from(netif_t *netif, ipv4_addr_t src, ipv4_addr_t dest, uint16_t sr
                                             packet, udp_len);
     if (udp->checksum == 0) udp->checksum = 0xFFFF;
 
-    result = ipv4_send(netif, dest, IP_PROTO_UDP, packet, udp_len, ttl);
-    kfree(packet);
+    result = ipv4_send_frame(netif, dest, IP_PROTO_UDP, frame, udp_len, ttl);
+    kfree(frame);
 
     return result;
 }

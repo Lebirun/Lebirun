@@ -1,5 +1,6 @@
 #include "syscall_defs.h"
 #include <lebirun/task.h>
+#include <stddef.h>
 #include <lebirun/ring_copy.h>
 #include <lebirun/pit.h>
 #include <lebirun/drivers/net/tcp.h>
@@ -185,6 +186,14 @@ struct msghdr {
     int msg_control_padding;
     int msg_flags;
 };
+
+struct mmsghdr {
+    struct msghdr msg_hdr;
+    unsigned int msg_len;
+};
+
+_Static_assert(offsetof(struct mmsghdr, msg_len) == 56 &&
+               sizeof(struct mmsghdr) == 64, "mmsghdr ABI");
 
 struct timeval {
     long tv_sec;
@@ -721,8 +730,13 @@ static int socket_reserve_buffer(uint8_t **buffer, uint32_t *capacity,
     if (additional > limit - used) return -ENOMEM;
     required = used + additional;
     if (required <= *capacity) return 0;
-    new_capacity = (uint32_t)required;
-    new_buffer = (uint8_t *)kmalloc(new_capacity);
+    new_capacity = *capacity > limit / 2 ? limit : *capacity * 2;
+    if (new_capacity < required) new_capacity = (uint32_t)required;
+    new_buffer = kmalloc(new_capacity);
+    if (!new_buffer && new_capacity > required) {
+        new_capacity = (uint32_t)required;
+        new_buffer = kmalloc(new_capacity);
+    }
     if (!new_buffer) return -ENOMEM;
     ring_copy_out(new_buffer, *buffer, *capacity, *head, used);
     kfree(*buffer);
@@ -2497,6 +2511,32 @@ static int sys_sendmsg(int sockfd, const char *msg_ptr, int flags) {
     return result;
 }
 
+static int sys_sendmmsg(int fd, uint64_t messages, unsigned int count, int flags) {
+    struct mmsghdr *message;
+    unsigned int sent;
+    unsigned int length;
+    int result;
+
+    if (!count) return 0;
+    if (count > INT32_MAX) return -EINVAL;
+    result = 0;
+    for (sent = 0; sent < count; sent++, messages += sizeof(*message)) {
+        if (messages >= KERNEL_VMA || KERNEL_VMA - messages < sizeof(*message)) {
+            result = -EFAULT;
+            break;
+        }
+        message = (struct mmsghdr *)(uintptr_t)messages;
+        result = sys_sendmsg(fd, (const char *)&message->msg_hdr, flags);
+        if (result < 0) break;
+        length = (unsigned int)result;
+        if (copy_to_user(&message->msg_len, &length, sizeof(length)) < 0) {
+            result = -EFAULT;
+            break;
+        }
+    }
+    return sent ? (int)sent : result;
+}
+
 static int socket_receive_buffer(int sockfd, const char *buf_ptr, int len,
                                   int flags, uint64_t src_addr_ptr,
                                   uint64_t addrlen_ptr, int kernel_buffer) {
@@ -3483,6 +3523,7 @@ void syscalls_socket_init(void) {
     syscall_table_set(SYSCALL_GETPEERNAME, (void *)(sys_getpeername));
     syscall_table_set(SYSCALL_SENDTO, (void *)(sys_sendto));
     syscall_table_set(SYSCALL_SENDMSG, (void *)(sys_sendmsg));
+    syscall_table_set(SYSCALL_SENDMMSG, (void *)(sys_sendmmsg));
     syscall_table_set(SYSCALL_RECVFROM, (void *)(sys_recvfrom));
     syscall_table_set(SYSCALL_RECVMSG, (void *)(sys_recvmsg));
     syscall_table_set(SYSCALL_SHUTDOWN, (void *)(sys_shutdown));

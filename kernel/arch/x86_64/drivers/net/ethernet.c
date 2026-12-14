@@ -5,29 +5,30 @@
 #include <lebirun/mem_map.h>
 #include <string.h>
 
-int eth_send(netif_t *netif, mac_addr_t dest, uint16_t ethertype, uint8_t *data, uint64_t len) {
-    uint64_t frame_len;
-    uint8_t *frame;
+int eth_send_frame(netif_t *netif, mac_addr_t dest, uint16_t ethertype,
+                   uint8_t *frame, uint64_t len) {
     eth_header_t *eth;
-    int result;
 
-    if (!netif || !netif->send || (!data && len != 0)) return -1;
-    if (len > ETH_MTU) return -1;
-
-    frame_len = ETH_HEADER_LEN + len;
-    frame = (uint8_t *)kmalloc(frame_len);
-    if (!frame) return -1;
-
+    if (!netif || !netif->send || !frame ||
+        len < ETH_HEADER_LEN || len > ETH_HEADER_LEN + ETH_MTU) return -1;
     eth = (eth_header_t *)frame;
     memcpy(&eth->dest, &dest, ETH_ALEN);
     memcpy(&eth->src, &netif->mac, ETH_ALEN);
     eth->ethertype = htons(ethertype);
+    return netif->send(netif, frame, len);
+}
 
-    memcpy(frame + ETH_HEADER_LEN, data, len);
+int eth_send(netif_t *netif, mac_addr_t dest, uint16_t ethertype,
+             uint8_t *data, uint64_t len) {
+    uint8_t *frame;
+    int result;
 
-    result = netif->send(netif, frame, frame_len);
+    if (!netif || !netif->send || (!data && len) || len > ETH_MTU) return -1;
+    frame = kmalloc(ETH_HEADER_LEN + len);
+    if (!frame) return -1;
+    if (len) memcpy(frame + ETH_HEADER_LEN, data, len);
+    result = eth_send_frame(netif, dest, ethertype, frame, ETH_HEADER_LEN + len);
     kfree(frame);
-
     return result;
 }
 

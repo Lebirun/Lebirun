@@ -275,13 +275,13 @@ typedef struct tcp_listener {
 } tcp_listener_t;
 
 typedef struct tcp_retx_seg {
-    uint8_t *data;
     uint64_t len;
     uint32_t seq;
     uint64_t send_time;
     uint32_t retries;
     uint8_t sacked;
     struct tcp_retx_seg *next;
+    uint8_t data[];
 } tcp_retx_seg_t;
 
 typedef struct tcp_socket {

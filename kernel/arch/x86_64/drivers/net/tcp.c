@@ -76,13 +76,9 @@ static void tcp_retx_queue_add(tcp_socket_t *sock, uint8_t *data, uint64_t len, 
     tcp_retx_seg_t *seg;
 
     if (!sock || !data || len == 0) return;
-    seg = (tcp_retx_seg_t *)kmalloc(sizeof(tcp_retx_seg_t));
+    if (len > SIZE_MAX - sizeof(*seg)) return;
+    seg = kmalloc(sizeof(*seg) + len);
     if (!seg) return;
-    seg->data = (uint8_t *)kmalloc(len);
-    if (!seg->data) {
-        kfree(seg);
-        return;
-    }
     memcpy(seg->data, data, len);
     seg->len = len;
     seg->seq = seq;
@@ -137,7 +133,6 @@ static void tcp_retx_queue_ack(tcp_socket_t *sock, uint32_t ack_num) {
         if (!sock->retx_head)
             sock->retx_tail = NULL;
         sock->retx_count--;
-        kfree(seg->data);
         kfree(seg);
     }
     if (rtt) tcp_rtt_sample(sock, rtt - 1);
@@ -220,7 +215,6 @@ static void tcp_retx_queue_free(tcp_socket_t *sock) {
     seg = sock->retx_head;
     while (seg) {
         next = seg->next;
-        kfree(seg->data);
         kfree(seg);
         seg = next;
     }
@@ -229,7 +223,6 @@ static void tcp_retx_queue_free(tcp_socket_t *sock) {
     sock->retx_count = 0;
     while ((seg = sock->ooo_head)) {
         sock->ooo_head = seg->next;
-        kfree(seg->data);
         kfree(seg);
     }
 }
@@ -369,6 +362,7 @@ static uint16_t tcp_alloc_port(void) {
 static int tcp_send_segment(tcp_socket_t *sock, uint8_t flags, uint8_t *data, uint64_t len) {
     uint64_t header_len;
     uint64_t tcp_len;
+    uint8_t *frame;
     uint8_t *packet;
     tcp_header_t *tcp;
     int result;
@@ -405,10 +399,11 @@ static int tcp_send_segment(tcp_socket_t *sock, uint8_t flags, uint8_t *data, ui
         opt_len = tcp_sack_opts(sock, opts);
     }
     header_len = 20 + opt_len;
-    if (len > 65535 - header_len) return -1;
+    if (len > ETH_MTU - sizeof(ipv4_header_t) - header_len) return -1;
     tcp_len = header_len + len;
-    packet = (uint8_t *)kmalloc(tcp_len);
-    if (!packet) return -1;
+    frame = kmalloc(IPV4_TX_HEADROOM + tcp_len);
+    if (!frame) return -1;
+    packet = frame + IPV4_TX_HEADROOM;
 
     {
         uint64_t f = tcp_lock_irqsave();
@@ -441,8 +436,9 @@ static int tcp_send_segment(tcp_socket_t *sock, uint8_t flags, uint8_t *data, ui
 
     if (flags & (TCP_FLAG_SYN | TCP_FLAG_FIN)) sock->send_next++;
     if (len > 0) sock->send_next += (uint32_t)len;
-    result = ipv4_send(sock->netif, sock->remote_ip, IP_PROTO_TCP, packet, tcp_len, sock->ttl);
-    kfree(packet);
+    result = ipv4_send_frame(sock->netif, sock->remote_ip, IP_PROTO_TCP,
+                             frame, tcp_len, sock->ttl);
+    kfree(frame);
 
     if (result != 0) {
         sock->send_next -= (uint32_t)len;
@@ -904,13 +900,9 @@ static void tcp_ooo_add(tcp_socket_t *sock, uint32_t seq, uint8_t *data, uint64_
     pp = &sock->ooo_head;
     while (*pp && (int32_t)((*pp)->seq - seq) < 0) pp = &(*pp)->next;
     if (*pp && (*pp)->seq == seq && (*pp)->len >= len) return;
-    seg = (tcp_retx_seg_t *)kmalloc(sizeof(tcp_retx_seg_t));
+    if (len > SIZE_MAX - sizeof(*seg)) return;
+    seg = kmalloc(sizeof(*seg) + len);
     if (!seg) return;
-    seg->data = (uint8_t *)kmalloc(len);
-    if (!seg->data) {
-        kfree(seg);
-        return;
-    }
     memcpy(seg->data, data, len);
     seg->seq = seq;
     seg->len = len;
@@ -928,7 +920,6 @@ static void tcp_ooo_drain(tcp_socket_t *sock) {
             tcp_rx_append(sock, seg->data + off, seg->len - off) < seg->len - off)
             break;
         sock->ooo_head = seg->next;
-        kfree(seg->data);
         kfree(seg);
     }
 }

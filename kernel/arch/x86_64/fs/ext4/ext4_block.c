@@ -38,14 +38,72 @@ static void ext4_set_super_free_blocks(ext4_fs_t *fs, uint64_t count) {
         fs->sb.s_free_blocks_count_hi = (uint32_t)(count >> 32);
 }
 
-static int find_cache_entry(ext4_fs_t *fs, uint64_t block) {
-    int i;
+static uint32_t *ext4_cache_bucket(ext4_fs_t *fs, uint64_t block) {
+    block ^= block >> 32;
+    return &fs->block_cache_hash[block % fs->block_cache_buckets];
+}
 
-    for (i = 0; i < (int)fs->block_cache_count; i++) {
-        if (fs->block_cache[i].data && fs->block_cache[i].block_num == block) {
-            return i;
+static void ext4_cache_insert(ext4_fs_t *fs, uint32_t index) {
+    ext4_block_cache_entry_t *entry;
+    uint32_t *bucket;
+
+    if (!fs->block_cache_buckets) return;
+    entry = &fs->block_cache[index];
+    bucket = ext4_cache_bucket(fs, entry->block_num);
+    entry->hash_next = *bucket;
+    *bucket = index + 1;
+}
+
+static void ext4_cache_remove(ext4_fs_t *fs, ext4_block_cache_entry_t *entry) {
+    uint32_t *link;
+    uint32_t index;
+
+    if (!entry->data || !fs->block_cache_buckets) return;
+    index = (uint32_t)(entry - fs->block_cache) + 1;
+    link = ext4_cache_bucket(fs, entry->block_num);
+    while (*link && *link != index)
+        link = &fs->block_cache[*link - 1].hash_next;
+    if (*link) *link = entry->hash_next;
+}
+
+static void ext4_cache_reindex(ext4_fs_t *fs) {
+    uint32_t *buckets;
+    uint32_t i;
+
+    if (!fs->block_cache_count) {
+        kfree(fs->block_cache_hash);
+        fs->block_cache_hash = NULL;
+        fs->block_cache_buckets = 0;
+        return;
+    }
+    if (fs->block_cache_buckets != fs->block_cache_count) {
+        buckets = krealloc(fs->block_cache_hash,
+                           (size_t)fs->block_cache_count * sizeof(*buckets));
+        if (buckets) {
+            fs->block_cache_hash = buckets;
+            fs->block_cache_buckets = fs->block_cache_count;
         }
     }
+    if (!fs->block_cache_buckets) return;
+    memset(fs->block_cache_hash, 0,
+           (size_t)fs->block_cache_buckets * sizeof(*buckets));
+    for (i = 0; i < fs->block_cache_count; i++)
+        if (fs->block_cache[i].data) ext4_cache_insert(fs, i);
+}
+
+static int find_cache_entry(ext4_fs_t *fs, uint64_t block) {
+    uint32_t next;
+    uint32_t i;
+
+    if (fs->block_cache_buckets) {
+        for (next = *ext4_cache_bucket(fs, block); next;
+             next = fs->block_cache[next - 1].hash_next)
+            if (fs->block_cache[next - 1].block_num == block) return (int)(next - 1);
+        return -1;
+    }
+    for (i = 0; i < fs->block_cache_count; i++)
+        if (fs->block_cache[i].data && fs->block_cache[i].block_num == block)
+            return (int)i;
     return -1;
 }
 
@@ -77,6 +135,7 @@ static void ext4_free_cache_data(ext4_fs_t *fs, uint8_t *data) {
 
 static void ext4_discard_cache_entry(ext4_fs_t *fs,
                                       ext4_block_cache_entry_t *entry) {
+    ext4_cache_remove(fs, entry);
     if (entry->data) ext4_free_cache_data(fs, entry->data);
     memset(entry, 0, sizeof(*entry));
 }
@@ -134,6 +193,7 @@ retry:
             (uint64_t)(new_count - old_count) * sizeof(ext4_block_cache_entry_t));
         fs->block_cache = new_cache;
         fs->block_cache_count = new_count;
+        ext4_cache_reindex(fs);
         return (int)old_count;
     }
 
@@ -362,7 +422,6 @@ int ext4_write_blocks(ext4_fs_t *fs, uint64_t block, uint32_t count, const void 
 
 uint8_t *ext4_get_block(ext4_fs_t *fs, uint64_t block) {
     uint8_t *data;
-    int cached_idx;
     int idx;
     
     idx = find_cache_entry(fs, block);
@@ -379,6 +438,7 @@ uint8_t *ext4_get_block(ext4_fs_t *fs, uint64_t block) {
     }
 
     data = fs->block_cache[idx].data;
+    ext4_cache_remove(fs, &fs->block_cache[idx]);
     memset(&fs->block_cache[idx], 0, sizeof(fs->block_cache[idx]));
     if (!data) {
         data = ext4_alloc_cache_data(fs);
@@ -392,29 +452,12 @@ uint8_t *ext4_get_block(ext4_fs_t *fs, uint64_t block) {
         return NULL;
     }
 
-    idx = find_cache_entry(fs, block);
-    if (idx < 0) {
-        idx = find_free_cache_entry(fs);
-        cached_idx = find_cache_entry(fs, block);
-        if (cached_idx < 0) {
-            if (idx < 0) {
-                ext4_free_cache_data(fs, data);
-                return NULL;
-            }
-            ext4_discard_cache_entry(fs, &fs->block_cache[idx]);
-            fs->block_cache[idx].data = data;
-            fs->block_cache[idx].block_num = block;
-            fs->block_cache[idx].ref_count = 1;
-            fs->block_cache[idx].last_access = ++fs->cache_tick;
-            return data;
-        }
-        idx = cached_idx;
-    }
-
-    fs->block_cache[idx].ref_count++;
+    fs->block_cache[idx].data = data;
+    fs->block_cache[idx].block_num = block;
+    fs->block_cache[idx].ref_count = 1;
     fs->block_cache[idx].last_access = ++fs->cache_tick;
-    ext4_free_cache_data(fs, data);
-    return fs->block_cache[idx].data;
+    ext4_cache_insert(fs, (uint32_t)idx);
+    return data;
 }
 
 uint8_t *ext4_get_block_overwrite(ext4_fs_t *fs, uint64_t block) {
@@ -433,6 +476,7 @@ uint8_t *ext4_get_block_overwrite(ext4_fs_t *fs, uint64_t block) {
         return NULL;
     }
 
+    ext4_cache_remove(fs, &fs->block_cache[idx]);
     if (!fs->block_cache[idx].data) {
         fs->block_cache[idx].data = ext4_alloc_cache_data(fs);
         if (!fs->block_cache[idx].data) {
@@ -444,6 +488,7 @@ uint8_t *ext4_get_block_overwrite(ext4_fs_t *fs, uint64_t block) {
     fs->block_cache[idx].ref_count = 1;
     fs->block_cache[idx].dirty = false;
     fs->block_cache[idx].last_access = ++fs->cache_tick;
+    ext4_cache_insert(fs, (uint32_t)idx);
 
     return fs->block_cache[idx].data;
 }
@@ -513,6 +558,7 @@ void ext4_compact_block_cache(ext4_fs_t *fs) {
         kfree(fs->block_cache);
         fs->block_cache = NULL;
         fs->block_cache_count = 0;
+        ext4_cache_reindex(fs);
         return;
     }
     cache = (ext4_block_cache_entry_t *)krealloc(
@@ -520,6 +566,7 @@ void ext4_compact_block_cache(ext4_fs_t *fs) {
         (uint64_t)write_index * sizeof(ext4_block_cache_entry_t));
     if (cache) fs->block_cache = cache;
     fs->block_cache_count = write_index;
+    if (read_index != write_index) ext4_cache_reindex(fs);
 }
 
 void ext4_mark_block_dirty(ext4_fs_t *fs, uint64_t block) {
@@ -672,6 +719,9 @@ void ext4_drop_block_cache(ext4_fs_t *fs) {
     int i;
 
     if (!fs) return;
+    kfree(fs->block_cache_hash);
+    fs->block_cache_hash = NULL;
+    fs->block_cache_buckets = 0;
     for (i = 0; i < (int)fs->block_cache_count; i++) {
         ext4_discard_cache_entry(fs, &fs->block_cache[i]);
     }

@@ -232,24 +232,18 @@ static const vfs_node_ops_t root_ops = {
 
 static int vfs_grow_mounts(vfs_mnt_ns_t *ns) {
     int new_cap;
-    int i;
     vfs_mount_t *new_mounts;
 
     if (!ns) return -1;
     if (ns->capacity == INT32_MAX) return -1;
-    new_cap = ns->capacity + 1;
+    new_cap = ns->capacity > INT32_MAX - ns->capacity / 2 - 1 ?
+              INT32_MAX : ns->capacity + ns->capacity / 2 + 1;
     if (new_cap <= ns->capacity) return -1;
     if ((uint64_t)new_cap > UINT64_MAX / sizeof(vfs_mount_t)) return -1;
     new_mounts = (vfs_mount_t *)krealloc(ns->mounts, new_cap * sizeof(vfs_mount_t));
     if (!new_mounts) return -1;
-    for (i = ns->capacity; i < new_cap; i++) {
-        new_mounts[i].in_use = 0;
-        new_mounts[i].path = NULL;
-        new_mounts[i].device = NULL;
-        new_mounts[i].root = NULL;
-        new_mounts[i].covered = NULL;
-        new_mounts[i].fs_type = NULL;
-    }
+    memset(new_mounts + ns->capacity, 0,
+           (size_t)(new_cap - ns->capacity) * sizeof(*new_mounts));
     ns->mounts = new_mounts;
     ns->capacity = new_cap;
     return 0;
@@ -353,6 +347,7 @@ static int vfs_mount_set_strings(vfs_mount_t *mount, const char *path, const cha
     memcpy(strings + path_len + 1, device ? device : "", device_len + 1);
     if (mount->path) kfree(mount->path);
     mount->path = strings;
+    mount->path_length = path_len;
     mount->device = strings + path_len + 1;
     return 0;
 }
@@ -361,6 +356,7 @@ static void vfs_mount_clear_strings(vfs_mount_t *mount) {
     if (!mount) return;
     if (mount->path) kfree(mount->path);
     mount->path = NULL;
+    mount->path_length = 0;
     mount->device = NULL;
 }
 
@@ -523,14 +519,8 @@ int vfs_mount_flags(const char *device, const char *mountpoint, const char *fs_t
     }
     
     if (slot < 0) {
-        if (vfs_grow_mounts(ns) == 0) {
-            for (i = 0; i < ns->capacity; i++) {
-                if (!ns->mounts[i].in_use) {
-                    slot = i;
-                    break;
-                }
-            }
-        }
+        i = ns->capacity;
+        if (vfs_grow_mounts(ns) == 0) slot = i;
     }
 
     if (slot < 0) {
@@ -1331,7 +1321,7 @@ static vfs_mount_t *find_mount_for_path(const char *path) {
     for (i = 0; i < ns->capacity; i++) {
         if (!ns->mounts[i].in_use) continue;
         
-        len = strlen(ns->mounts[i].path);
+        len = ns->mounts[i].path_length;
         if (len <= best_len) continue;
         if (strncmp(path, ns->mounts[i].path, len) == 0) {
             if (path[len] == '\0' || path[len] == '/' || 
@@ -1536,7 +1526,7 @@ static vfs_node_t *vfs_namei_once_dynamic(char *resolved,
     mount = find_mount_for_path(resolved);
     if (mount && mount->root) {
         node = mount->root;
-        remaining = resolved + strlen(mount->path);
+        remaining = resolved + mount->path_length;
         if (*remaining == '/') remaining++;
     } else {
         node = vfs_root;

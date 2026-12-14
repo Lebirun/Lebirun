@@ -38,12 +38,14 @@ typedef struct {
     inotify_queued_event_t *tail;
     uint64_t queue_count;
     uint64_t sequence;
+    uint64_t identity;
     int overflowed;
 } inotify_instance_t;
 
 static inotify_instance_t *inotify_instances;
 static int inotify_capacity;
 static int inotify_instance_count;
+static uint64_t inotify_instance_identity;
 static mutex_t inotify_lock;
 
 static uint64_t inotify_max_instances = 128;
@@ -173,6 +175,7 @@ static int inotify_create(int flags) {
     inotify_instances[index].in_use = 1;
     inotify_instances[index].owner_pid = current_task ? current_task->pid : 0;
     inotify_instances[index].flags = flags;
+    inotify_instances[index].identity = ++inotify_instance_identity;
     inotify_instances[index].next_wd = 1;
     __atomic_add_fetch(&inotify_instance_count, 1, __ATOMIC_RELEASE);
     mutex_unlock(&inotify_lock);
@@ -275,6 +278,7 @@ static int sys_inotify_rm_watch(int fd, const char *wd_ptr, int unused) {
     vfs_node_t *node;
     int wd;
     int i;
+    int queued;
 
     (void)unused;
     wd = (int)(uintptr_t)wd_ptr;
@@ -287,7 +291,7 @@ static int sys_inotify_rm_watch(int fd, const char *wd_ptr, int unused) {
     for (i = 0; i < instance->watch_count; i++) {
         if (instance->watches[i].wd != wd) continue;
         node = instance->watches[i].node;
-        inotify_queue(instance, wd, INOTIFY_IGNORED, NULL);
+        queued = inotify_queue(instance, wd, INOTIFY_IGNORED, NULL);
         if (i + 1 < instance->watch_count) {
             memmove(&instance->watches[i], &instance->watches[i + 1],
                     (instance->watch_count - i - 1) * sizeof(inotify_watch_t));
@@ -299,6 +303,7 @@ static int sys_inotify_rm_watch(int fd, const char *wd_ptr, int unused) {
             instance->watch_capacity = 0;
         }
         mutex_unlock(&inotify_lock);
+        if (queued) descriptor_ready_notify();
         vfs_close(node);
         return 0;
     }
@@ -349,48 +354,61 @@ int inotify_poll_fd(int fd) {
 int inotify_read_fd(int fd, void *buffer, int length) {
     inotify_instance_t *instance;
     inotify_queued_event_t *event;
+    uint8_t *out;
+    uint64_t generation;
+    uint64_t identity;
     uint32_t output_size;
     int flags;
+    int written;
 
-retry_read:
-    mutex_lock(&inotify_lock);
-    instance = inotify_get(fd);
-    if (!instance) {
+    out = buffer;
+    written = 0;
+    identity = 0;
+    for (;;) {
+        generation = descriptor_ready_generation();
+        mutex_lock(&inotify_lock);
+        instance = inotify_get(fd);
+        if (!instance || (identity && identity != instance->identity)) {
+            mutex_unlock(&inotify_lock);
+            return written ? written : -EBADF;
+        }
+        identity = instance->identity;
+        event = instance->head;
+        if (!event) {
+            flags = instance->flags;
+            mutex_unlock(&inotify_lock);
+            if (written) return written;
+            if (flags & INOTIFY_NONBLOCK) return -EAGAIN;
+            if (signal_pending_mask(current_task)) return -EINTR;
+            descriptor_ready_wait_borrowed_keys(generation, UINT64_MAX, NULL, 0);
+            continue;
+        }
+        output_size = 16 + event->name_length;
+        if (length - written < (int)output_size) {
+            mutex_unlock(&inotify_lock);
+            return written ? written : -EINVAL;
+        }
+        if (!user_access_ok(out, output_size, UACCESS_WRITE)) {
+            mutex_unlock(&inotify_lock);
+            return written ? written : -EFAULT;
+        }
+        instance->head = event->next;
+        if (!instance->head) {
+            instance->tail = NULL;
+            instance->overflowed = 0;
+        }
+        instance->queue_count--;
         mutex_unlock(&inotify_lock);
-        return -EBADF;
-    }
-    event = instance->head;
-    if (!event) {
-        flags = instance->flags;
-        mutex_unlock(&inotify_lock);
-        if (flags & INOTIFY_NONBLOCK) return -EAGAIN;
-        if (signal_pending_mask(current_task)) return -EINTR;
-        sleep_ticks(1);
-        goto retry_read;
-    }
-    output_size = 16 + event->name_length;
-    if (length < (int)output_size) {
-        mutex_unlock(&inotify_lock);
-        return -EINVAL;
-    }
-    if (!user_access_ok(buffer, output_size, UACCESS_WRITE)) {
-        mutex_unlock(&inotify_lock);
-        return -EFAULT;
-    }
-    instance->head = event->next;
-    if (!instance->head) {
-        instance->tail = NULL;
-        instance->overflowed = 0;
-    }
-    instance->queue_count--;
-    mutex_unlock(&inotify_lock);
-    if (copy_to_user(buffer, (uint8_t *)event + offsetof(inotify_queued_event_t, wd),
-                     output_size) < 0) {
+        if (copy_to_user(out, (uint8_t *)event + offsetof(inotify_queued_event_t, wd),
+                         output_size) < 0) {
+            kfree(event);
+            return written ? written : -EFAULT;
+        }
         kfree(event);
-        return -EFAULT;
+        written += (int)output_size;
+        out += output_size;
+        if (length - written < 16) return written;
     }
-    kfree(event);
-    return (int)output_size;
 }
 
 static void inotify_close_locked(inotify_instance_t *instance, int fd) {
@@ -413,6 +431,7 @@ static void inotify_close_locked(inotify_instance_t *instance, int fd) {
     }
     mutex_unlock(&inotify_lock);
     if (fd >= 0) epoll_forget_special_fd(pid, fd);
+    descriptor_ready_notify();
     while (event) {
         next = event->next;
         kfree(event);

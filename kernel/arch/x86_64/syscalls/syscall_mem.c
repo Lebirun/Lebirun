@@ -482,6 +482,7 @@ static int sys_mprotect(void *addr, size_t length, int prot) {
     uint64_t phys;
     int i;
     int reserve;
+    int changed;
 
     if (!current_task) return -EINVAL;
     base = (uint64_t)(uintptr_t)addr;
@@ -557,12 +558,12 @@ static int sys_mprotect(void *addr, size_t length, int prot) {
     pte_flags = mmap_pte_flags(prot);
     if (task_protect_vm_areas(current_task, base, size, pte_flags) != 0)
         return -ENOMEM;
-    for (page = base; page < end; page += PAGE_SIZE) {
-        phys = vmm_get_phys_in_pml4(current_task->pml4_phys, page);
+    changed = 0;
+    for (page = base; page < end; page = next) {
+        phys = vmm_get_page_and_next(current_task->pml4_phys, page,
+                                     &current_flags, &next);
         if (!phys) continue;
         if (prot == PROT_NONE) current_task->vm->protnone = 1;
-        current_flags = vmm_get_flags_in_pml4(current_task->pml4_phys,
-                                              page);
         page_flags = pte_flags;
         if ((pte_flags & VMM_PTE_WRITE) &&
             !(current_flags & VMM_PTE_SHARED)) {
@@ -576,9 +577,14 @@ static int sys_mprotect(void *addr, size_t length, int prot) {
             pfa_mapped_file_dirty(phys) == 0)
             page_flags &= ~VMM_PTE_WRITE;
         if (vmm_protect_page_in_pml4(current_task->pml4_phys, page,
-                                     page_flags) < 0) return -ENOMEM;
+                                     page_flags) < 0) {
+            if (changed) smp_tlb_flush_sync(current_task->pml4_phys);
+            return -ENOMEM;
+        }
+        changed = 1;
     }
-    if (smp_tlb_flush_all_sync() < 0) return -EAGAIN;
+    if (changed && smp_tlb_flush_sync(current_task->pml4_phys) < 0)
+        return -EAGAIN;
     return 0;
 }
 
