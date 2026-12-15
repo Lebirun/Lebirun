@@ -12,6 +12,7 @@ static int num_consoles;
 static int text_mode KERNEL_INIT_BSS;
 static uint32_t screen_res_w KERNEL_INIT_BSS;
 static uint32_t screen_res_h KERNEL_INIT_BSS;
+static int screen_res_set KERNEL_INIT_BSS;
 static int lke_enabled KERNEL_INIT_BSS;
 
 static int KERNEL_EARLY_INIT parse_int(const char *s)
@@ -103,6 +104,7 @@ void KERNEL_EARLY_INIT cmdline_parse(const char *cmdline_str)
     text_mode = 0;
     screen_res_w = 1024;
     screen_res_h = 768;
+    screen_res_set = 0;
     lke_enabled = 1;
 
     if (cmdline_str) {
@@ -127,7 +129,8 @@ void KERNEL_EARLY_INIT cmdline_parse(const char *cmdline_str)
 
         val = find_param(raw, "screen.res");
         if (val)
-            parse_resolution(val, &screen_res_w, &screen_res_h);
+            screen_res_set = parse_resolution(val, &screen_res_w,
+                                               &screen_res_h) == 0;
 
         val = find_param(raw, "lke");
         if (val)
@@ -175,6 +178,11 @@ uint32_t KERNEL_INIT cmdline_get_screen_width(void)
 uint32_t KERNEL_INIT cmdline_get_screen_height(void)
 {
     return screen_res_h;
+}
+
+int KERNEL_INIT cmdline_has_screen_resolution(void)
+{
+    return screen_res_set;
 }
 
 void KERNEL_INIT cmdline_reclaim_boot_values(void)

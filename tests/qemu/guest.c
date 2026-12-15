@@ -52,6 +52,8 @@ enum {
     MAP_ANONYMOUS = 0x20,
     MAP_FIXED_NOREPLACE = 0x100000,
     POLLIN = 1,
+    POLLPRI = 2,
+    POLLHUP = 16,
     AF_UNIX = 1,
     AF_INET = 2,
     SOCK_STREAM = 1,
@@ -572,7 +574,7 @@ static int test_devfs(void)
     return 0;
 }
 
-static int test_pty_canonical_io(void)
+static int test_pty_terminal_io(void)
 {
     struct termios mode;
     struct winsize size = {30, 100, 0, 0};
@@ -580,11 +582,13 @@ static int test_pty_canonical_io(void)
     struct poll_fd ready;
     char path[24] = "/dev/pts/";
     char digits[10];
-    char data[2];
+    unsigned char data[2];
     long master;
     long slave;
     int number;
     int unlock = 0;
+    int packet;
+    int enabled;
     size_t i = 9;
     size_t count = 0;
 
@@ -616,7 +620,47 @@ static int test_pty_canonical_io(void)
     CHECK(data[0] == 'p' && data[1] == '\n');
     CHECK(CALL3(WRITE, slave, "r", 1) == 1);
     CHECK(CALL3(READ, master, data, 1) == 1 && data[0] == 'r');
-    CHECK(CALL1(VFS_CLOSE, slave) == 0 && CALL1(VFS_CLOSE, master) == 0);
+    packet = 1;
+    CHECK(CALL3(IOCTL, slave, TIOCPKT, &packet) == -25);
+    CHECK(CALL3(IOCTL, master, TIOCPKT, &packet) == 0);
+    CHECK(CALL3(IOCTL, master, TIOCGPKT, &enabled) == 0 && enabled == 1);
+    CHECK(CALL3(WRITE, slave, "r", 1) == 1);
+    CHECK(CALL3(READ, master, data, 1) == 1 && data[0] == TIOCPKT_DATA);
+    CHECK(CALL3(READ, master, data, 2) == 2);
+    CHECK(data[0] == TIOCPKT_DATA && data[1] == 'r');
+
+    ready.fd = (int)master;
+    ready.events = POLLIN | POLLPRI;
+    CHECK(CALL3(WRITE, master, "\023", 1) == 1);
+    CHECK(CALL3(POLL, &ready, 1, 0) == 1 && (ready.returned & POLLPRI));
+    CHECK(CALL3(READ, master, data, 2) == 1 && data[0] == TIOCPKT_STOP);
+    CHECK(CALL3(WRITE, slave, "r", 1) == -11);
+    CHECK(CALL3(WRITE, master, "\021", 1) == 1);
+    CHECK(CALL3(READ, master, data, 2) == 1 && data[0] == TIOCPKT_START);
+    CHECK(CALL3(WRITE, slave, "r", 1) == 1);
+    CHECK(CALL3(IOCTL, slave, TCFLSH, TCIOFLUSH) == 0);
+    CHECK(CALL3(READ, master, data, 2) == 1);
+    CHECK(data[0] == (TIOCPKT_FLUSHREAD | TIOCPKT_FLUSHWRITE));
+    CHECK(CALL3(READ, master, data, 2) == -11);
+
+    mode.c_iflag &= ~IXON;
+    mode.c_lflag &= ~ICANON;
+    CHECK(CALL3(IOCTL, slave, TCSETS, &mode) == 0);
+    CHECK(CALL3(READ, master, data, 2) == 1 && data[0] == TIOCPKT_NOSTOP);
+    CHECK(CALL3(WRITE, master, "\023", 1) == 1);
+    CHECK(CALL3(READ, slave, data, 2) == 1 && data[0] == 19);
+    packet = 0;
+    CHECK(CALL3(IOCTL, master, TIOCPKT, &packet) == 0);
+    CHECK(CALL3(IOCTL, master, TIOCGPKT, &enabled) == 0 && enabled == 0);
+    CHECK(CALL3(WRITE, slave, "r", 1) == 1);
+    CHECK(CALL3(READ, master, data, 2) == 1 && data[0] == 'r');
+
+    CHECK(CALL1(VFS_CLOSE, master) == 0);
+    ready.fd = (int)slave;
+    ready.events = POLLIN;
+    CHECK(CALL3(POLL, &ready, 1, 0) == 1 && (ready.returned & POLLHUP));
+    CHECK(CALL3(READ, slave, data, 2) == 0);
+    CHECK(CALL1(VFS_CLOSE, slave) == 0);
     return 0;
 }
 
@@ -2100,7 +2144,7 @@ __attribute__((noreturn, used)) void guest_main(const long *stack)
     RUN(test_file_permissions_after_setuid);
     RUN(test_inotify_create_and_delete);
     RUN(test_devfs);
-    RUN(test_pty_canonical_io);
+    RUN(test_pty_terminal_io);
     RUN(test_flock_survives_duplicate_close);
     RUN(test_random_device_and_syscall);
     RUN(test_pipe_readiness_and_dup);

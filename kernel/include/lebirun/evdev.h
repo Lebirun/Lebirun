@@ -12,6 +12,7 @@
 #define EV_MSC          0x04
 
 #define SYN_REPORT      0
+#define SYN_DROPPED     3
 
 #define REL_X           0x00
 #define REL_Y           0x01
@@ -19,10 +20,23 @@
 
 #define ABS_X           0x00
 #define ABS_Y           0x01
+#define ABS_MT_SLOT     0x2F
+#define ABS_MT_POSITION_X 0x35
+#define ABS_MT_POSITION_Y 0x36
+#define ABS_MT_TRACKING_ID 0x39
+
+#define INPUT_PROP_POINTER 0
+#define INPUT_PROP_BUTTONPAD 2
 
 #define BTN_LEFT        0x110
 #define BTN_RIGHT       0x111
 #define BTN_MIDDLE      0x112
+#define BTN_TOOL_FINGER 0x145
+#define BTN_TOOL_QUINTTAP 0x148
+#define BTN_TOUCH       0x14A
+#define BTN_TOOL_DOUBLETAP 0x14D
+#define BTN_TOOL_TRIPLETAP 0x14E
+#define BTN_TOOL_QUADTAP 0x14F
 
 #define KEY_RESERVED    0
 #define KEY_ESC         1
@@ -127,6 +141,7 @@
 #define KEY_MAX         0x2FF
 
 #define BUS_I8042       0x11
+#define BUS_I2C         0x18
 
 #define EVIOCGVERSION   0x80044501
 #define EVIOCGID        0x80084502
@@ -142,6 +157,7 @@
 #define EVIOCGPROP_BASE 0x80004509
 #define EVIOCGKEY_BASE  0x80004518
 #define EVIOCGABS_BASE  0x80184540
+#define EVIOCGMTSLOTS_BASE 0x8000450A
 
 struct input_event {
     uint64_t tv_sec;
@@ -169,6 +185,15 @@ struct input_absinfo {
 
 #define EVDEV_BUF_INIT_EVENTS 8
 
+struct evdev_touchpad;
+
+struct evdev_touch_contact {
+    uint32_t id;
+    int32_t x;
+    int32_t y;
+    uint8_t tip;
+};
+
 struct evdev_device {
     struct input_event *ring;
     uint32_t ring_capacity;
@@ -180,11 +205,12 @@ struct evdev_device {
     uint8_t ev_bits[4];
     uint8_t key_bits[(KEY_MAX + 7) / 8];
     uint8_t rel_bits[4];
-    uint8_t abs_bits[4];
+    uint8_t abs_bits[8];
     uint8_t prop_bits[4];
     uint8_t key_state[(KEY_MAX + 7) / 8];
     struct input_absinfo abs_info[2];
     pid_t grab_pid;
+    struct evdev_touchpad *touchpad;
 };
 
 void evdev_init(void);
@@ -198,6 +224,10 @@ void evdev_release_grabs(pid_t pid);
 struct evdev_device *evdev_get_kbd(void);
 struct evdev_device *evdev_get_mouse(void);
 void evdev_mouse_set_abs(int32_t max);
+struct evdev_device *evdev_register_touchpad(const struct input_id *id,
+    const struct input_absinfo *axes, uint32_t slots, int button);
+int evdev_touchpad_frame(struct evdev_device *dev,
+    const struct evdev_touch_contact *contacts, uint32_t count, int button);
 
 vfs_node_t *evdev_get_input_dir(void);
 vfs_node_t *evdev_get_event_node(int index);

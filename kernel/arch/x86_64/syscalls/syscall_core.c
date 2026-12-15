@@ -608,6 +608,7 @@ static int __attribute__((optimize("Oz"))) sys_write_impl(
     uint64_t bytes;
     uint64_t first;
     task_fd_io_t append_io __attribute__((cleanup(task_fd_io_end))) = {0};
+    uint64_t generation;
     uint64_t position;
     int append;
     uint8_t stack_buf[SYS_RW_STACK_BUF];
@@ -659,12 +660,23 @@ static int __attribute__((optimize("Oz"))) sys_write_impl(
                 if (total > 0) return (int)total;
                 return -EFAULT;
             }
-            if (tfd->type == FD_TYPE_PTY_MASTER)
-                result = (int)pty_master_write(pty_endpoint, stack_buf,
-                                               (size_t)chunk);
-            else
-                result = (int)pty_slave_write(pty_endpoint, stack_buf,
-                                              (size_t)chunk);
+            for (;;) {
+                generation = descriptor_ready_generation();
+                if (tfd->type == FD_TYPE_PTY_MASTER)
+                    result = (int)pty_master_write(pty_endpoint, stack_buf,
+                                                   (size_t)chunk);
+                else
+                    result = (int)pty_slave_write(pty_endpoint, stack_buf,
+                                                  (size_t)chunk);
+                if (result != -EAGAIN || total || (tfd->flags & VFS_O_NONBLOCK))
+                    break;
+                if (!syscall_core_interrupted())
+                    descriptor_ready_wait(generation, UINT64_MAX);
+                if (syscall_core_interrupted()) {
+                    result = -EINTR;
+                    break;
+                }
+            }
             if (result <= 0) {
                 current_task->kernel_stage = kernel_stage;
                 if (total > 0) return (int)total;

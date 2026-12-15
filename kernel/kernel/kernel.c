@@ -282,10 +282,11 @@ static void __attribute__((noinline, no_stack_protector)) KERNEL_INIT kernel_boo
         console_reinit();
     } else if (early_fb_valid && CONFIG_DRIVER_VGA &&
                early_fb_type != MULTIBOOT2_FRAMEBUFFER_TEXT) {
-        fb_remodeset_grub(&early_fb_width, &early_fb_height,
-                          &early_fb_pitch, &early_fb_bpp,
-                          cmdline_get_screen_width(),
-                          cmdline_get_screen_height());
+        if (cmdline_has_screen_resolution())
+            fb_remodeset_grub(&early_fb_width, &early_fb_height,
+                              &early_fb_pitch, &early_fb_bpp,
+                              cmdline_get_screen_width(),
+                              cmdline_get_screen_height());
         terminal_init_fb(early_fb_addr, early_fb_width,
                         early_fb_height, early_fb_pitch,
                         early_fb_bpp, early_fb_type);
@@ -305,14 +306,11 @@ static void __attribute__((noinline, no_stack_protector)) KERNEL_INIT kernel_boo
     fb_detect_vram();
 
 #if CONFIG_DRIVER_VIRTIO_VGA || CONFIG_DRIVER_VIRTIO_GPU_PCI
-    if (!cmdline_get_text_mode()) {
-        if (early_fb_valid &&
-            early_fb_type != MULTIBOOT2_FRAMEBUFFER_TEXT)
-            virtio_gpu_init(early_fb_width, early_fb_height);
-        else
-            virtio_gpu_init(cmdline_get_screen_width(),
-                            cmdline_get_screen_height());
-    }
+    if (!cmdline_get_text_mode())
+        virtio_gpu_init(cmdline_has_screen_resolution() ?
+                        cmdline_get_screen_width() : 0,
+                        cmdline_has_screen_resolution() ?
+                        cmdline_get_screen_height() : 0);
 #endif
 
     kernel_reclaim_early_init_memory();

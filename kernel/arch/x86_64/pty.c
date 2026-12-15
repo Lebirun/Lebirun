@@ -11,12 +11,17 @@
 #include <string.h>
 
 #define PTY_INIT_COUNT 1
+#define PTY_FLOW_INPUT 1
+#define PTY_FLOW_IOCTL 2
 #define PTY_KEY(i) (0x5054590000000000ULL | (uint64_t)(i))
 typedef struct {
     int in_use;
     int master_refs;
     int slave_refs;
     int unlocked;
+    uint8_t packet_mode;
+    uint8_t packet_status;
+    uint8_t output_stop;
     size_t master_capacity;
     size_t slave_capacity;
     uint8_t *master_buf;
@@ -35,8 +40,9 @@ typedef struct {
 
 static pty_t *ptys = NULL;
 static int pty_capacity = 0;
-static int pty_base_master = 200;
-static int pty_base_slave = 300;
+#define PTY_MASTER(index) ((index) * 2 + 2)
+#define PTY_SLAVE(index) (PTY_MASTER(index) + 1)
+#define PTY_INDEX(endpoint) (((endpoint) - 2) / 2)
 static mutex_t pty_lock;
 extern volatile uint64_t tick_count;
 
@@ -82,7 +88,7 @@ static int alloc_pty(void) {
     for (i = 0; i < pty_capacity; i++) {
         if (!ptys[i].in_use) goto found;
     }
-    if (pty_grow() < 0) return -1;
+    if (pty_capacity > (INT32_MAX - 3) / 2 || pty_grow() < 0) return -1;
     i = pty_capacity / 2;
 found:
     memset(&ptys[i], 0, sizeof(pty_t));
@@ -155,7 +161,8 @@ static int pty_ensure_slave_buf(pty_t *pty, size_t additional) {
 static pty_t *get_pty_by_master(int fd) {
     int idx;
 
-    idx = fd - pty_base_master;
+    if (fd < 2 || (fd & 1)) return NULL;
+    idx = PTY_INDEX(fd);
     if (idx < 0 || idx >= pty_capacity) return NULL;
     if (!ptys[idx].in_use) return NULL;
     return &ptys[idx];
@@ -164,7 +171,8 @@ static pty_t *get_pty_by_master(int fd) {
 static pty_t *get_pty_by_slave(int fd) {
     int idx;
 
-    idx = fd - pty_base_slave;
+    if (fd < 2 || !(fd & 1)) return NULL;
+    idx = PTY_INDEX(fd);
     if (idx < 0 || idx >= pty_capacity) return NULL;
     if (!ptys[idx].in_use) return NULL;
     return &ptys[idx];
@@ -179,7 +187,7 @@ int pty_open_master(void) {
         mutex_unlock(&pty_lock);
         return -1;
     }
-    fd = pty_base_master + idx;
+    fd = PTY_MASTER(idx);
     mutex_unlock(&pty_lock);
     return fd;
 }
@@ -202,7 +210,7 @@ int pty_open_slave(int master_fd) {
         pty->slave_refs = 1;
     else
         pty->slave_refs++;
-    fd = pty_base_slave + (int)(pty - ptys);
+    fd = PTY_SLAVE((int)(pty - ptys));
     mutex_unlock(&pty_lock);
     descriptor_ready_notify();
     return fd;
@@ -283,7 +291,7 @@ static int pty_open_task_alias(const char *path, int flags) {
                 pty->slave_refs <= 0)
                 continue;
             pty->slave_refs++;
-            endpoint = pty_base_slave + i;
+            endpoint = PTY_SLAVE(i);
             break;
         }
         mutex_unlock(&pty_lock);
@@ -364,7 +372,8 @@ int pty_open_path(const char *path, int flags) {
             index = index * 10 + digit;
             digits++;
         }
-        endpoint = pty_open_slave(pty_base_master + index);
+        if (index > (INT32_MAX - 3) / 2) return -1;
+        endpoint = pty_open_slave(PTY_MASTER(index));
         descriptor_type = FD_TYPE_PTY_SLAVE;
     } else {
         return -1;
@@ -435,7 +444,7 @@ int pty_name(int master_fd, char *buffer, size_t size) {
         mutex_unlock(&pty_lock);
         return -1;
     }
-    idx = master_fd - pty_base_master;
+    idx = PTY_INDEX(master_fd);
     strcpy(buffer, "/dev/pts/");
     len = 9;
     if (idx == 0) {
@@ -559,18 +568,49 @@ static int pty_erase_input(pty_t *pty) {
     return 1;
 }
 
+static void pty_packet_event(pty_t *pty, uint8_t bits, uint8_t clear) {
+    if (!pty->packet_mode) return;
+    pty->packet_status = (pty->packet_status & ~clear) | bits;
+    pty->slave_sequence++;
+}
+
+static int pty_set_flow(pty_t *pty, uint8_t reason, int stop) {
+    int was_stopped;
+
+    was_stopped = pty->output_stop != 0;
+    if (stop) pty->output_stop |= reason;
+    else pty->output_stop &= ~reason;
+    if (was_stopped == (pty->output_stop != 0)) return 0;
+    pty_packet_event(pty, pty->output_stop ? TIOCPKT_STOP : TIOCPKT_START,
+                     TIOCPKT_STOP | TIOCPKT_START);
+    return 1;
+}
+
+static int pty_standard_flow(const struct termios *termios) {
+    return (termios->c_iflag & IXON) &&
+           termios->c_cc[VSTART] == 17 && termios->c_cc[VSTOP] == 19;
+}
+
 ssize_t pty_master_read(int fd, void *buf, size_t count) {
     size_t available;
     size_t to_read;
     uint8_t *released;
     pty_t *pty;
     int closed;
+    size_t header;
 
+    if (!count) return 0;
     mutex_lock(&pty_lock);
     pty = get_pty_by_master(fd);
     if (!pty) {
         mutex_unlock(&pty_lock);
         return -1;
+    }
+    if (pty->packet_status) {
+        *(uint8_t *)buf = pty->packet_status;
+        pty->packet_status = 0;
+        mutex_unlock(&pty_lock);
+        return 1;
     }
     available = buf_used(pty->slave_head, pty->slave_tail);
     if (available == 0) {
@@ -580,8 +620,12 @@ ssize_t pty_master_read(int fd, void *buf, size_t count) {
         return -11;
     }
     
-    to_read = (count < available) ? count : available;
-    ring_copy_out(buf, pty->slave_buf, pty->slave_capacity, pty->slave_head, to_read);
+    header = pty->packet_mode;
+    if (header) *(uint8_t *)buf = TIOCPKT_DATA;
+    to_read = count - header < available ? count - header : available;
+    if (to_read)
+        ring_copy_out((uint8_t *)buf + header, pty->slave_buf,
+                      pty->slave_capacity, pty->slave_head, to_read);
     pty->slave_head += to_read;
     released = pty_detach_empty_buffer(&pty->slave_buf,
                                        &pty->slave_capacity,
@@ -590,8 +634,8 @@ ssize_t pty_master_read(int fd, void *buf, size_t count) {
     
     mutex_unlock(&pty_lock);
     kfree(released);
-    descriptor_ready_notify_key(PTY_KEY(fd - pty_base_master));
-    return to_read;
+    descriptor_ready_notify_key(PTY_KEY(PTY_INDEX(fd)));
+    return to_read + header;
 }
 
 ssize_t pty_master_write(int fd, const void *buf, size_t count) {
@@ -601,13 +645,13 @@ ssize_t pty_master_write(int fd, const void *buf, size_t count) {
     uint8_t c;
     pty_t *pty;
     uint8_t *released;
+    uint8_t *released_output;
     int signal_number;
     int sig;
     pid_t signal_pgrp;
 
     signal_number = 0;
     signal_pgrp = 0;
-    released = NULL;
 
     mutex_lock(&pty_lock);
     pty = get_pty_by_master(fd);
@@ -629,6 +673,18 @@ ssize_t pty_master_write(int fd, const void *buf, size_t count) {
     for (i = 0; i < to_write; i++) {
         c = src[i];
         if (pty->termios.c_iflag & ISTRIP) c &= 0x7F;
+        if (pty->termios.c_iflag & IXON) {
+            if (pty_cc_matches(pty, VSTART, c)) {
+                pty_set_flow(pty, PTY_FLOW_INPUT, 0);
+                continue;
+            }
+            if (pty_cc_matches(pty, VSTOP, c)) {
+                pty_set_flow(pty, PTY_FLOW_INPUT, 1);
+                continue;
+            }
+            if (pty->termios.c_iflag & IXANY)
+                pty_set_flow(pty, PTY_FLOW_INPUT, 0);
+        }
         if ((pty->termios.c_iflag & IGNCR) && c == '\r') {
             continue;
         }
@@ -645,8 +701,12 @@ ssize_t pty_master_write(int fd, const void *buf, size_t count) {
             if (sig) {
                 signal_number = sig;
                 signal_pgrp = pty->pgrp;
-                if (!(pty->termios.c_lflag & NOFLSH))
+                if (!(pty->termios.c_lflag & NOFLSH)) {
                     pty->master_tail = pty->master_head;
+                    pty->slave_tail = pty->slave_head;
+                    pty_packet_event(pty, TIOCPKT_FLUSHREAD | TIOCPKT_FLUSHWRITE, 0);
+                }
+                pty_set_flow(pty, PTY_FLOW_INPUT, 0);
                 if (pty->termios.c_lflag & ECHO)
                     pty_echo_input(pty, c);
                 continue;
@@ -682,11 +742,16 @@ ssize_t pty_master_write(int fd, const void *buf, size_t count) {
                                        &pty->master_head,
                                        &pty->master_tail);
     
+    released_output = pty_detach_empty_buffer(&pty->slave_buf,
+                                              &pty->slave_capacity,
+                                              &pty->slave_head,
+                                              &pty->slave_tail);
     mutex_unlock(&pty_lock);
     kfree(released);
+    kfree(released_output);
     if (signal_number && signal_pgrp > 0)
         deliver_signal_to_pgrp(signal_pgrp, signal_number);
-    descriptor_ready_notify_key(PTY_KEY(fd - pty_base_master));
+    descriptor_ready_notify_key(PTY_KEY(PTY_INDEX(fd)));
     return to_write;
 }
 
@@ -766,7 +831,7 @@ ssize_t pty_slave_read(int fd, void *buf, size_t count, pty_read_wait_t *wait) {
     
     mutex_unlock(&pty_lock);
     kfree(released);
-    descriptor_ready_notify_key(PTY_KEY(fd - pty_base_slave));
+    descriptor_ready_notify_key(PTY_KEY(PTY_INDEX(fd)));
     return to_read;
 }
 
@@ -791,6 +856,11 @@ ssize_t pty_slave_write(int fd, const void *buf, size_t count) {
         return -32;
     }
     
+    if (count && pty->output_stop) {
+        mutex_unlock(&pty_lock);
+        return -11;
+    }
+
     consumed = count;
     if (!count) goto done;
     src = buf;
@@ -825,7 +895,7 @@ ssize_t pty_slave_write(int fd, const void *buf, size_t count) {
     pty->slave_sequence += output_size;
 done:
     mutex_unlock(&pty_lock);
-    descriptor_ready_notify_key(PTY_KEY(fd - pty_base_slave));
+    descriptor_ready_notify_key(PTY_KEY(PTY_INDEX(fd)));
     return consumed;
 }
 
@@ -835,6 +905,9 @@ int pty_ioctl(int fd, unsigned long request, void *arg) {
     int lock_value;
     int changed;
     int queue;
+    int standard_flow;
+    int previous_flow;
+    uint8_t flow_char;
     pid_t signal_pgrp;
     size_t available;
     size_t readable;
@@ -862,7 +935,14 @@ int pty_ioctl(int fd, unsigned long request, void *arg) {
         case TCSETSF:
             if (arg && memcmp(&pty->termios, arg,
                               sizeof(struct termios)) != 0) {
+                previous_flow = pty_standard_flow(&pty->termios);
                 memcpy(&pty->termios, arg, sizeof(struct termios));
+                standard_flow = pty_standard_flow(&pty->termios);
+                if (previous_flow != standard_flow)
+                    pty_packet_event(pty, standard_flow ? TIOCPKT_DOSTOP : TIOCPKT_NOSTOP,
+                                     TIOCPKT_DOSTOP | TIOCPKT_NOSTOP);
+                if (!(pty->termios.c_iflag & IXON))
+                    pty_set_flow(pty, PTY_FLOW_INPUT, 0);
                 changed = 1;
             }
             if (request == TCSETSF && arg) {
@@ -870,6 +950,7 @@ int pty_ioctl(int fd, unsigned long request, void *arg) {
                 released_master = pty_detach_empty_buffer(
                     &pty->master_buf, &pty->master_capacity,
                     &pty->master_head, &pty->master_tail);
+                pty_packet_event(pty, TIOCPKT_FLUSHREAD, 0);
                 changed = 1;
             }
             break;
@@ -944,10 +1025,20 @@ int pty_ioctl(int fd, unsigned long request, void *arg) {
         case TCSBRK:
             break;
         case TCXONC:
-            if ((int)(uintptr_t)arg < TCOOFF ||
-                (int)(uintptr_t)arg > TCION) {
+            queue = (int)(uintptr_t)arg;
+            if (queue < TCOOFF || queue > TCION) {
                 mutex_unlock(&pty_lock);
                 return -22;
+            }
+            if (queue == TCOOFF || queue == TCOON) {
+                changed = pty_set_flow(pty, PTY_FLOW_IOCTL, queue == TCOOFF);
+            } else {
+                flow_char = pty->termios.c_cc[queue == TCIOFF ? VSTOP : VSTART];
+                if (flow_char && pty_append_slave_output(pty, flow_char) < 0) {
+                    mutex_unlock(&pty_lock);
+                    return -12;
+                }
+                changed = flow_char != 0;
             }
             break;
         case TCFLSH:
@@ -961,6 +1052,7 @@ int pty_ioctl(int fd, unsigned long request, void *arg) {
                 released_master = pty_detach_empty_buffer(
                     &pty->master_buf, &pty->master_capacity,
                     &pty->master_head, &pty->master_tail);
+                pty_packet_event(pty, TIOCPKT_FLUSHREAD, 0);
                 changed = 1;
             }
             if (queue == TCOFLUSH || queue == TCIOFLUSH) {
@@ -968,6 +1060,21 @@ int pty_ioctl(int fd, unsigned long request, void *arg) {
                 released_slave = pty_detach_empty_buffer(
                     &pty->slave_buf, &pty->slave_capacity,
                     &pty->slave_head, &pty->slave_tail);
+                pty_packet_event(pty, TIOCPKT_FLUSHWRITE, 0);
+                changed = 1;
+            }
+            break;
+        case TIOCPKT:
+        case TIOCGPKT:
+            if (!arg || !get_pty_by_master(fd)) {
+                mutex_unlock(&pty_lock);
+                return -25;
+            }
+            if (request == TIOCGPKT) {
+                *(int *)arg = pty->packet_mode;
+            } else if (pty->packet_mode != (*(int *)arg != 0)) {
+                pty->packet_mode = *(int *)arg != 0;
+                pty->packet_status = 0;
                 changed = 1;
             }
             break;
@@ -976,7 +1083,7 @@ int pty_ioctl(int fd, unsigned long request, void *arg) {
                 mutex_unlock(&pty_lock);
                 return -22;
             }
-            index = fd - pty_base_master;
+            index = PTY_INDEX(fd);
             *(int *)arg = index;
             break;
         case TIOCSPTLCK:
@@ -1000,7 +1107,7 @@ int pty_ioctl(int fd, unsigned long request, void *arg) {
     if (signal_pgrp > 0)
         deliver_signal_to_pgrp(signal_pgrp, 28);
     if (changed)
-        descriptor_ready_notify();
+        descriptor_ready_notify_key(PTY_KEY(PTY_INDEX(fd)));
     return 0;
 }
 
@@ -1107,7 +1214,7 @@ int pty_has_data_for_master(int fd) {
         return 0;
     }
     available = buf_used(pty->slave_head, pty->slave_tail);
-    available = available > 0 || pty->slave_refs == 0;
+    available = pty->packet_status || available > 0 || pty->slave_refs == 0;
     mutex_unlock(&pty_lock);
     return available ? 1 : 0;
 }
@@ -1142,7 +1249,7 @@ int pty_can_write(int fd) {
     }
     pty = get_pty_by_slave(fd);
     if (pty) {
-        writable = pty->master_refs > 0;
+        writable = pty->master_refs > 0 && !pty->output_stop;
         mutex_unlock(&pty_lock);
         return writable;
     }
@@ -1154,8 +1261,7 @@ uint64_t pty_poll_key(int fd) {
     uint64_t key;
 
     mutex_lock(&pty_lock);
-    key = get_pty_by_master(fd) ? PTY_KEY(fd - pty_base_master) :
-          get_pty_by_slave(fd) ? PTY_KEY(fd - pty_base_slave) : 0;
+    key = get_pty_by_master(fd) || get_pty_by_slave(fd) ? PTY_KEY(PTY_INDEX(fd)) : 0;
     mutex_unlock(&pty_lock);
     return key;
 }
@@ -1185,6 +1291,7 @@ int pty_poll_events(int fd) {
     if (pty) {
         events = (buf_used(pty->slave_head, pty->slave_tail) > 0 ||
                   pty->slave_refs == 0) ? 0x01 : 0;
+        if (pty->packet_status) events |= 0x03;
         if (pty->slave_refs > 0) events |= 0x04;
         if (pty->slave_refs == 0) events |= 0x10;
         mutex_unlock(&pty_lock);
@@ -1195,7 +1302,7 @@ int pty_poll_events(int fd) {
         events = (pty_slave_readable(pty, &end_of_file) > 0 ||
                   end_of_file ||
                   pty->master_refs == 0) ? 0x01 : 0;
-        if (pty->master_refs > 0) events |= 0x04;
+        if (pty->master_refs > 0 && !pty->output_stop) events |= 0x04;
         if (pty->master_refs == 0) events |= 0x10;
         mutex_unlock(&pty_lock);
         return events;

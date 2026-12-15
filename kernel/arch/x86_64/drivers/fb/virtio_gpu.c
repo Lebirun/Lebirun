@@ -38,6 +38,7 @@
 #define VIRTIO_GPU_RESP_OK_NODATA 0x1100
 #define VIRTIO_GPU_RESP_OK_DISPLAY_INFO 0x1101
 #define VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM 2
+#define VIRTIO_GPU_MAX_SCANOUTS 16
 #define VIRTIO_GPU_MMIO_BASE (KERNEL_VMA + 0x3D000000ULL)
 #define VIRTIO_GPU_BAR_STRIDE 0x200000ULL
 #define VIRTIO_GPU_TIMEOUT 100000000ULL
@@ -89,10 +90,14 @@ typedef struct __attribute__((packed)) {
 } virtio_gpu_ctrl_hdr_t;
 
 typedef struct __attribute__((packed)) {
+    virtio_gpu_rect_t rect;
+    uint32_t enabled;
+    uint32_t flags;
+} virtio_gpu_display_mode_t;
+
+typedef struct __attribute__((packed)) {
     virtio_gpu_ctrl_hdr_t hdr;
-    virtio_gpu_rect_t pmodes[16];
-    uint32_t enabled[16];
-    uint32_t flags[16];
+    virtio_gpu_display_mode_t modes[VIRTIO_GPU_MAX_SCANOUTS];
 } virtio_gpu_resp_display_info_t;
 
 typedef struct __attribute__((packed)) {
@@ -177,7 +182,7 @@ typedef struct {
     uint32_t dirty_x2;
     uint32_t dirty_y2;
     int dirty_valid;
-    int vga_compatible;
+    uint32_t scanout_id;
     int active;
 } virtio_gpu_device_t;
 
@@ -330,7 +335,6 @@ static int KERNEL_INIT find_device(void) {
             gpu.bus = bus;
             gpu.slot = slot;
             gpu.function = function;
-            gpu.vga_compatible = subclass == PCI_SUBCLASS_VGA;
             return 0;
         }
     }
@@ -539,6 +543,7 @@ static int create_scanout(uint32_t width, uint32_t height, uint32_t resource_id)
     scanout.hdr.type = VIRTIO_GPU_CMD_SET_SCANOUT;
     scanout.rect.width = width;
     scanout.rect.height = height;
+    scanout.scanout_id = gpu.scanout_id;
     scanout.resource_id = resource_id;
     if (command_ok(&scanout, sizeof(scanout)) < 0) goto fail;
     gpu.framebuffer_pages = framebuffer_pages;
@@ -578,6 +583,7 @@ int KERNEL_INIT virtio_gpu_init(uint64_t preferred_width,
     virtio_gpu_resp_display_info_t display;
     uint32_t width;
     uint32_t height;
+    uint32_t i;
     uint32_t features;
     uint32_t command;
     uint64_t old_cols;
@@ -614,19 +620,25 @@ int KERNEL_INIT virtio_gpu_init(uint64_t preferred_width,
     if (submit_command(&request, sizeof(request), &display, sizeof(display)) < 0 ||
         display.hdr.type != VIRTIO_GPU_RESP_OK_DISPLAY_INFO)
         return release_failed_device();
-    width = display.pmodes[0].width;
-    height = display.pmodes[0].height;
-    if (gpu.vga_compatible) {
-        if (preferred_width && preferred_width <= UINT32_MAX) width = (uint32_t)preferred_width;
-        if (preferred_height && preferred_height <= UINT32_MAX) height = (uint32_t)preferred_height;
-    } else {
-        width = VIRTIO_GPU_PCI_BOOT_WIDTH;
-        height = VIRTIO_GPU_PCI_BOOT_HEIGHT;
+    fb = fb_get();
+    width = fb->addr ? fb->width : 1024;
+    height = fb->addr ? fb->height : 768;
+    for (i = 0; i < VIRTIO_GPU_MAX_SCANOUTS; i++) {
+        if (!display.modes[i].enabled || !display.modes[i].rect.width ||
+            !display.modes[i].rect.height)
+            continue;
+        gpu.scanout_id = i;
+        width = display.modes[i].rect.width;
+        height = display.modes[i].rect.height;
+        break;
     }
-    if (!width || !height) return release_failed_device();
+    if (preferred_width && preferred_width <= UINT32_MAX &&
+        preferred_height && preferred_height <= UINT32_MAX) {
+        width = (uint32_t)preferred_width;
+        height = (uint32_t)preferred_height;
+    }
     if (create_scanout(width, height, 1) < 0) return release_failed_device();
     gpu.active = 1;
-    fb = fb_get();
     old_cols = fb->cols;
     terminal_init_fb(gpu.framebuffer_phys, width, height,
                      (uint64_t)width * 4, 32, 1);

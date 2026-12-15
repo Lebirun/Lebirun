@@ -155,6 +155,7 @@ static const lke_ksym_t ksyms[] = {
     KSYM(keyboard_usb_recent), KSYM(mouse_inject_packet),
     KSYM(mouse_get_packet_size), KSYM(mouse_usb_recent), KSYM(evdev_get_mouse),
     KSYM(evdev_mouse_set_abs), KSYM(evdev_push_event), KSYM(evdev_push_sync),
+    KSYM(evdev_register_touchpad), KSYM(evdev_touchpad_frame),
     KSYM(fb_get), KSYM(pci_get), KSYM(pci_msi_enable), KSYM(pci_msix_table),
     KSYM(pci_msix_set), KSYM(pci_msix_enable), KSYM(irq_alloc_vector),
     KSYM(irq_free_vector), KSYM(waitq_init), KSYM(waitq_wake_all),

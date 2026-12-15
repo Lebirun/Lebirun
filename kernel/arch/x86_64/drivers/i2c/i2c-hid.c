@@ -5,6 +5,7 @@
 #include <lebirun/mem_map.h>
 #include <lebirun/acpi.h>
 #include <lebirun/mouse.h>
+#include <lebirun/evdev.h>
 #include <lebirun/pit.h>
 #include <lebirun/framebuffer.h>
 #include <lebirun/timekeeping.h>
@@ -24,6 +25,7 @@
 #define DG_CONTACT_ID     0x000D0051u
 #define DG_INPUT_MODE     0x000D0052u
 #define DG_CONTACT_COUNT  0x000D0054u
+#define DG_CONTACT_MAX    0x000D0055u
 #define DG_SURFACE_SWITCH 0x000D0057u
 #define DG_BUTTON_SWITCH  0x000D0058u
 
@@ -46,26 +48,20 @@ typedef struct {
     uint8_t rid;
 } hid_feature_t;
 
-typedef struct {
-    uint32_t id;
-    int32_t x;
-    int32_t y;
-    uint8_t tip;
-} hid_contact_t;
-
 typedef struct i2c_hid {
     struct i2c_hid *next;
     dw_i2c_t *bus;
     uint8_t *buf;
     hid_finger_t *fg;
-    hid_contact_t *ct;
+    struct evdev_touch_contact *ct;
+    struct evdev_device *touchpad;
     hid_field_t cc;
     hid_field_t tbtn;
     hid_field_t mbtn[3];
     hid_field_t mx;
     hid_field_t my;
     hid_field_t mw;
-    hid_feature_t feat[3];
+    hid_feature_t feat[4];
     uint64_t next_ns;
     uint64_t down_ns;
     int64_t ax;
@@ -81,6 +77,7 @@ typedef struct i2c_hid {
     uint32_t nf;
     uint32_t nct;
     uint32_t cct;
+    uint32_t contact_limit;
     uint32_t expect;
     uint32_t seen;
     uint32_t pid;
@@ -168,7 +165,7 @@ static void i2c_hid_mouse(i2c_hid_t *d, const uint8_t *r, uint32_t n) {
 
 static void tp_contact(i2c_hid_t *d, uint32_t id, uint8_t tip, int32_t x,
                        int32_t y) {
-    hid_contact_t *c;
+    struct evdev_touch_contact *c;
     uint32_t i;
 
     for (i = 0; i < d->nct && d->ct[i].id != id; i++)
@@ -190,7 +187,7 @@ static void tp_contact(i2c_hid_t *d, uint32_t id, uint8_t tip, int32_t x,
 }
 
 static void tp_frame(i2c_hid_t *d) {
-    hid_contact_t *p;
+    struct evdev_touch_contact *p;
     framebuffer_t *fb;
     uint64_t now;
     uint32_t i;
@@ -204,6 +201,7 @@ static void tp_frame(i2c_hid_t *d) {
     int32_t xr;
     int32_t yr;
     int32_t step;
+    int grabbed;
 
     p = NULL;
     n = 0;
@@ -254,19 +252,28 @@ static void tp_frame(i2c_hid_t *d) {
         d->ax -= (int64_t)px * xr;
         d->ay -= (int64_t)py * yr;
     }
+    for (i = k = 0; i < d->nct; i++)
+        if (d->ct[i].tip) d->ct[k++] = d->ct[i];
+    d->nct = k;
+    grabbed = d->touchpad && evdev_touchpad_frame(d->touchpad, d->ct, k, d->pbtn);
     if (!n && d->fingers) {
-        if (d->tap && now - d->down_ns < 200000000ULL && d->travel < xr / 32) {
+        if (!grabbed && d->tap && now - d->down_ns < 200000000ULL &&
+            d->travel < xr / 32) {
             i2c_hid_emit(d->fingers >= 2 ? 2 : 1, 0, 0, 0);
             i2c_hid_emit(0, 0, 0, 0);
         }
         d->fingers = 0;
         d->ax = d->ay = d->aw = 0;
     }
-    for (i = k = 0; i < d->nct; i++)
-        if (d->ct[i].tip) d->ct[k++] = d->ct[i];
-    d->nct = k;
-    if (px || py || w || d->btn != d->prev) i2c_hid_emit(d->btn, px, py, w);
-    d->prev = d->btn;
+    if (grabbed) {
+        if (d->prev) i2c_hid_emit(0, 0, 0, 0);
+        d->prev = 0;
+        d->tap = 0;
+    } else {
+        if (px || py || w || d->btn != d->prev)
+            i2c_hid_emit(d->btn, px, py, w);
+        d->prev = d->btn;
+    }
 }
 
 static void i2c_hid_touchpad(i2c_hid_t *d, const uint8_t *r, uint32_t n) {
@@ -276,9 +283,10 @@ static void i2c_hid_touchpad(i2c_hid_t *d, const uint8_t *r, uint32_t n) {
     uint32_t slots;
 
     cc = d->cc.size ? (uint32_t)hid_get(r, n, &d->cc) : d->nf;
-    if (cc) {
+    if (cc || d->seen >= d->expect) {
         d->expect = cc;
         d->seen = 0;
+        for (i = 0; i < d->nct; i++) d->ct[i].tip = 0;
     }
     slots = d->expect > d->seen ? d->expect - d->seen : 0;
     if (slots > d->nf) slots = d->nf;
@@ -362,16 +370,19 @@ static void KERNEL_INIT hid_field(i2c_hid_t *d, uint32_t type, uint32_t rid,
     if (type == 2) {
         k = usage == DG_INPUT_MODE ? 0 :
             usage == DG_SURFACE_SWITCH ? 1 :
-            usage == DG_BUTTON_SWITCH ? 2 : 3;
-        if (k < 3 && !d->feat[k].f.size) {
+            usage == DG_BUTTON_SWITCH ? 2 :
+            usage == DG_CONTACT_MAX ? 3 : 4;
+        if (k < 4 && !d->feat[k].f.size) {
             d->feat[k].f = f;
             d->feat[k].rid = (uint8_t)rid;
         }
         return;
     }
     if (tlc == TLC_TOUCHPAD) {
-        if (usage == DG_CONTACT_COUNT) d->cc = f;
-        else if (usage == HID_BUTTON1) d->tbtn = f;
+        if (usage == DG_CONTACT_COUNT) {
+            d->cc = f;
+            if (lmax > 0) d->contact_limit = (uint32_t)lmax;
+        } else if (usage == HID_BUTTON1) d->tbtn = f;
         if (finger < 0) return;
         if ((uint32_t)finger >= d->nf) {
             fg = krealloc(d->fg, ((uint32_t)finger + 1) * sizeof(*fg));
@@ -521,7 +532,7 @@ static void KERNEL_INIT hid_parse(i2c_hid_t *d, const uint8_t *p, uint32_t n) {
             break;
         }
     }
-    for (i = 0; i < 3; i++)
+    for (i = 0; i < sizeof(d->feat) / sizeof(*d->feat); i++)
         if (d->feat[i].f.size)
             d->feat[i].bytes = (offs[512 + d->feat[i].rid] + 7) / 8;
     kfree(u);
@@ -533,8 +544,8 @@ static int KERNEL_INIT hid_xfer(i2c_hid_t *d, const uint8_t *w, uint32_t wn,
     return dw_i2c_xfer(d->bus, d->addr, d->fast, w, wn, r, rn);
 }
 
-static void KERNEL_INIT hid_feature(i2c_hid_t *d, hid_feature_t *ft,
-                                    uint32_t val) {
+static int KERNEL_INIT hid_feature(i2c_hid_t *d, hid_feature_t *ft,
+                                   int val) {
     uint8_t *w;
     uint8_t *r;
     uint8_t *pl;
@@ -543,8 +554,10 @@ static void KERNEL_INIT hid_feature(i2c_hid_t *d, hid_feature_t *ft,
     uint32_t i;
     uint32_t b;
     uint8_t id;
+    int result;
 
-    if (!ft->f.size || !ft->bytes) return;
+    if (!ft->f.size || !ft->bytes) return -1;
+    result = -1;
     id = ft->rid;
     len = ft->bytes + d->ids + 2;
     w = kmalloc(ft->bytes + 16);
@@ -558,11 +571,20 @@ static void KERNEL_INIT hid_feature(i2c_hid_t *d, hid_feature_t *ft,
     if (id >= 15) w[k++] = id;
     w[k++] = (uint8_t)d->data_reg;
     w[k++] = (uint8_t)(d->data_reg >> 8);
-    if (hid_xfer(d, w, k, r, len)) memset(r, 0, len);
     pl = r + 2 + d->ids;
+    if (hid_xfer(d, w, k, r, len)) {
+        if (val < 0) goto out;
+        memset(r, 0, len);
+    }
+    if (val < 0) {
+        if ((r[0] | ((uint32_t)r[1] << 8)) >= len &&
+            (!d->ids || r[2] == id))
+            result = hid_get(pl, ft->bytes, &ft->f);
+        goto out;
+    }
     for (i = 0; i < ft->f.size; i++) {
         b = ft->f.off + i;
-        if ((val >> i) & 1) pl[b >> 3] |= (uint8_t)(1 << (b & 7));
+        if (((uint32_t)val >> i) & 1) pl[b >> 3] |= (uint8_t)(1 << (b & 7));
         else pl[b >> 3] &= (uint8_t)~(1 << (b & 7));
     }
     k = 0;
@@ -577,10 +599,11 @@ static void KERNEL_INIT hid_feature(i2c_hid_t *d, hid_feature_t *ft,
     w[k++] = (uint8_t)(len >> 8);
     if (d->ids) w[k++] = id;
     memcpy(w + k, pl, ft->bytes);
-    hid_xfer(d, w, k + ft->bytes, NULL, 0);
+    result = hid_xfer(d, w, k + ft->bytes, NULL, 0);
 out:
     kfree(w);
     kfree(r);
+    return result;
 }
 
 static void KERNEL_INIT i2c_hid_probe(dw_i2c_t *bus, uint16_t addr,
@@ -595,6 +618,10 @@ static void KERNEL_INIT i2c_hid_probe(dw_i2c_t *bus, uint16_t addr,
     uint32_t rd_len;
     uint32_t i;
     int found;
+    int max_contacts;
+    uint32_t slots;
+    struct input_id id;
+    struct input_absinfo axes[2];
 
     d = kcalloc(1, sizeof(*d));
     if (!d) return;
@@ -652,6 +679,21 @@ static void KERNEL_INIT i2c_hid_probe(dw_i2c_t *bus, uint16_t addr,
         hid_feature(d, &d->feat[0], 3);
         hid_feature(d, &d->feat[1], 1);
         hid_feature(d, &d->feat[2], 1);
+        max_contacts = hid_feature(d, &d->feat[3], -1);
+        slots = max_contacts > 0 ? (uint32_t)max_contacts : d->contact_limit;
+        if (slots < d->nf) slots = d->nf;
+        if (d->xmax > d->xmin && d->ymax > d->ymin) {
+            id.bustype = BUS_I2C;
+            id.vendor = (uint16_t)(h[20] | (h[21] << 8));
+            id.product = (uint16_t)(h[22] | (h[23] << 8));
+            id.version = (uint16_t)(h[24] | (h[25] << 8));
+            memset(axes, 0, sizeof(axes));
+            axes[ABS_X].value = axes[ABS_X].minimum = d->xmin;
+            axes[ABS_X].maximum = d->xmax;
+            axes[ABS_Y].value = axes[ABS_Y].minimum = d->ymin;
+            axes[ABS_Y].maximum = d->ymax;
+            d->touchpad = evdev_register_touchpad(&id, axes, slots, d->tbtn.size != 0);
+        }
     }
     KERNEL_INIT_LOG("I2C-HID: %04x:%04x at 0x%02x (%s)\n",
                     h[20] | (h[21] << 8), h[22] | (h[23] << 8), addr,

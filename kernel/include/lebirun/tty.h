@@ -130,6 +130,15 @@ typedef unsigned int speed_t;
 #define TCXONC    0x540A
 #define TCFLSH    0x540B
 #define FIONREAD  0x541B
+#define TIOCPKT    0x5420
+#define TIOCGPKT   0x80045438
+#define TIOCPKT_DATA       0
+#define TIOCPKT_FLUSHREAD  1
+#define TIOCPKT_FLUSHWRITE 2
+#define TIOCPKT_STOP       4
+#define TIOCPKT_START      8
+#define TIOCPKT_NOSTOP     16
+#define TIOCPKT_DOSTOP     32
 #define FIONBIO   0x5421
 #define TIOCSPTLCK 0x40045431
 #define TIOCGPTN   0x80045430

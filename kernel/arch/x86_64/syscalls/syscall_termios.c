@@ -581,11 +581,13 @@ static int pty_ioctl_user(int pty_fd, unsigned long request, uint64_t arg) {
             break;
         case FIONREAD:
         case TIOCGPTN:
+        case TIOCGPKT:
             kernel_arg = &int_value;
             arg_size = sizeof(int_value);
             copy_out = 1;
             break;
         case TIOCSPTLCK:
+        case TIOCPKT:
             kernel_arg = &int_value;
             arg_size = sizeof(int_value);
             copy_in = 1;
