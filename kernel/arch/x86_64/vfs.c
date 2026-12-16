@@ -686,6 +686,47 @@ uint64_t vfs_read(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buf
     return read;
 }
 
+int vfs_seek_sparse(vfs_node_t *node, uint64_t *offset, int whence) {
+    uint64_t length;
+    uint64_t position;
+    uint64_t found;
+    uint64_t dirty;
+    uint64_t limit;
+    int result;
+
+    position = *offset;
+    length = __atomic_load_n(&node->length, __ATOMIC_RELAXED);
+    if (position >= length) return -ENXIO;
+    if (!node->ops || !node->ops->seek_sparse) {
+        if (whence == VFS_SEEK_HOLE) *offset = length;
+        return 0;
+    }
+    for (;;) {
+        found = position;
+        result = node->ops->seek_sparse(node, &found, whence);
+        if (whence == VFS_SEEK_DATA &&
+            (result == 0 || result == -ENXIO)) {
+            limit = result == 0 ? found : length;
+            dirty = pfa_find_dirty_file_data(node, position, limit);
+            if (dirty < limit) {
+                found = dirty;
+                result = 0;
+            }
+        }
+        if (result < 0) return result;
+        if (whence == VFS_SEEK_DATA || found >= length ||
+            pfa_find_dirty_file_data(node, found, found + 1) != found)
+            break;
+        position = (found & ~(PAGE_SIZE - 1)) + PAGE_SIZE;
+        if (position >= length) {
+            found = length;
+            break;
+        }
+    }
+    *offset = found;
+    return 0;
+}
+
 uint64_t vfs_read_phys_page(vfs_node_t *node, uint64_t offset, uint64_t size,
                             uint64_t phys_addr, uint64_t phys_offset) {
     extern void *pt_direct_ptr(uint64_t phys_addr);

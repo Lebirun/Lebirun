@@ -508,6 +508,23 @@ static int sys_shm_unlink(uint64_t name_ptr, const char *unused1, int unused2) {
     return -ENOENT;
 }
 
+uint64_t shm_mapping_count(task_vm_t *vm, uint64_t address) {
+    shm_attachment_t *attachment;
+    uint64_t count;
+
+    count = 0;
+    mutex_lock(&shm_lock);
+    for (attachment = shm_attachments; attachment; attachment = attachment->next) {
+        if (attachment->vm == vm && address >= attachment->address &&
+            address - attachment->address < attachment->size) {
+            count = shm_segs[attachment->shmid].nattach;
+            break;
+        }
+    }
+    mutex_unlock(&shm_lock);
+    return count;
+}
+
 void shm_close_vm(task_vm_t *vm) {
     shm_attachment_t **link;
 

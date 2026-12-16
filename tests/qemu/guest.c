@@ -129,6 +129,35 @@ static int test_procfs(void)
     return 0;
 }
 
+static int test_smaps_rollup(void)
+{
+    const char *paths[] = { "/proc/self/smaps_rollup", "/proc/1/smaps_rollup" };
+    const char fields[] = "Rss:";
+    char buffer[384];
+    long fd;
+    long count;
+    long i;
+    int field;
+    unsigned int path;
+
+    for (path = 0; path < sizeof(paths) / sizeof(paths[0]); path++) {
+        fd = CALL3(VFS_OPEN, paths[path], VFS_O_RDONLY, 0);
+        CHECK(fd >= 0);
+        count = CALL3(READ, fd, buffer, sizeof(buffer));
+        CHECK(count > 0 && count < (long)sizeof(buffer));
+        for (i = 0; i + 5 < count && buffer[i] != '\n'; i++) ;
+        CHECK(i + 5 < count && buffer[i] == '\n');
+        i++;
+        for (field = 0; fields[field]; field++)
+            CHECK(buffer[i++] == fields[field]);
+        while (i < count && buffer[i] == ' ') i++;
+        CHECK(i < count && buffer[i] >= '1' && buffer[i] <= '9');
+        CHECK(CALL3(READ, fd, buffer, sizeof(buffer)) == 0);
+        CHECK(CALL1(VFS_CLOSE, fd) == 0);
+    }
+    return 0;
+}
+
 static int test_overlay_copy_up_and_whiteout(void)
 {
     const char path[] = "/overlay-fixture";
@@ -387,6 +416,51 @@ static int test_sparse_file_truncate(void)
     CHECK(CALL1(VFS_CLOSE, fd) == 0);
     CHECK(CALL1(VFS_UNLINK, "/tmp/test-sparse") == 0);
     return 0;
+}
+
+static int check_sparse_seek(const char *path)
+{
+    const long data = 3 * PAGE_BYTES;
+    const long end = 7 * PAGE_BYTES;
+    volatile unsigned char *mapping;
+    long address;
+    long fd;
+
+    fd = CALL3(VFS_OPEN, path, VFS_O_CREAT | VFS_O_EXCL | VFS_O_RDWR, 0600);
+    CHECK(fd >= 0);
+    CHECK(CALL3(LSEEK, fd, 0, VFS_SEEK_DATA) == -6);
+    CHECK(CALL3(LSEEK, fd, 0, VFS_SEEK_HOLE) == -6);
+    CHECK(CALL3(LSEEK, fd, -1, VFS_SEEK_DATA) == -22);
+    CHECK(CALL3(LSEEK, fd, data + 7, VFS_SEEK_SET) == data + 7);
+    CHECK(CALL3(WRITE, fd, "x", 1) == 1);
+    CHECK(CALL2(FTRUNCATE, fd, end) == 0);
+    CHECK(CALL3(LSEEK, fd, 1, VFS_SEEK_HOLE) == 1);
+    CHECK(CALL3(LSEEK, fd, 0, VFS_SEEK_DATA) == data);
+    CHECK(CALL3(LSEEK, fd, data + 8, VFS_SEEK_DATA) == data + 8);
+    CHECK(CALL3(LSEEK, fd, data, VFS_SEEK_HOLE) == data + PAGE_BYTES);
+    CHECK(CALL3(LSEEK, fd, data + PAGE_BYTES, VFS_SEEK_DATA) == -6);
+    CHECK(CALL3(LSEEK, fd, 0, VFS_SEEK_CUR) == data + PAGE_BYTES);
+    CHECK(CALL3(LSEEK, fd, end, VFS_SEEK_HOLE) == -6);
+    address = CALL6(MMAP2, 0, end, PROT_RW, MAP_SHARED, fd, 0);
+    CHECK(address > 0);
+    mapping = (volatile unsigned char *)address;
+    mapping[PAGE_BYTES] = 'y';
+    CHECK(CALL3(LSEEK, fd, 0, VFS_SEEK_DATA) == PAGE_BYTES);
+    CHECK(CALL3(LSEEK, fd, PAGE_BYTES, VFS_SEEK_HOLE) == 2 * PAGE_BYTES);
+    CHECK(CALL2(MUNMAP, address, end) == 0);
+    CHECK(CALL1(VFS_CLOSE, fd) == 0);
+    CHECK(CALL1(VFS_UNLINK, path) == 0);
+    return 0;
+}
+
+static int test_tmpfs_sparse_seek(void)
+{
+    return check_sparse_seek("/tmp/test-sparse-seek");
+}
+
+static int test_ext4_sparse_seek(void)
+{
+    return check_sparse_seek("/test-sparse-seek");
 }
 
 static int test_punch_hole_updates_shared_mapping(void)
@@ -2129,6 +2203,7 @@ __attribute__((noreturn, used)) void guest_main(const long *stack)
     SAY("\nLEBIRUN-TEST START\n");
     RUN(test_pid_and_credentials);
     RUN(test_procfs);
+    RUN(test_smaps_rollup);
     RUN_LIVE(test_squashfs);
     RUN_LIVE(test_overlay_copy_up_and_whiteout);
     RUN_INSTALLED(test_installed_ext4_root);
@@ -2139,6 +2214,8 @@ __attribute__((noreturn, used)) void guest_main(const long *stack)
     RUN(test_mount_namespace_isolation);
     RUN(test_tmpfs_file_lifetime);
     RUN(test_sparse_file_truncate);
+    RUN(test_tmpfs_sparse_seek);
+    RUN_INSTALLED(test_ext4_sparse_seek);
     RUN(test_punch_hole_updates_shared_mapping);
     RUN(test_directory_iteration_and_links);
     RUN(test_file_permissions_after_setuid);

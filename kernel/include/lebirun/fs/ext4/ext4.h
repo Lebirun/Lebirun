@@ -118,6 +118,8 @@ int ext4_free_inode(ext4_fs_t *fs, uint32_t ino);
 uint64_t ext4_inode_get_size(ext4_inode_t *inode);
 void ext4_inode_set_size(ext4_inode_t *inode, uint64_t size);
 uint64_t ext4_inode_get_block(ext4_fs_t *fs, ext4_inode_t *inode, uint64_t logical_block);
+int ext4_inode_seek_sparse(ext4_fs_t *fs, ext4_inode_t *inode,
+                          uint64_t *offset, int whence);
 int ext4_inode_set_block(ext4_fs_t *fs, ext4_inode_cache_t *ic, uint64_t logical_block, uint64_t phys_block);
 void ext4_inode_add_blocks(ext4_fs_t *fs, ext4_inode_t *inode, int64_t blocks);
 int ext4_ext_map(ext4_fs_t *fs, ext4_inode_cache_t *ic, uint64_t logical, uint64_t phys);

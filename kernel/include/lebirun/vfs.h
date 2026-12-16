@@ -39,6 +39,8 @@
 #define VFS_SEEK_SET    0
 #define VFS_SEEK_CUR    1
 #define VFS_SEEK_END    2
+#define VFS_SEEK_DATA   3
+#define VFS_SEEK_HOLE   4
 
 #define VFS_PERM_READ   0x04
 #define VFS_PERM_WRITE  0x02
@@ -97,6 +99,7 @@ typedef struct vfs_node_ops {
     readdir_next_type_t readdir_next;
     set_times_type_t set_times;
     write_type_t writeback;
+    int (*seek_sparse)(struct vfs_node *, uint64_t *offset, int whence);
 } vfs_node_ops_t;
 
 typedef struct vfs_node {
@@ -198,6 +201,7 @@ uint64_t vfs_read_phys_page(vfs_node_t *node, uint64_t offset, uint64_t size,
                             uint64_t phys_addr, uint64_t phys_offset);
 uint64_t vfs_write(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buffer);
 int vfs_truncate(vfs_node_t *node, uint64_t size);
+int vfs_seek_sparse(vfs_node_t *node, uint64_t *offset, int whence);
 uint64_t vfs_writeback(vfs_node_t *node, uint64_t offset, uint64_t size,
                        uint8_t *buffer);
 int vfs_write_mapped(vfs_node_t *node, uint64_t offset, uint64_t size,

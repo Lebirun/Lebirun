@@ -5,6 +5,7 @@
 #include <lebirun/mem_map.h>
 #include <lebirun/tty.h>
 #include <string.h>
+#include <errno.h>
 
 extern void ext4_flush_cache(ext4_fs_t *fs);
 extern void ext4_mark_inode_dirty(ext4_inode_cache_t *ic);
@@ -521,6 +522,7 @@ static int ext4_vfs_create(vfs_node_t *parent, const char *name, uint64_t flags)
 static int ext4_vfs_unlink(vfs_node_t *parent, const char *name);
 static int ext4_vfs_mkdir(vfs_node_t *parent, const char *name, uint64_t perms);
 static int ext4_vfs_truncate(vfs_node_t *node, uint64_t length);
+static int ext4_vfs_seek_sparse(vfs_node_t *node, uint64_t *offset, int whence);
 static int ext4_vfs_sync(vfs_node_t *node, int data_only);
 static uint64_t ext4_vfs_mount_flags(vfs_node_t *root);
 static int ext4_vfs_rename(vfs_node_t *old_parent, const char *old_name,
@@ -531,6 +533,7 @@ static const vfs_node_ops_t ext4_node_ops = {
     .unlink = ext4_vfs_unlink,
     .mkdir = ext4_vfs_mkdir,
     .truncate = ext4_vfs_truncate,
+    .seek_sparse = ext4_vfs_seek_sparse,
     .rename = ext4_vfs_rename,
     .readdir_next = ext4_vfs_readdir_next
 };
@@ -1063,6 +1066,23 @@ static int ext4_vfs_unlink(vfs_node_t *parent, const char *name) {
         ext4_drop_vfs_node(priv->fs, victim);
     mutex_unlock(&priv->fs->lock);
     return ret;
+}
+
+static int ext4_vfs_seek_sparse(vfs_node_t *node, uint64_t *offset, int whence) {
+    ext4_vfs_private_t *priv;
+    ext4_inode_cache_t *ic;
+    int result;
+
+    priv = node->private_data;
+    mutex_lock(&priv->fs->lock);
+    ic = ext4_get_inode(priv->fs, priv->ino);
+    result = -EIO;
+    if (ic) {
+        result = ext4_inode_seek_sparse(priv->fs, &ic->inode, offset, whence);
+        ext4_release_inode(ic);
+    }
+    mutex_unlock(&priv->fs->lock);
+    return result;
 }
 
 static int ext4_vfs_truncate(vfs_node_t *node, uint64_t length) {

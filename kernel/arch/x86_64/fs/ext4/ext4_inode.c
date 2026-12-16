@@ -2,6 +2,7 @@
 #include <lebirun/mem_map.h>
 #include <lebirun/timekeeping.h>
 #include <lebirun/tty.h>
+#include <errno.h>
 #include <string.h>
 
 extern void ext4_mark_block_dirty(ext4_fs_t *fs, uint64_t block);
@@ -207,6 +208,7 @@ static uint32_t ext4_extent_get_run(ext4_fs_t *fs, ext4_inode_t *inode,
     uint64_t physical;
     uint64_t offset;
     uint64_t available;
+    uint64_t limit;
     uint32_t capacity;
     uint32_t start;
     uint32_t length;
@@ -218,6 +220,7 @@ static uint32_t ext4_extent_get_run(ext4_fs_t *fs, ext4_inode_t *inode,
 
     if (!physical_out || max_blocks == 0) return 0;
     *physical_out = 0;
+    limit = logical_block + max_blocks;
     header = (ext4_extent_header_t *)inode->i_block;
     block = NULL;
     block_num = 0;
@@ -241,13 +244,17 @@ static uint32_t ext4_extent_get_run(ext4_fs_t *fs, ext4_inode_t *inode,
             for (i = 0; i < header->eh_entries; i++) {
                 start = extents[i].ee_block;
                 length = extents[i].ee_len;
+                if (logical_block < start) {
+                    if (start < limit) limit = start;
+                    break;
+                }
                 unwritten = length > 32768;
                 if (unwritten) length -= 32768;
-                if (length == 0 || logical_block < start ||
-                    logical_block - start >= length) continue;
+                if (length == 0 || logical_block - start >= length) continue;
                 offset = logical_block - start;
                 run = length - (uint32_t)offset;
-                if (run > max_blocks) run = max_blocks;
+                if (run > limit - logical_block)
+                    run = (uint32_t)(limit - logical_block);
                 if (unwritten) {
                     if (block) ext4_release_block(fs, block_num);
                     return run;
@@ -258,7 +265,8 @@ static uint32_t ext4_extent_get_run(ext4_fs_t *fs, ext4_inode_t *inode,
                 if (block) ext4_release_block(fs, block_num);
                 return run;
             }
-            break;
+            if (block) ext4_release_block(fs, block_num);
+            return (uint32_t)(limit - logical_block);
         }
         indices = (ext4_extent_idx_t *)(header + 1);
         found = -1;
@@ -268,7 +276,13 @@ static uint32_t ext4_extent_get_run(ext4_fs_t *fs, ext4_inode_t *inode,
                 break;
             }
         }
-        if (found < 0) break;
+        if (found + 1 < header->eh_entries &&
+            indices[found + 1].ei_block < limit)
+            limit = indices[found + 1].ei_block;
+        if (found < 0) {
+            if (block) ext4_release_block(fs, block_num);
+            return (uint32_t)(limit - logical_block);
+        }
         next_block = indices[found].ei_leaf_lo |
                      ((uint64_t)indices[found].ei_leaf_hi << 32);
         if (block) ext4_release_block(fs, block_num);
@@ -291,139 +305,89 @@ static uint64_t ext4_extent_get_block(ext4_fs_t *fs, ext4_inode_t *inode,
     return physical;
 }
 
-static uint64_t ext4_indirect_get_block(ext4_fs_t *fs, ext4_inode_t *inode,
-                                        uint64_t logical_block) {
-    uint8_t *ind_block;
-    uint8_t *dind_block;
-    uint8_t *tind_block;
-    uint32_t *ptrs;
-    uint32_t *dptrs;
-    uint32_t *tptrs;
-    uint64_t result;
-    uint32_t ptrs_per_block;
-    uint32_t ind_idx;
-    uint32_t ind_off;
-    uint32_t dind_idx;
-    uint32_t dind_off;
-    uint32_t ind_block_num;
-    uint32_t dind_block_num;
+static uint32_t ext4_indirect_get_run(ext4_fs_t *fs, ext4_inode_t *inode,
+                                      uint64_t logical_block, uint32_t max_blocks,
+                                      uint64_t *physical) {
+    uint32_t *pointers;
+    uint64_t per;
+    uint64_t span;
+    uint64_t block;
+    uint64_t index;
+    uint64_t run;
+    int depth;
 
-    ptrs_per_block = fs->block_size / 4;
-
+    *physical = 0;
     if (logical_block < EXT4_NDIR_BLOCKS) {
-        return inode->i_block[logical_block];
+        *physical = inode->i_block[logical_block];
+        return 1;
     }
 
+    per = fs->block_size / sizeof(uint32_t);
     logical_block -= EXT4_NDIR_BLOCKS;
-
-    if (logical_block < ptrs_per_block) {
-        if (inode->i_block[EXT4_IND_BLOCK] == 0) {
-            return 0;
-        }
-
-        ind_block = ext4_get_block(fs, inode->i_block[EXT4_IND_BLOCK]);
-        if (!ind_block) {
-            return 0;
-        }
-
-        ptrs = (uint32_t *)ind_block;
-        result = ptrs[logical_block];
-        ext4_release_block(fs, inode->i_block[EXT4_IND_BLOCK]);
-        return result;
+    span = per;
+    for (depth = 1; depth <= 3; depth++, span *= per) {
+        if (logical_block < span) break;
+        logical_block -= span;
     }
-
-    logical_block -= ptrs_per_block;
-
-    if (logical_block < ptrs_per_block * ptrs_per_block) {
-        if (inode->i_block[EXT4_DIND_BLOCK] == 0) {
-            return 0;
-        }
-
-        dind_block = ext4_get_block(fs, inode->i_block[EXT4_DIND_BLOCK]);
-        if (!dind_block) {
-            return 0;
-        }
-
-        dptrs = (uint32_t *)dind_block;
-        ind_idx = logical_block / ptrs_per_block;
-        ind_off = logical_block % ptrs_per_block;
-
-        if (dptrs[ind_idx] == 0) {
-            ext4_release_block(fs, inode->i_block[EXT4_DIND_BLOCK]);
-            return 0;
-        }
-
-        ind_block_num = dptrs[ind_idx];
-        ext4_release_block(fs, inode->i_block[EXT4_DIND_BLOCK]);
-
-        ind_block = ext4_get_block(fs, ind_block_num);
-        if (!ind_block) {
-            return 0;
-        }
-
-        ptrs = (uint32_t *)ind_block;
-        result = ptrs[ind_off];
-        ext4_release_block(fs, ind_block_num);
-        return result;
+    if (depth > 3) return max_blocks;
+    block = inode->i_block[EXT4_IND_BLOCK + depth - 1];
+    while (block) {
+        pointers = (uint32_t *)ext4_get_block(fs, block);
+        if (!pointers) return 0;
+        span /= per;
+        index = logical_block / span;
+        logical_block %= span;
+        *physical = pointers[index];
+        ext4_release_block(fs, block);
+        if (span == 1) return 1;
+        block = *physical;
     }
-
-    logical_block -= ptrs_per_block * ptrs_per_block;
-
-    if (inode->i_block[EXT4_TIND_BLOCK] == 0) {
-        return 0;
-    }
-
-    tind_block = ext4_get_block(fs, inode->i_block[EXT4_TIND_BLOCK]);
-    if (!tind_block) {
-        return 0;
-    }
-
-    tptrs = (uint32_t *)tind_block;
-    dind_idx = logical_block / (ptrs_per_block * ptrs_per_block);
-    dind_off = logical_block % (ptrs_per_block * ptrs_per_block);
-
-    if (tptrs[dind_idx] == 0) {
-        ext4_release_block(fs, inode->i_block[EXT4_TIND_BLOCK]);
-        return 0;
-    }
-
-    dind_block_num = tptrs[dind_idx];
-    ext4_release_block(fs, inode->i_block[EXT4_TIND_BLOCK]);
-
-    dind_block = ext4_get_block(fs, dind_block_num);
-    if (!dind_block) {
-        return 0;
-    }
-
-    dptrs = (uint32_t *)dind_block;
-    ind_idx = dind_off / ptrs_per_block;
-    ind_off = dind_off % ptrs_per_block;
-
-    if (dptrs[ind_idx] == 0) {
-        ext4_release_block(fs, dind_block_num);
-        return 0;
-    }
-
-    ind_block_num = dptrs[ind_idx];
-    ext4_release_block(fs, dind_block_num);
-
-    ind_block = ext4_get_block(fs, ind_block_num);
-    if (!ind_block) {
-        return 0;
-    }
-
-    ptrs = (uint32_t *)ind_block;
-    result = ptrs[ind_off];
-    ext4_release_block(fs, ind_block_num);
-    return result;
+    *physical = 0;
+    run = span - logical_block;
+    return run < max_blocks ? (uint32_t)run : max_blocks;
 }
 
 uint64_t ext4_inode_get_block(ext4_fs_t *fs, ext4_inode_t *inode, uint64_t logical_block) {
-    if (inode->i_flags & EXT4_INODE_FLAG_EXTENTS) {
+    uint64_t physical;
+
+    if (inode->i_flags & EXT4_INODE_FLAG_EXTENTS)
         return ext4_extent_get_block(fs, inode, logical_block);
-    } else {
-        return ext4_indirect_get_block(fs, inode, logical_block);
+    if (!ext4_indirect_get_run(fs, inode, logical_block, 1, &physical))
+        return 0;
+    return physical;
+}
+
+int ext4_inode_seek_sparse(ext4_fs_t *fs, ext4_inode_t *inode,
+                          uint64_t *offset, int whence) {
+    uint64_t size;
+    uint64_t block;
+    uint64_t end;
+    uint64_t physical;
+    uint32_t limit;
+    uint32_t run;
+    int data;
+
+    size = ext4_inode_get_size(inode);
+    if (*offset >= size) return -ENXIO;
+    block = *offset / fs->block_size;
+    end = (size - 1) / fs->block_size + 1;
+    data = whence == VFS_SEEK_DATA;
+    for (; block < end; block += run) {
+        limit = end - block > UINT32_MAX ? UINT32_MAX : (uint32_t)(end - block);
+        if (inode->i_flags & EXT4_INODE_FLAG_EXTENTS)
+            run = ext4_extent_get_run(fs, inode, block, limit, &physical);
+        else
+            run = ext4_indirect_get_run(fs, inode, block, limit, &physical);
+        if (!run) return -EIO;
+        if ((physical != 0) == data) {
+            if (block > *offset / fs->block_size)
+                *offset = block * fs->block_size;
+            return 0;
+        }
     }
+    if (data) return -ENXIO;
+    *offset = size;
+    return 0;
 }
 
 #define DESC_GET(fs, d, f) ((d).f##_lo | \

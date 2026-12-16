@@ -23,6 +23,7 @@
 #include <lebirun/rng.h>
 #include <string.h>
 #include <stdio.h>
+#include <errno.h>
 
 extern task_t *current_task;
 extern void sysfs_reclaim_unused(void);
@@ -33,6 +34,7 @@ static vfs_node_t *proc_self_exe;
 static vfs_node_t *proc_self_cwd;
 static vfs_node_t *proc_self_fd;
 static vfs_node_t *proc_self_maps;
+static vfs_node_t *proc_self_smaps_rollup;
 static vfs_node_t *proc_self_status;
 static vfs_node_t *proc_self_cmdline;
 static vfs_node_t *proc_self_environ;
@@ -118,7 +120,7 @@ static vfs_node_t *procfs_lazy_node(vfs_node_t **slot, const char *name, uint64_
     return n;
 }
 
-static task_t *procfs_get_task(vfs_node_t *node) {
+static pid_t procfs_node_pid(vfs_node_t *node) {
     pid_t pid;
     int64_t inode;
 
@@ -130,9 +132,14 @@ static task_t *procfs_get_task(vfs_node_t *node) {
     } else {
         pid = (pid_t)inode;
     }
-    if (pid == 0 && current_task)
-        return current_task;
-    return task_find(pid);
+    return pid == 0 && current_task ? current_task->pid : pid;
+}
+
+static task_t *procfs_get_task(vfs_node_t *node) {
+    pid_t pid;
+
+    pid = procfs_node_pid(node);
+    return current_task && current_task->pid == pid ? current_task : task_find(pid);
 }
 
 extern volatile uint64_t tick_count;
@@ -1752,6 +1759,111 @@ static const proc_file_t proc_root_files[] = {
     { "boot_id", proc_boot_id_read, &proc_boot_id },
 };
 
+static uint64_t proc_smaps_rollup_read(vfs_node_t *node, uint64_t offset,
+                                     uint64_t size, uint8_t *buffer) {
+    char text[384];
+    task_t *task;
+    task_vm_t *vm;
+    task_file_map_t *area;
+    uint64_t pd;
+    uint64_t start;
+    uint64_t end;
+    uint64_t address;
+    uint64_t next;
+    uint64_t flags;
+    uint64_t phys;
+    uint64_t mappings;
+    uint64_t pss;
+    uint64_t clean_private;
+    uint64_t dirty_private;
+    uint64_t clean_shared;
+    uint64_t dirty_shared;
+    int dirty;
+    int length;
+    int i;
+
+    task = task_find_retain(procfs_node_pid(node));
+    if (!task) return (uint64_t)-ESRCH;
+    lock_scheduler();
+    if (!task->is_user || task->state == TASK_DEAD || !task->pml4_phys) {
+        length = -ESRCH;
+    } else if (!current_task ||
+               (current_task != task && !creds_has_capability(current_task, 19) &&
+                (current_task->fsuid != task->uid || current_task->fsuid != task->euid ||
+                 current_task->fsuid != task->suid || current_task->fsgid != task->gid ||
+                 current_task->fsgid != task->egid || current_task->fsgid != task->sgid ||
+                 !creds_get_dumpable(task)))) {
+        length = -EACCES;
+    } else {
+        length = task_vm_trylock(task) ? 0 : -EAGAIN;
+    }
+    vm = task->vm;
+    pd = task->pml4_phys;
+    unlock_scheduler();
+    if (length < 0) {
+        task_release_ref(task);
+        return (uint64_t)length;
+    }
+
+    start = UINT64_MAX;
+    end = 0;
+    pss = 0;
+    clean_private = 0;
+    dirty_private = 0;
+    clean_shared = 0;
+    dirty_shared = 0;
+    for (i = 0; i < vm->file_map_count; i++) {
+        area = &vm->file_maps[i];
+        if (area->vaddr < start) start = area->vaddr;
+        if (area->vaddr + area->memsz > end) end = area->vaddr + area->memsz;
+    }
+    if (vm->user_brk > vm->user_brk_start) {
+        if (vm->user_brk_start < start) start = vm->user_brk_start;
+        if (vm->user_brk > end) end = vm->user_brk;
+    }
+    for (address = 0; address < (1ULL << 47); address = next) {
+        phys = vmm_get_page_and_next(pd, address, &flags, &next);
+        if (!phys) continue;
+        if (address < start) start = address;
+        if (address + PAGE_SIZE > end) end = address + PAGE_SIZE;
+        dirty = (flags & VMM_PTE_DIRTY) != 0;
+        if (flags & VMM_PTE_NOFREE) {
+            if (!(flags & VMM_PTE_SHARED)) continue;
+            mappings = shm_mapping_count(vm, address);
+            if (!mappings) continue;
+        } else {
+            mappings = pfa_page_mapping_count(phys, &dirty);
+        }
+        pss += (PAGE_SIZE << 12) / mappings;
+        if (mappings > 1) {
+            if (dirty) dirty_shared += PAGE_SIZE;
+            else clean_shared += PAGE_SIZE;
+        } else {
+            if (dirty) dirty_private += PAGE_SIZE;
+            else clean_private += PAGE_SIZE;
+        }
+    }
+    mutex_unlock(&vm->lock);
+    task_release_ref(task);
+    if (start == UINT64_MAX) start = 0;
+    length = snprintf(text, sizeof(text),
+                      "%08lx-%08lx ---p 00000000 00:00 0 [rollup]\n"
+                      "Rss:            %8lu kB\n"
+                      "Pss:            %8lu kB\n"
+                      "Shared_Clean:   %8lu kB\n"
+                      "Shared_Dirty:   %8lu kB\n"
+                      "Private_Clean:  %8lu kB\n"
+                      "Private_Dirty:  %8lu kB\n",
+                      start & ~(PAGE_SIZE - 1), (end + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1),
+                      (clean_private + dirty_private + clean_shared + dirty_shared) / 1024,
+                      pss >> 22, clean_shared / 1024, dirty_shared / 1024,
+                      clean_private / 1024, dirty_private / 1024);
+    if (length <= 0 || offset >= (uint64_t)length) return 0;
+    if (size > (uint64_t)length - offset) size = (uint64_t)length - offset;
+    memcpy(buffer, text + offset, size);
+    return size;
+}
+
 static const proc_file_t proc_process_files[] = {
     { "maps", proc_self_maps_read, &proc_self_maps },
     { "status", proc_self_status_read, &proc_self_status },
@@ -1762,6 +1874,7 @@ static const proc_file_t proc_process_files[] = {
     { "comm", proc_self_comm_read, &proc_self_comm },
     { "limits", proc_self_limits_read, &proc_self_limits },
     { "io", proc_self_io_read, &proc_self_io },
+    { "smaps_rollup", proc_smaps_rollup_read, &proc_self_smaps_rollup },
 };
 
 static vfs_node_t *procfs_get_file(const proc_file_t *file,

@@ -846,6 +846,8 @@ static int64_t sys_lseek_new(int fd, const char *offset_ptr, int whence) {
     int64_t new_offset;
     vfs_node_t *node;
     task_fd_t *tfd;
+    uint64_t position;
+    int result;
     if (!current_task) return -ESRCH;
     if (fd < 0 || fd >= current_task->fds_capacity) return -EBADF;
     if (!current_task->fds[fd].in_use) return -EBADF;
@@ -861,6 +863,16 @@ static int64_t sys_lseek_new(int fd, const char *offset_ptr, int whence) {
 
     offset = (int64_t)(intptr_t)offset_ptr;
     switch (whence) {
+        case VFS_SEEK_DATA:
+        case VFS_SEEK_HOLE:
+            if (offset < 0 || VFS_GET_TYPE(node->flags) != VFS_FILE)
+                return -EINVAL;
+            position = (uint64_t)offset;
+            result = vfs_seek_sparse(node, &position, whence);
+            if (result < 0) return result;
+            if (position > INT64_MAX) return -EOVERFLOW;
+            task_fd_position_set(tfd, position);
+            return (int64_t)position;
         case VFS_SEEK_SET:
             base = 0;
             break;

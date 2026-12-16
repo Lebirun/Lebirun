@@ -145,10 +145,13 @@ int pfa_has_mapped_files(void);
 void pfa_zero_mapped_file_tail(struct vfs_node *node, uint64_t size);
 void pfa_mark_mapped_file_dirty(uint64_t phys);
 int pfa_mapped_file_dirty(uint64_t phys);
+uint64_t pfa_find_dirty_file_data(struct vfs_node *node, uint64_t start,
+                                  uint64_t end);
 uint64_t pfa_shared_file_page(struct vfs_node *node, uint64_t offset,
                               uint64_t new_phys);
 uint64_t pfa_ref_dec(uint64_t phys_addr);
 uint64_t pfa_ref_get(uint64_t phys_addr);
+uint64_t pfa_page_mapping_count(uint64_t phys_addr, int *dirty);
 void pfa_cow_release64(uint64_t phys_addr);
 void pfa_ref_gc(void);
 void pfa_collect_file_pages(void);

@@ -391,6 +391,7 @@ uint64_t event_descriptor_wait_timeout(uint64_t timeout_ticks,
 
 void task_free_user_memory(task_t* t);
 void task_vm_lock(task_t *t);
+uint64_t shm_mapping_count(task_vm_t *vm, uint64_t address);
 int task_vm_trylock(task_t *t);
 void task_vm_unlock(task_t *t);
 void task_file_map_list_init(task_file_map_list_t *list);

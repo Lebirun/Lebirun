@@ -52,6 +52,7 @@ static uint64_t ramfs_vfs_write(vfs_node_t *node, uint64_t offset, uint64_t size
 static void ramfs_vfs_open(vfs_node_t *node, uint64_t flags);
 static void ramfs_vfs_close(vfs_node_t *node);
 static int ramfs_vfs_truncate(vfs_node_t *node, uint64_t length);
+static int ramfs_vfs_seek_sparse(vfs_node_t *node, uint64_t *offset, int whence);
 static int ramfs_vfs_chmod(vfs_node_t *node, uint64_t mode);
 static int ramfs_vfs_chown(vfs_node_t *node, uint64_t uid, uint64_t gid);
 static dirent_t *ramfs_vfs_readdir(vfs_node_t *node, uint64_t index);
@@ -73,6 +74,7 @@ static void ramfs_drop_pages(ramfs_node_t *node, size_t first, size_t end);
 
 static const vfs_node_ops_t ramfs_file_ops = {
     .truncate = ramfs_vfs_truncate,
+    .seek_sparse = ramfs_vfs_seek_sparse,
     .chmod = ramfs_vfs_chmod,
     .chown = ramfs_vfs_chown
 };
@@ -1758,6 +1760,55 @@ static void ramfs_vfs_close(vfs_node_t *node) {
         }
     }
     ramfs_unlock();
+}
+
+static int ramfs_vfs_seek_sparse(vfs_node_t *node, uint64_t *offset, int whence) {
+    ramfs_node_t *rn;
+    ramfs_pages_t *pages;
+    uint64_t position;
+    uint64_t dense_end;
+    uint64_t page_start;
+    size_t slot;
+    int result;
+
+    rn = ramfs_inode(node->private_data);
+    if (!rn || rn->type != RAMFS_NODE_FILE) return -EINVAL;
+    ramfs_node_lock(rn);
+    result = -ENXIO;
+    position = *offset;
+    if (position >= rn->length) goto out;
+    dense_end = rn->data_capacity > rn->backing_length ?
+                rn->data_capacity : rn->backing_length;
+    if (position < dense_end) {
+        if (whence == VFS_SEEK_DATA) goto found;
+        position = dense_end;
+        if (position >= rn->length) goto found;
+    }
+
+    pages = rn->pages;
+    slot = ramfs_page_slot(pages, position / PAGE_SIZE);
+    while (pages && slot < pages->count) {
+        page_start = pages->entries[ramfs_page_position(pages, slot++)].index *
+                     PAGE_SIZE;
+        if (whence == VFS_SEEK_DATA) {
+            if (position < page_start) position = page_start;
+            goto found;
+        }
+        if (position < page_start) break;
+        if (rn->length - page_start <= PAGE_SIZE) {
+            position = rn->length;
+            break;
+        }
+        position = page_start + PAGE_SIZE;
+    }
+    if (whence == VFS_SEEK_DATA) goto out;
+found:
+    if (whence == VFS_SEEK_DATA && position >= rn->length) goto out;
+    *offset = position < rn->length ? position : rn->length;
+    result = 0;
+out:
+    ramfs_node_unlock(rn);
+    return result;
 }
 
 static int ramfs_vfs_truncate(vfs_node_t *node, uint64_t length) {

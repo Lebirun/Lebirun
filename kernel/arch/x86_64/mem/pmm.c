@@ -1307,6 +1307,40 @@ int pfa_mapped_file_dirty(uint64_t phys) {
     return dirty;
 }
 
+uint64_t pfa_find_dirty_file_data(vfs_node_t *node, uint64_t start,
+                                  uint64_t end) {
+    file_page_t *page;
+    uint64_t key;
+    uint64_t flags;
+    uint64_t first;
+    uint64_t offset;
+    size_t i;
+
+    if (start >= end ||
+        !(__atomic_load_n(&node->flags, __ATOMIC_ACQUIRE) & VFS_MMAP) ||
+        !pfa_has_mapped_files())
+        return end;
+    first = start & ~(PAGE_SIZE - 1);
+    key = (uint64_t)(uintptr_t)node;
+    refht_lock_acquire(&flags);
+    if (file_page_capacity && end - first <= PAGE_SIZE) {
+        page = *file_page_link(key, first | 1);
+        if (page && (page->phys & 1)) end = start;
+    } else {
+        for (i = 0; i < file_page_capacity && end != start; i++) {
+            for (page = file_page_table[i].file; page; page = page->file_next) {
+                if (page->inode != key || !(page->offset & 1) || !(page->phys & 1))
+                    continue;
+                offset = page->offset & ~(PAGE_SIZE - 1);
+                if (offset >= first && offset < end)
+                    end = offset < start ? start : offset;
+            }
+        }
+    }
+    refht_lock_release(flags);
+    return end;
+}
+
 void pfa_collect_file_pages(void) {
     file_page_t *pages;
     file_page_t *page;
@@ -1495,6 +1529,24 @@ uint64_t pfa_ref_get(uint64_t phys_addr) {
     result = link && *link ? (*link)->refcount : 0;
     refht_lock_release(eflags);
     return result;
+}
+
+uint64_t pfa_page_mapping_count(uint64_t phys_addr, int *dirty) {
+    refht_node_t **ref;
+    file_page_t **file;
+    uint64_t flags;
+    uint64_t count;
+
+    refht_lock_acquire(&flags);
+    ref = refht_link(phys_addr / PAGE_SIZE);
+    count = ref && *ref ? (*ref)->refcount : 1;
+    file = file_page_capacity ? file_page_phys_link(phys_addr) : NULL;
+    if (file && *file) {
+        if (count > 1) count--;
+        if ((*file)->phys & 1) *dirty = 1;
+    }
+    refht_lock_release(flags);
+    return count ? count : 1;
 }
 
 void pfa_cow_release(uint64_t phys_addr) {
