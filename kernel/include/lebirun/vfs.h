@@ -188,6 +188,7 @@ void vfs_mnt_ns_release(struct task *task);
 void vfs_init(void);
 
 int vfs_register_fs(vfs_fs_type_t *fs);
+uint64_t vfs_readonly_mount_flags(vfs_node_t *root);
 int vfs_unregister_fs(const char *name);
 vfs_fs_type_t *vfs_find_fs(const char *name);
 

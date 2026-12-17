@@ -1579,6 +1579,97 @@ static int ramfs_write_data_locked(ramfs_node_t *node, uint64_t offset,
     return RAMFS_ERR_OK;
 }
 
+int ramfs_copy_file(const char *path, vfs_node_t *source, vfs_node_t **upper) {
+    ramfs_node_t *node;
+    ramfs_node_t *parent;
+    ramfs_node_t *existing;
+    vfs_node_t *vn;
+    char *storage;
+    char *name;
+    uint8_t *buffer;
+    uint64_t size;
+    uint64_t offset;
+    uint64_t chunk;
+    uint64_t count;
+    uint64_t bytes;
+    int result;
+
+    if (!path || !source || !upper) return -EINVAL;
+    size = source->length;
+    buffer = size ? kmalloc(size < PAGE_SIZE ? size : PAGE_SIZE) : NULL;
+    if (size && !buffer) return -ENOMEM;
+    node = ramfs_alloc_node();
+    if (!node) {
+        kfree(buffer);
+        return -ENOMEM;
+    }
+    node->type = RAMFS_NODE_FILE;
+    node->permissions = source->mask ? source->mask : 0644;
+    node->uid = current_task ? current_task->euid : 0;
+    node->gid = current_task ? current_task->egid : 0;
+    result = 0;
+    for (offset = 0; offset < size; offset += count) {
+        chunk = size - offset < PAGE_SIZE ? size - offset : PAGE_SIZE;
+        count = vfs_read(source, offset, chunk, buffer);
+        if (count == 0 || count > chunk) {
+            result = (int64_t)count < 0 ? (int)count : -EIO;
+            break;
+        }
+        ramfs_lock();
+        result = ramfs_err_to_errno(ramfs_write_data_locked(node, offset, buffer, count));
+        ramfs_unlock();
+        if (result) break;
+    }
+    kfree(buffer);
+
+    ramfs_lock();
+    if (result) goto out;
+    parent = ramfs_find_parent(path, &storage, &name);
+    if (!parent || parent->type != RAMFS_NODE_DIR) {
+        result = -ENOENT;
+        kfree(storage);
+        goto out;
+    }
+    ramfs_node_lock(parent);
+    existing = ramfs_find_child(parent, name);
+    bytes = node->data_capacity + (node->pages ? node->pages->count * PAGE_SIZE : 0);
+    if (existing) {
+        vn = existing->type == RAMFS_NODE_FILE ?
+             ramfs_get_vfs_node(existing, parent->vfs_node) : NULL;
+        if (existing->type != RAMFS_NODE_FILE) result = -EEXIST;
+    } else if (!ramfs_limits_fits(parent->limits, bytes, 1)) {
+        result = -ENOSPC;
+        vn = NULL;
+    } else if (ramfs_set_node_name(node, name) != RAMFS_ERR_OK) {
+        vn = NULL;
+    } else {
+        vn = ramfs_get_vfs_node(node, parent->vfs_node);
+        if (vn) {
+            node->parent = parent;
+            node->limits = parent->limits;
+            node->next_sibling = parent->children;
+            ramfs_dir_cursor_parent = NULL;
+            parent->children = node;
+            parent->mtime = ramfs_get_time();
+            ramfs_limits_add(node->limits, bytes, 1);
+            ramfs_stats.file_count++;
+            node = NULL;
+        }
+    }
+    if (vn) {
+        __atomic_add_fetch(&vn->ref_count, 1, __ATOMIC_ACQ_REL);
+        *upper = vn;
+    } else if (!result) {
+        result = -ENOMEM;
+    }
+    ramfs_node_unlock(parent);
+    kfree(storage);
+out:
+    if (node) ramfs_destroy_entry_locked(node);
+    ramfs_unlock();
+    return result;
+}
+
 int ramfs_write(const char *path, uint64_t offset, const uint8_t *data, uint64_t size) {
     ramfs_node_t *node;
     int result;

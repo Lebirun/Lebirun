@@ -72,24 +72,29 @@ uint64_t ext4_file_read(ext4_fs_t *fs, uint32_t ino, uint64_t offset, uint64_t s
             to_read = size - bytes_read;
         }
 
-        phys_block = ext4_inode_get_block(fs, &ic->inode, block_num);
+        max_run_blocks = 1;
+        if (block_off == 0 && to_read == fs->block_size) {
+            max_run_blocks = EXT4_RUN_SECTORS / fs->sectors_per_block;
+            if (max_run_blocks == 0) max_run_blocks = 1;
+            if (max_run_blocks > (size - bytes_read) / fs->block_size)
+                max_run_blocks = (size - bytes_read) / fs->block_size;
+        }
+        run_blocks = ext4_inode_get_run(fs, &ic->inode, block_num,
+                                        max_run_blocks, &phys_block);
+        if (!run_blocks) phys_block = 0;
 
         if (phys_block == 0) {
+            if (run_blocks > 1) to_read = run_blocks * fs->block_size;
             memset(buffer + bytes_read, 0, to_read);
         } else {
             if (block_off == 0 && to_read == fs->block_size) {
-                max_run_blocks = EXT4_RUN_SECTORS / fs->sectors_per_block;
-                if (max_run_blocks == 0) max_run_blocks = 1;
-                run_blocks = 1;
-                while (run_blocks < max_run_blocks &&
-                       bytes_read + (run_blocks + 1) * fs->block_size <= size) {
-                    next_phys_block = ext4_inode_get_block(fs, &ic->inode,
-                                                           block_num + run_blocks);
-                    if (next_phys_block == 0 ||
-                        next_phys_block != phys_block + run_blocks) {
+                while (run_blocks < max_run_blocks) {
+                    i = ext4_inode_get_run(fs, &ic->inode, block_num + run_blocks,
+                                           max_run_blocks - run_blocks, &next_phys_block);
+                    if (!i || !next_phys_block ||
+                        next_phys_block != phys_block + run_blocks)
                         break;
-                    }
-                    run_blocks++;
+                    run_blocks += i;
                 }
                 run_bytes = run_blocks * fs->block_size;
                 result = ext4_read_blocks_unlocked(fs, phys_block, run_blocks,

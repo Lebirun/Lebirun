@@ -611,6 +611,11 @@ int vfs_mount(const char *device, const char *mountpoint, const char *fs_type) {
     return vfs_mount_flags(device, mountpoint, fs_type, 0, NULL);
 }
 
+uint64_t vfs_readonly_mount_flags(vfs_node_t *root) {
+    (void)root;
+    return VFS_MS_RDONLY;
+}
+
 int vfs_unmount(const char *mountpoint) {
     vfs_mnt_ns_t *ns;
     int i;
@@ -2042,8 +2047,11 @@ int KERNEL_INIT vfs_replace_mount_root(const char *mountpoint,
                     vfs_node_release_name(new_root);
                 }
                 new_root->flags |= VFS_MOUNTPOINT;
-                if (fs)
+                if (fs) {
                     ns->mounts[i].fs_type = fs;
+                    if (fs->mount_flags)
+                        ns->mounts[i].flags |= fs->mount_flags(new_root);
+                }
                 return 0;
             }
         }

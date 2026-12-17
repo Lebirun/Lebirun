@@ -6,6 +6,7 @@
 #include <lebirun/common.h>
 #include <string.h>
 #include <stdio.h>
+#include <errno.h>
 
 static overlay_context_t overlay_ctx;
 static int overlay_initialized = 0;
@@ -295,6 +296,7 @@ static int overlay_vfs_unlink(vfs_node_t *parent, const char *name);
 static int overlay_vfs_rename(vfs_node_t *old_parent, const char *old_name,
                               vfs_node_t *new_parent, const char *new_name);
 static int overlay_vfs_truncate(vfs_node_t *node, uint64_t length);
+static int overlay_vfs_seek_sparse(vfs_node_t *node, uint64_t *offset, int whence);
 static int overlay_vfs_chmod(vfs_node_t *node, uint64_t mode);
 static int overlay_vfs_chown(vfs_node_t *node, uint64_t uid, uint64_t gid);
 
@@ -303,6 +305,7 @@ static uint64_t overlay_vfs_writeback(vfs_node_t *node, uint64_t offset,
 
 static const vfs_node_ops_t overlay_file_ops = {
     .truncate = overlay_vfs_truncate,
+    .seek_sparse = overlay_vfs_seek_sparse,
     .chmod = overlay_vfs_chmod,
     .chown = overlay_vfs_chown,
     .writeback = overlay_vfs_writeback,
@@ -353,24 +356,31 @@ static vfs_node_t *overlay_upper_node_at_path(const char *path) {
     return node;
 }
 
-static void overlay_attach_upper_node(overlay_node_t *onode,
-                                      const char *path) {
-    vfs_node_t *upper;
+static void overlay_set_upper_node(overlay_node_t *onode, vfs_node_t *upper) {
     int i;
 
-    if (!onode || onode->upper_node) return;
-    upper = overlay_upper_node_at_path(path);
-    if (!upper) return;
     mutex_lock(&overlay_node_lock);
     if (!onode->upper_node) {
-        __atomic_add_fetch(&upper->ref_count, 1, __ATOMIC_ACQ_REL);
-        onode->upper_node = upper;
         for (i = 0; i < onode->open_count; i++) {
             vfs_open(upper, 0);
             if (onode->lower_node) vfs_close(onode->lower_node);
         }
+        onode->upper_node = upper;
+        upper = NULL;
     }
     mutex_unlock(&overlay_node_lock);
+    if (upper) vfs_close(upper);
+}
+
+static void overlay_attach_upper_node(overlay_node_t *onode,
+                                      const char *path) {
+    vfs_node_t *upper;
+
+    if (!onode || onode->upper_node) return;
+    upper = overlay_upper_node_at_path(path);
+    if (!upper) return;
+    __atomic_add_fetch(&upper->ref_count, 1, __ATOMIC_ACQ_REL);
+    overlay_set_upper_node(onode, upper);
 }
 
 static int overlay_ramfs_result(int result) {
@@ -487,49 +497,36 @@ static vfs_node_t *overlay_wrap_node(vfs_node_t *lower, vfs_node_t *upper, const
 
 static int overlay_copy_up(overlay_node_t *onode, const char *path) {
     vfs_node_t *lower;
-    uint8_t *data;
-    uint64_t size;
-    uint64_t read_bytes;
+    vfs_node_t *upper;
     int ret;
 
     lower = onode->lower_node;
-    if (!lower) return -1;
+    if (!lower) return -ENOENT;
     if (onode->upper_node) return 0;
     
     overlay_ensure_upper_dirs(path);
 
     if (VFS_GET_TYPE(lower->flags) == VFS_DIRECTORY) {
         ret = ramfs_create_dir(path, lower->mask);
-        if (ret != 0 && ret != RAMFS_ERR_EXIST) return ret;
+        if (ret != 0 && ret != RAMFS_ERR_EXIST) return overlay_ramfs_result(ret);
         
         overlay_attach_upper_node(onode, path);
-        return onode->upper_node ? 0 : -1;
+        return onode->upper_node ? 0 : -ENOMEM;
     }
     
-    size = lower->length;
-    if (size > 0) {
-        data = (uint8_t *)kmalloc(size);
-        if (!data) return -1;
-        
-        read_bytes = vfs_read(lower, 0, size, data);
-        
-        ret = ramfs_create_file(path, lower->mask);
-        if (ret != 0 && ret != RAMFS_ERR_EXIST) {
-            kfree(data);
-            return ret;
-        }
-        
-        if (read_bytes > 0) {
-            ramfs_write(path, 0, data, read_bytes);
-        }
-        kfree(data);
-    } else {
-        ret = ramfs_create_file(path, lower->mask);
-        if (ret != 0 && ret != RAMFS_ERR_EXIST) return ret;
-    }
-    
-    overlay_attach_upper_node(onode, path);
-    return onode->upper_node ? 0 : -1;
+    ret = ramfs_copy_file(path, lower, &upper);
+    if (ret) return ret;
+    overlay_set_upper_node(onode, upper);
+    return 0;
+}
+
+static int overlay_vfs_seek_sparse(vfs_node_t *node, uint64_t *offset, int whence) {
+    vfs_node_t *backing;
+
+    mutex_lock(&overlay_node_lock);
+    backing = overlay_backing_node(node);
+    mutex_unlock(&overlay_node_lock);
+    return backing ? vfs_seek_sparse(backing, offset, whence) : -ENXIO;
 }
 
 static uint64_t overlay_vfs_read(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buffer) {
@@ -552,6 +549,7 @@ static uint64_t overlay_vfs_write_data(vfs_node_t *node, uint64_t offset,
     overlay_node_t *onode;
     char *path;
     uint64_t written;
+    int result;
 
     if (!node || !buffer) return 0;
     
@@ -560,12 +558,10 @@ static uint64_t overlay_vfs_write_data(vfs_node_t *node, uint64_t offset,
     
     if (!onode->upper_node && onode->lower_node) {
         path = vfs_get_path_alloc(node);
-        if (!path) return 0;
-        if (overlay_copy_up(onode, path) != 0) {
-            kfree(path);
-            return 0;
-        }
+        if (!path) return (uint64_t)-ENOMEM;
+        result = overlay_copy_up(onode, path);
         kfree(path);
+        if (result) return (uint64_t)result;
     }
     
     if (!onode->upper_node) return 0;
@@ -658,12 +654,10 @@ static int overlay_vfs_truncate(vfs_node_t *node, uint64_t length) {
     
     if (!onode->upper_node && onode->lower_node) {
         path = vfs_get_path_alloc(node);
-        if (!path) return -1;
-        if (overlay_copy_up(onode, path) != 0) {
-            kfree(path);
-            return -1;
-        }
+        if (!path) return -ENOMEM;
+        ret = overlay_copy_up(onode, path);
         kfree(path);
+        if (ret) return ret;
     }
     
     if (!onode->upper_node) return -1;
@@ -691,12 +685,10 @@ static int overlay_vfs_chmod(vfs_node_t *node, uint64_t mode) {
 
     if (!onode->upper_node && onode->lower_node) {
         path = vfs_get_path_alloc(node);
-        if (!path) return -1;
-        if (overlay_copy_up(onode, path) != 0) {
-            kfree(path);
-            return -1;
-        }
+        if (!path) return -ENOMEM;
+        ret = overlay_copy_up(onode, path);
         kfree(path);
+        if (ret) return ret;
     }
 
     target = onode->upper_node ? onode->upper_node : onode->lower_node;
@@ -725,12 +717,10 @@ static int overlay_vfs_chown(vfs_node_t *node, uint64_t uid, uint64_t gid) {
 
     if (!onode->upper_node && onode->lower_node) {
         path = vfs_get_path_alloc(node);
-        if (!path) return -1;
-        if (overlay_copy_up(onode, path) != 0) {
-            kfree(path);
-            return -1;
-        }
+        if (!path) return -ENOMEM;
+        ret = overlay_copy_up(onode, path);
         kfree(path);
+        if (ret) return ret;
     }
 
     target = onode->upper_node ? onode->upper_node : onode->lower_node;
@@ -1198,10 +1188,9 @@ static int overlay_vfs_rename(vfs_node_t *old_parent, const char *old_name,
     }
     has_lower = source_node->lower_node != NULL;
 
-    if (!source_node->upper_node &&
-        overlay_copy_up(source_node, old_path) != 0) {
-        ret = -1;
-        goto rename_free_paths;
+    if (!source_node->upper_node) {
+        ret = overlay_copy_up(source_node, old_path);
+        if (ret) goto rename_free_paths;
     }
     overlay_ensure_upper_dirs(new_path);
     whiteout_created = 0;

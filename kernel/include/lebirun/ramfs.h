@@ -69,6 +69,7 @@ void tmpfs_vfs_register(void);
 void devpts_vfs_register(void);
 
 int ramfs_create_file(const char *path, uint16_t permissions);
+int ramfs_copy_file(const char *path, vfs_node_t *source, vfs_node_t **upper);
 int ramfs_create_socket(const char *path, uint16_t permissions);
 int ramfs_create_dir(const char *path, uint16_t permissions);
 int ramfs_create_symlink(const char *path, const char *target);

@@ -40,7 +40,8 @@ static int vfs_name_is_tty(const char name[VFS_MAX_NAME]) {
 }
 
 struct kernel_termios *tty_termios;
-struct kernel_winsize *tty_winsize;
+static struct kernel_winsize *tty_winsize;
+static mutex_t tty_winsize_lock;
 int *tty_pgrp;
 int tty_count;
 
@@ -371,6 +372,19 @@ static int tty_valid_id(int tty_id) {
     return 1;
 }
 
+void tty_set_winsize(int tty_id, const struct kernel_winsize *size) {
+    int pgrp;
+    int changed;
+
+    mutex_lock(&tty_winsize_lock);
+    changed = memcmp(&tty_winsize[tty_id], size, sizeof(*size)) != 0;
+    if (changed) tty_winsize[tty_id] = *size;
+    mutex_unlock(&tty_winsize_lock);
+    if (!changed) return;
+    pgrp = tty_get_foreground_pgrp(tty_id);
+    if (pgrp > 0) deliver_signal_to_pgrp((pid_t)pgrp, 28);
+}
+
 static void termios_init_defaults(int tty_id) {
     struct kernel_termios *t;
     framebuffer_t *fb;
@@ -619,7 +633,6 @@ static int sys_ioctl(int fd, const char *request_ptr, uint64_t arg) {
     task_fd_t *tfd;
     uint64_t node_addr;
     vfs_node_t *vn;
-    framebuffer_t *fb;
     struct vt_stat2_s vst2;
     uint64_t state_capacity;
     uint64_t state_words;
@@ -758,17 +771,10 @@ static int sys_ioctl(int fd, const char *request_ptr, uint64_t arg) {
             if (!arg || !user_access_ok((void *)(uintptr_t)arg,
                                         sizeof(struct kernel_winsize),
                                         UACCESS_WRITE)) return -EFAULT;
-            {
-                fb = fb_get();
-                if (fb && (fb->font || fb->cols)) {
-                    tty_winsize[tty_id].ws_col = fb->cols;
-                    tty_winsize[tty_id].ws_row = fb->rows;
-                    tty_winsize[tty_id].ws_xpixel = fb->width;
-                    tty_winsize[tty_id].ws_ypixel = fb->height;
-                }
-            }
-            if (copy_to_user((void *)(uintptr_t)arg, &tty_winsize[tty_id],
-                             sizeof(struct kernel_winsize)) < 0)
+            mutex_lock(&tty_winsize_lock);
+            tmp_ws = tty_winsize[tty_id];
+            mutex_unlock(&tty_winsize_lock);
+            if (copy_to_user((void *)(uintptr_t)arg, &tmp_ws, sizeof(tmp_ws)) < 0)
                 return -EFAULT;
             return 0;
 
@@ -780,12 +786,7 @@ static int sys_ioctl(int fd, const char *request_ptr, uint64_t arg) {
             if (copy_from_user(&tmp_ws, (void *)(uintptr_t)arg,
                                sizeof(struct kernel_winsize)) < 0)
                 return -EFAULT;
-            tty_winsize[tty_id] = tmp_ws;
-            {
-                pgrp = tty_get_foreground_pgrp(tty_id);
-                if (pgrp > 0)
-                    deliver_signal_to_pgrp((pid_t)pgrp, 28);
-            }
+            tty_set_winsize(tty_id, &tmp_ws);
             return 0;
             
         case TIOCGPGRP:
@@ -1243,6 +1244,7 @@ void syscalls_termios_init(void) {
 
     tty_count = count;
     memset(tty_termios, 0, tty_count * sizeof(struct kernel_termios));
+    mutex_init(&tty_winsize_lock);
     memset(tty_winsize, 0, tty_count * sizeof(struct kernel_winsize));
     memset(tty_pgrp, 0, tty_count * sizeof(int));
     memset(vt_modes, 0, tty_count * sizeof(struct vt_mode_s));

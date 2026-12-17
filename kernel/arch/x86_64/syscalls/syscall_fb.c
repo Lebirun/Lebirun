@@ -40,6 +40,8 @@ static int sys_fb_set_mode(int width, const char *height_ptr, int refresh_rate) 
     uint64_t height;
     int result;
     framebuffer_t *fb;
+    struct kernel_winsize previous;
+    struct kernel_winsize size;
     int ci;
 
     height = (uint64_t)(uintptr_t)height_ptr;
@@ -48,21 +50,14 @@ static int sys_fb_set_mode(int width, const char *height_ptr, int refresh_rate) 
         return -EINVAL;
     }
 
+    fb = fb_get();
+    previous = (struct kernel_winsize){fb->rows, fb->cols, fb->width, fb->height};
     result = fb_set_mode((uint64_t)width, height, (uint64_t)refresh_rate);
-    if (result == 0) {
-        fb = fb_get();
-        for (ci = 0; ci < tty_count; ci++) {
-            if (fb) {
-                tty_winsize[ci].ws_col = fb->cols;
-                tty_winsize[ci].ws_row = fb->rows;
-                tty_winsize[ci].ws_xpixel = fb->width;
-                tty_winsize[ci].ws_ypixel = fb->height;
-            }
-            if (tty_pgrp[ci] > 0)
-                deliver_signal_to_pgrp(tty_pgrp[ci], 28);
-        }
-    }
-    return result;
+    if (result) return result;
+    size = (struct kernel_winsize){fb->rows, fb->cols, fb->width, fb->height};
+    if (memcmp(&size, &previous, sizeof(size)) != 0)
+        for (ci = 0; ci < tty_count; ci++) tty_set_winsize(ci, &size);
+    return 0;
 }
 
 static int sys_fb_get_detailed_info(uint64_t info_ptr, const char *unused1,

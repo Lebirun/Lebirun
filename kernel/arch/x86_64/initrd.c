@@ -697,6 +697,7 @@ void KERNEL_INIT initrd_vfs_register(void) {
     initrd_fs_type.name = "initrd";
     initrd_fs_type.mount = initrd_vfs_do_mount;
     initrd_fs_type.unmount = NULL;
+    initrd_fs_type.mount_flags = vfs_readonly_mount_flags;
     initrd_fs_type.next = NULL;
 
     vfs_register_fs(&initrd_fs_type);

@@ -1962,6 +1962,7 @@ void KERNEL_INIT squashfs_vfs_register(void) {
     squashfs_fs_type.name = "squashfs";
     squashfs_fs_type.mount = squashfs_vfs_do_mount;
     squashfs_fs_type.unmount = NULL;
+    squashfs_fs_type.mount_flags = vfs_readonly_mount_flags;
     squashfs_fs_type.next = NULL;
     
     vfs_register_fs(&squashfs_fs_type);

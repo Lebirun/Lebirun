@@ -490,6 +490,7 @@ void KERNEL_INIT iso9660_vfs_register(void) {
     iso_fs_type.name = "iso9660";
     iso_fs_type.mount = iso_mount;
     iso_fs_type.unmount = iso_unmount;
+    iso_fs_type.mount_flags = vfs_readonly_mount_flags;
     iso_fs_type.next = NULL;
     vfs_register_fs(&iso_fs_type);
 }

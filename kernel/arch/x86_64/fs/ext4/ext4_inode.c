@@ -296,15 +296,6 @@ static uint32_t ext4_extent_get_run(ext4_fs_t *fs, ext4_inode_t *inode,
     return 0;
 }
 
-static uint64_t ext4_extent_get_block(ext4_fs_t *fs, ext4_inode_t *inode,
-                                      uint64_t logical_block) {
-    uint64_t physical;
-
-    if (ext4_extent_get_run(fs, inode, logical_block, 1, &physical) == 0)
-        return 0;
-    return physical;
-}
-
 static uint32_t ext4_indirect_get_run(ext4_fs_t *fs, ext4_inode_t *inode,
                                       uint64_t logical_block, uint32_t max_blocks,
                                       uint64_t *physical) {
@@ -347,13 +338,17 @@ static uint32_t ext4_indirect_get_run(ext4_fs_t *fs, ext4_inode_t *inode,
     return run < max_blocks ? (uint32_t)run : max_blocks;
 }
 
+uint32_t ext4_inode_get_run(ext4_fs_t *fs, ext4_inode_t *inode, uint64_t block,
+                          uint32_t max_blocks, uint64_t *physical) {
+    if (inode->i_flags & EXT4_INODE_FLAG_EXTENTS)
+        return ext4_extent_get_run(fs, inode, block, max_blocks, physical);
+    return ext4_indirect_get_run(fs, inode, block, max_blocks, physical);
+}
+
 uint64_t ext4_inode_get_block(ext4_fs_t *fs, ext4_inode_t *inode, uint64_t logical_block) {
     uint64_t physical;
 
-    if (inode->i_flags & EXT4_INODE_FLAG_EXTENTS)
-        return ext4_extent_get_block(fs, inode, logical_block);
-    if (!ext4_indirect_get_run(fs, inode, logical_block, 1, &physical))
-        return 0;
+    if (!ext4_inode_get_run(fs, inode, logical_block, 1, &physical)) return 0;
     return physical;
 }
 
@@ -374,10 +369,7 @@ int ext4_inode_seek_sparse(ext4_fs_t *fs, ext4_inode_t *inode,
     data = whence == VFS_SEEK_DATA;
     for (; block < end; block += run) {
         limit = end - block > UINT32_MAX ? UINT32_MAX : (uint32_t)(end - block);
-        if (inode->i_flags & EXT4_INODE_FLAG_EXTENTS)
-            run = ext4_extent_get_run(fs, inode, block, limit, &physical);
-        else
-            run = ext4_indirect_get_run(fs, inode, block, limit, &physical);
+        run = ext4_inode_get_run(fs, inode, block, limit, &physical);
         if (!run) return -EIO;
         if ((physical != 0) == data) {
             if (block > *offset / fs->block_size)

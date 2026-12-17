@@ -584,7 +584,7 @@ struct kernel_timeval {
 #define kernel_winsize winsize
 
 extern struct kernel_termios *tty_termios;
-extern struct kernel_winsize *tty_winsize;
+void tty_set_winsize(int tty_id, const struct kernel_winsize *size);
 extern int *tty_pgrp;
 extern int tty_count;
 

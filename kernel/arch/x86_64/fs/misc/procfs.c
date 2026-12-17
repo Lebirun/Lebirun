@@ -66,6 +66,7 @@ static vfs_node_t *proc_sys_fs_inotify;
 static vfs_node_t *proc_inotify_max_instances;
 static vfs_node_t *proc_inotify_max_watches;
 static vfs_node_t *proc_inotify_max_queued;
+static uint64_t proc_memdetail_exec_reclaimed;
 
 static dirent_t proc_dirent;
 static dirent_t proc_self_dirent;
@@ -1183,6 +1184,26 @@ static uint64_t proc_stat_read(vfs_node_t *node, uint64_t offset, uint64_t size,
     return size;
 }
 
+static void proc_mount_escape(proc_stream_t *stream, const char *text) {
+    const char *start;
+    const char *escape;
+
+    start = text;
+    for (; *text; text++) {
+        switch (*text) {
+            case ' ': escape = "\\040"; break;
+            case '\t': escape = "\\011"; break;
+            case '\n': escape = "\\012"; break;
+            case '\\': escape = "\\134"; break;
+            default: continue;
+        }
+        proc_stream_append(stream, start, text - start);
+        proc_stream_append(stream, escape, 4);
+        start = text + 1;
+    }
+    proc_stream_append(stream, start, text - start);
+}
+
 static uint64_t proc_mounts_read(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buffer) {
     int mount_count;
     int i;
@@ -1190,7 +1211,7 @@ static uint64_t proc_mounts_read(vfs_node_t *node, uint64_t offset, uint64_t siz
     const char *device;
     const char *path;
     const char *fsname;
-    const char *opts;
+    uint64_t flags;
     proc_stream_t stream;
     
     (void)node;
@@ -1209,14 +1230,17 @@ static uint64_t proc_mounts_read(vfs_node_t *node, uint64_t offset, uint64_t siz
             (mount->fs_type && mount->fs_type->name ? mount->fs_type->name : "unknown");
         path = mount->path[0] ? mount->path : "/";
         fsname = mount->fs_type && mount->fs_type->name ? mount->fs_type->name : "unknown";
-        opts = "rw";
-        proc_stream_append(&stream, device, strlen(device));
+        flags = mount->flags;
+        proc_mount_escape(&stream, device);
         proc_stream_append(&stream, " ", 1);
-        proc_stream_append(&stream, path, strlen(path));
+        proc_mount_escape(&stream, path);
         proc_stream_append(&stream, " ", 1);
-        proc_stream_append(&stream, fsname, strlen(fsname));
+        proc_mount_escape(&stream, fsname);
         proc_stream_append(&stream, " ", 1);
-        proc_stream_append(&stream, opts, strlen(opts));
+        proc_stream_append(&stream, flags & VFS_MS_RDONLY ? "ro" : "rw", 2);
+        if (flags & VFS_MS_NOSUID) proc_stream_append(&stream, ",nosuid", 7);
+        if (flags & VFS_MS_NODEV) proc_stream_append(&stream, ",nodev", 6);
+        if (flags & VFS_MS_NOEXEC) proc_stream_append(&stream, ",noexec", 7);
         proc_stream_append(&stream, " 0 0\n", 5);
     }
     return stream.copied;
@@ -1643,6 +1667,26 @@ _Static_assert(sizeof(proc_memdetail_fields) /
                    sizeof(proc_memdetail_fields[0]) == 101,
                "memdetail field count");
 
+static uint64_t proc_memdetail_write(vfs_node_t *node, uint64_t offset,
+                                     uint64_t size, uint8_t *buffer) {
+    uint64_t reclaimed;
+
+    (void)node;
+    if (offset || (size != 7 && (size != 8 || buffer[7] != '\n')) ||
+        memcmp(buffer, "reclaim", 7) != 0) return (uint64_t)-EINVAL;
+    task_reclaim_blocked_file_exec(64);
+    reclaimed = task_reclaim_current_file_exec(64);
+    console_reclaim_unused();
+    klog_reclaim_unused();
+    sysfs_reclaim_unused();
+    ext4_reclaim_mounted_caches(64);
+    squashfs_flush_cache();
+    heap_reclaim_unused();
+    kstack_reclaim_unused();
+    __atomic_store_n(&proc_memdetail_exec_reclaimed, reclaimed, __ATOMIC_RELAXED);
+    return size;
+}
+
 static uint64_t proc_memdetail_read(vfs_node_t *node, uint64_t offset,
                                     uint64_t size, uint8_t *buffer) {
     proc_memdetail_snapshot_t snapshot;
@@ -1654,23 +1698,11 @@ static uint64_t proc_memdetail_read(vfs_node_t *node, uint64_t offset,
     uint64_t free_kb;
     uint64_t value;
     uint64_t index;
-    uint64_t current_exec_reclaimed;
 
     (void)node;
-    current_exec_reclaimed = 0;
-    if (offset == 0) {
-        task_reclaim_blocked_file_exec(64);
-        current_exec_reclaimed = task_reclaim_current_file_exec(64);
-        console_reclaim_unused();
-        klog_reclaim_unused();
-        sysfs_reclaim_unused();
-        ext4_reclaim_mounted_caches(64);
-        squashfs_flush_cache();
-        heap_reclaim_unused();
-        kstack_reclaim_unused();
-    }
     memset(&snapshot, 0, sizeof(snapshot));
-    snapshot.current_exec_reclaimed = current_exec_reclaimed;
+    snapshot.current_exec_reclaimed =
+        __atomic_load_n(&proc_memdetail_exec_reclaimed, __ATOMIC_RELAXED);
     task_get_memory_stats(&snapshot.task_stats);
     overlay_cache_stats(&snapshot.overlay_nodes,
                         &snapshot.overlay_capacity,
@@ -1886,6 +1918,10 @@ static vfs_node_t *procfs_get_file(const proc_file_t *file,
     if (node && file->read == proc_kmsg_read) node->mask = 0400;
     if (node && file->read == proc_sysrq_trigger_read) {
         node->write = proc_sysrq_trigger_write;
+        node->mask = 0644;
+    }
+    if (node && file->read == proc_memdetail_read) {
+        node->write = proc_memdetail_write;
         node->mask = 0644;
     }
     return node;
