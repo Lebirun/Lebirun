@@ -289,6 +289,8 @@ static int xz_lzma_chunk(xz_decoder_t *decoder, const uint8_t *input,
     unsigned index;
     uint32_t distance;
     uint64_t actual_distance;
+    uint8_t *destination;
+    const uint8_t *match;
 
     if (packed < 5 || input[0] || unpacked >
         decoder->capacity - decoder->written) return -1;
@@ -342,11 +344,15 @@ static int xz_lzma_chunk(xz_decoder_t *decoder, const uint8_t *input,
         actual_distance = (uint64_t)decoder->history[0] + 1;
         if (decoder->failed || length > end - decoder->written ||
             !xz_distance_valid(decoder, actual_distance)) return -1;
-        while (length--) {
-            decoder->output[decoder->written] =
-                decoder->output[decoder->written - actual_distance];
-            decoder->written++;
-        }
+        destination = decoder->output + decoder->written;
+        match = destination - actual_distance;
+        decoder->written += length;
+        if (length >= 16 && actual_distance == 1)
+            memset(destination, *match, length);
+        else if (length >= 16 && actual_distance >= length)
+            memcpy(destination, match, length);
+        else
+            while (length--) *destination++ = *match++;
     }
     xz_normalize(decoder);
     return decoder->failed || decoder->code ||

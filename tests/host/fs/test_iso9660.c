@@ -18,6 +18,12 @@ int vfs_register_fs(vfs_fs_type_t *fs)
     return 0;
 }
 
+uint64_t vfs_readonly_mount_flags(vfs_node_t *root)
+{
+    (void)root;
+    return VFS_MS_RDONLY;
+}
+
 vfs_node_t *vfs_namei(const char *path)
 {
     return strcmp(path, "/dev/test-cd") == 0 ? &device : NULL;
@@ -93,6 +99,7 @@ static void test_iso_directory_padding_and_cross_sector_read(void)
     make_iso();
     root = iso->mount("/dev/test-cd", "/cd");
     assert(root && root->length == 2 * ISO9660_SECTOR_SIZE);
+    assert(iso->mount_flags && iso->mount_flags(root) == VFS_MS_RDONLY);
     entry = root->readdir(root, 0);
     assert(entry && entry->type == VFS_FILE && strcmp(entry->name, "probe.txt") == 0);
     assert(!root->readdir(root, 1));

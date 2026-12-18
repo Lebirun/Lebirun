@@ -23,6 +23,10 @@ int fat_read_lba(fat_fs_t *fs, uint64_t lba, uint8_t *buf) {
 
     device = blkdev_get(fs->dev);
     sectors = (fs->bps + 511) / 512;
+    if (sectors > 1 && device &&
+        device->block_size == sectors * BLKDEV_SECTOR_SIZE &&
+        fs->part_lba % sectors == 0)
+        return blkdev_read(device, fs->part_lba + lba * sectors, sectors, buf);
     for (i = 0; i < sectors; i++) {
         if (blkdev_read(device, fs->part_lba + lba * sectors + i,
                         1, buf + i * 512) != 0) return -1;
@@ -50,6 +54,10 @@ int fat_write_lba(fat_fs_t *fs, uint64_t lba, const uint8_t *buf) {
     fat_inval(fs, lba, 1);
     device = blkdev_get(fs->dev);
     sectors = (fs->bps + 511) / 512;
+    if (sectors > 1 && device &&
+        device->block_size == sectors * BLKDEV_SECTOR_SIZE &&
+        fs->part_lba % sectors == 0)
+        return blkdev_write(device, fs->part_lba + lba * sectors, sectors, buf);
     for (i = 0; i < sectors; i++) {
         if (blkdev_write(device, fs->part_lba + lba * sectors + i,
                          1, buf + i * 512) != 0) return -1;

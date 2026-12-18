@@ -393,8 +393,7 @@ int sprintf(char* buf, const char* format, ...) {
 
 static int kprint_at_line_start = 1;
 
-int printf(const char* format, ...) {
-	va_list ap;
+static int kprint_vprintf(int console_id, const char* format, va_list ap) {
 	char buf[512];
 	char prefix[24];
 	int len;
@@ -405,9 +404,7 @@ int printf(const char* format, ...) {
 	int queued;
 
 	if (!format) return -1;
-	va_start(ap, format);
 	len = vsnprintf(buf, sizeof(buf), format, ap);
-	va_end(ap);
 	if (len <= 0) return len;
 	if ((size_t)len >= sizeof(buf)) len = (int)sizeof(buf) - 1;
 
@@ -423,9 +420,33 @@ int printf(const char* format, ...) {
 		}
 	}
 
-	queued = klog_enqueue_raw(buf, (size_t)len);
-	if (!kprint_is_ready() || queued < 0)
-		kprint(buf, (size_t)len);
+	queued = klog_enqueue_console(console_id, buf, (size_t)len);
+	if (!kprint_is_ready() || queued < 0) {
+		if (console_id < 0 || !console_is_initialized())
+			kprint(buf, (size_t)len);
+		else
+			console_write_to(console_id, buf, (size_t)len);
+	}
 	kprint_at_line_start = (len > 0 && buf[len - 1] == '\n') ? 1 : 0;
+	return len;
+}
+
+int printf(const char* format, ...) {
+	va_list ap;
+	int len;
+
+	va_start(ap, format);
+	len = kprint_vprintf(-1, format, ap);
+	va_end(ap);
+	return len;
+}
+
+int kprint_console_printf(int console_id, const char* format, ...) {
+	va_list ap;
+	int len;
+
+	va_start(ap, format);
+	len = kprint_vprintf(console_id, format, ap);
+	va_end(ap);
 	return len;
 }

@@ -306,6 +306,7 @@ registers_t* interrupt_handler(registers_t* regs, uint64_t fault_addr)
     uint8_t irq;
     int sig;
     int is_bsp;
+    int fault_console;
     task_t *fault_task;
     cpu_info_t *cpu_info;
     irq_dyn_t dyn;
@@ -398,7 +399,9 @@ registers_t* interrupt_handler(registers_t* regs, uint64_t fault_addr)
                 memset(code, 0, sizeof(code));
                 vmm_read_from_pml4(cr3 & ~0xFFFULL, regs->rip, code,
                                    sizeof(code));
-                printf("[KERNEL] User exception %d at RIP=0x%016lX sig=%d pid=%d cpu=%d err=0x%lX cr3=0x%lX pml4=0x%lX phys=0x%lX code=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+                fault_console = sig == 11 ? current_task->console_id : -1;
+                kprint_console_printf(fault_console,
+                       "[KERNEL] User exception %d at RIP=0x%016lX sig=%d pid=%d cpu=%d err=0x%lX cr3=0x%lX pml4=0x%lX phys=0x%lX code=%02x %02x %02x %02x %02x %02x %02x %02x\n",
                        regs->int_no, regs->rip, sig, current_task->pid,
                        smp_processor_id(), regs->err_code, cr3,
                        current_task->pml4_phys,
@@ -466,7 +469,9 @@ registers_t* interrupt_handler(registers_t* regs, uint64_t fault_addr)
                 return schedule_from_irq(regs);
             }
 
-            printf("SEGV pid=%d cpu=%d task=%s maps=%d addr=0x%lX rip=0x%lX err=0x%lX entry_cr3=0x%lX task_cr3=0x%lX\n",
+            fault_console = current_task->console_id;
+            kprint_console_printf(fault_console,
+                   "SEGV pid=%d cpu=%d task=%s maps=%d addr=0x%lX rip=0x%lX err=0x%lX entry_cr3=0x%lX task_cr3=0x%lX\n",
                    current_task->pid, smp_processor_id(), current_task->name,
                    current_task->vm->file_map_count, fault_addr, regs->rip,
                    regs->err_code, regs->entry_cr3,
@@ -476,14 +481,23 @@ registers_t* interrupt_handler(registers_t* regs, uint64_t fault_addr)
             if (entry_phys)
                 vmm_read_from_pml4(actual_cr3 & ~0xFFFULL, regs->rip,
                                    instruction, sizeof(instruction));
-            printf("  PID=%d instruction phys=0x%lX bytes=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+            kprint_console_printf(fault_console,
+                   "  PID=%d instruction phys=0x%lX bytes=%02x %02x %02x %02x %02x %02x %02x %02x\n",
                    current_task->pid, entry_phys, instruction[0], instruction[1],
                    instruction[2], instruction[3], instruction[4], instruction[5],
                    instruction[6], instruction[7]);
-            printf("  RAX=0x%lX RBX=0x%lX RCX=0x%lX RDX=0x%lX\n", regs->rax, regs->rbx, regs->rcx, regs->rdx);
-            printf("  RSI=0x%lX RDI=0x%lX RSP=0x%lX RBP=0x%lX\n", regs->rsi, regs->rdi, regs->rsp, regs->rbp);
-            printf("  R8=0x%lX R9=0x%lX R10=0x%lX R11=0x%lX\n", regs->r8, regs->r9, regs->r10, regs->r11);
-            printf("  R12=0x%lX R13=0x%lX R14=0x%lX R15=0x%lX\n", regs->r12, regs->r13, regs->r14, regs->r15);
+            kprint_console_printf(fault_console,
+                   "  RAX=0x%lX RBX=0x%lX RCX=0x%lX RDX=0x%lX\n",
+                   regs->rax, regs->rbx, regs->rcx, regs->rdx);
+            kprint_console_printf(fault_console,
+                   "  RSI=0x%lX RDI=0x%lX RSP=0x%lX RBP=0x%lX\n",
+                   regs->rsi, regs->rdi, regs->rsp, regs->rbp);
+            kprint_console_printf(fault_console,
+                   "  R8=0x%lX R9=0x%lX R10=0x%lX R11=0x%lX\n",
+                   regs->r8, regs->r9, regs->r10, regs->r11);
+            kprint_console_printf(fault_console,
+                   "  R12=0x%lX R13=0x%lX R14=0x%lX R15=0x%lX\n",
+                   regs->r12, regs->r13, regs->r14, regs->r15);
             if (current_task && regs->rsp >= 0x1000 && regs->rsp < KERNEL_VMA) {
                 extern void temp_map_raw(uint64_t, uint64_t);
                 extern void temp_unmap_raw(uint64_t);
@@ -507,10 +521,10 @@ registers_t* interrupt_handler(registers_t* regs, uint64_t fault_addr)
                     }
                     stack_count = si;
                     temp_unmap_raw(tv);
-                    printf("  Stack:");
+                    kprint_console_printf(fault_console, "  Stack:");
                     for (si = 0; si < stack_count; si++)
-                        printf(" 0x%lX", stack_values[si]);
-                    printf("\n");
+                        kprint_console_printf(fault_console, " 0x%lX", stack_values[si]);
+                    kprint_console_printf(fault_console, "\n");
                 }
             }
             task_user_exception(regs, 11);
@@ -559,7 +573,9 @@ registers_t* interrupt_handler(registers_t* regs, uint64_t fault_addr)
                     return regs;
                 }
 
-                printf("SEGV addr=0x%lX rip=0x%lX err=0x%lX\n", sc_fault_addr, regs->rip, regs->err_code);
+                kprint_console_printf(current_task->console_id,
+                       "SEGV addr=0x%lX rip=0x%lX err=0x%lX\n",
+                       sc_fault_addr, regs->rip, regs->err_code);
                 task_exit_deferred(139);
                 return schedule_from_irq(regs);
             }

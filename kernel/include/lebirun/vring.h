@@ -110,12 +110,14 @@ bool kproc_is_negative_pid(int32_t pid);
 kproc_t *kproc_find_by_pid(int32_t pid);
 
 int klog_printf(int level, const char *fmt, ...);
+int kprint_console_printf(int console_id, const char *fmt, ...);
 int klog_enqueue_raw(const char *buf, size_t len);
+int klog_enqueue_console(int console_id, const char *buf, size_t len);
 void klog_persist_enable(void);
 int klog_early_storage_reclaimable(void);
 void klog_reclaim_unused(void);
 bool klog_console_pending(void);
-int klog_drain_console0(uint64_t max_items);
+int klog_drain_console(uint64_t max_items);
 int klog_snapshot(char *buf, int bufsz);
 int klog_snapshot_range(char *buf, int offset, int count);
 int klog_clear(void);

@@ -30,9 +30,10 @@ static volatile uint64_t print_queue_count = 0;
 #define KLOG_CONSOLE   0x80
 
 typedef struct {
+    int console_id;
     uint16_t len;
     uint8_t level;
-    char msg[KLOG_ITEM_DATA];
+    char msg[KLOG_ITEM_DATA - sizeof(int)];
 } klog_item_t;
 
 static klog_item_t *klog_ring;
@@ -305,7 +306,7 @@ void klog_reclaim_unused(void) {
     if (old_ring) kfree(old_ring);
 }
 
-static int klog_enqueue(uint8_t level, const char *buf, uint64_t len) {
+static int klog_enqueue(uint8_t level, int console_id, const char *buf, uint64_t len) {
     uint64_t flags;
     klog_item_t *it;
     klog_item_t *new_ring;
@@ -364,13 +365,14 @@ static int klog_enqueue(uint8_t level, const char *buf, uint64_t len) {
     offset = 0;
     while (offset < len) {
         ring_len = len - offset;
-        if (ring_len >= KLOG_ITEM_DATA) ring_len = KLOG_ITEM_DATA - 1;
+        if (ring_len >= sizeof(it->msg)) ring_len = sizeof(it->msg) - 1;
 
         flags = klog_irqsave();
         spin_lock(&klog_ring_lock);
         if (klog_count) {
             it = &klog_ring[klog_tail ? klog_tail - 1 : klog_capacity - 1];
-            if (it->level == level && it->len + ring_len < KLOG_ITEM_DATA) {
+            if (it->level == level && it->console_id == console_id &&
+                it->len + ring_len < sizeof(it->msg)) {
                 memcpy(it->msg + it->len, buf + offset, ring_len);
                 it->len += (uint16_t)ring_len;
                 it->msg[it->len] = '\0';
@@ -407,6 +409,7 @@ static int klog_enqueue(uint8_t level, const char *buf, uint64_t len) {
             return -1;
         }
         it = &klog_ring[klog_tail];
+        it->console_id = console_id;
         it->level = level;
         it->len = (uint16_t)ring_len;
         memcpy(it->msg, buf + offset, ring_len);
@@ -615,30 +618,34 @@ int klog_printf(int level, const char *fmt, ...) {
         va_start(ap, fmt);
         vsnprintf(formatted, (size_t)n + 1, fmt, ap);
         va_end(ap);
-        result = klog_enqueue((uint8_t)level, formatted, (uint64_t)n);
+        result = klog_enqueue((uint8_t)level, -1, formatted, (uint64_t)n);
         kfree(formatted);
         return result;
     }
     len = (uint64_t)n;
-    return klog_enqueue((uint8_t)level, tmp, len);
+    return klog_enqueue((uint8_t)level, -1, tmp, len);
 }
 
-int klog_enqueue_raw(const char *buf, size_t len) {
+int klog_enqueue_console(int console_id, const char *buf, size_t len) {
     int display;
     int result;
 
     display = kprint_ready;
     if (display) kprint_serial_async(buf, len);
-    result = klog_enqueue(display ? KLOG_CONSOLE : 0,
+    result = klog_enqueue(display ? KLOG_CONSOLE : 0, console_id,
                           buf, (uint64_t)len);
     return result;
+}
+
+int klog_enqueue_raw(const char *buf, size_t len) {
+    return klog_enqueue_console(-1, buf, len);
 }
 
 bool klog_console_pending(void) {
     return klog_count != 0 && console_is_initialized();
 }
 
-int klog_drain_console0(uint64_t max_items) {
+int klog_drain_console(uint64_t max_items) {
     kproc_t *kp;
     kproc_t *prev;
     uint64_t drained;
@@ -657,9 +664,11 @@ int klog_drain_console0(uint64_t max_items) {
     rendered = 0;
     drained = 0;
     while (drained < max_items && klog_dequeue(&it) == 0) {
-        if (!suppress && syslog_console_enabled && (it.level & KLOG_CONSOLE) &&
-            ((it.level & (uint8_t)~KLOG_CONSOLE) <= (uint8_t)syslog_console_loglevel)) {
-            console_write_to_fb_buffered(0, it.msg, (size_t)it.len);
+        if (it.console_id >= 0 ||
+            (!suppress && syslog_console_enabled && (it.level & KLOG_CONSOLE) &&
+             ((it.level & (uint8_t)~KLOG_CONSOLE) <= (uint8_t)syslog_console_loglevel))) {
+            console_write_to_fb_buffered(it.console_id < 0 ? 0 : it.console_id,
+                                         it.msg, (size_t)it.len);
             if (!rendered) fb_flush();
             rendered++;
         }
@@ -1114,8 +1123,8 @@ void kproc_debug_log(const char *msg, int level) {
     (void)level;
     
     if (!msg) return;
-    klog_enqueue((uint8_t)level, msg, (uint64_t)strlen(msg));
-    klog_enqueue((uint8_t)level, "\n", 1);
+    klog_enqueue((uint8_t)level, -1, msg, (uint64_t)strlen(msg));
+    klog_enqueue((uint8_t)level, -1, "\n", 1);
 }
 
 void KERNEL_INIT kproc_print_init(void) {
@@ -1151,7 +1160,7 @@ void KERNEL_INIT kprint_enable(void) {
 }
 
 void KERNEL_INIT kprint_flush(void) {
-    klog_drain_console0(klog_count);
+    klog_drain_console(klog_count);
 }
 
 void kprint_serial_async(const char *buf, size_t len) {

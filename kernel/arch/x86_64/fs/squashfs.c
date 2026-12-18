@@ -985,7 +985,7 @@ static uint64_t squashfs_read_file_data(uint64_t inode_ref, uint64_t offset,
     uint64_t temp_pages;
     int meta_need_free;
     int direct_decomp;
-    int use_read_block;
+    int block_cached;
     int fragment_cached;
 
     metadata = NULL;
@@ -1114,8 +1114,9 @@ static uint64_t squashfs_read_file_data(uint64_t inode_ref, uint64_t offset,
             }
 
             if (compressed) {
-                use_read_block = 0;
-                direct_decomp = block_offset == 0 &&
+                block_cached = sqfs_read_block_position == data_pos &&
+                               sqfs_read_block_stored == stored_size;
+                direct_decomp = !block_cached && block_offset == 0 &&
                                 copy_len == uncompressed_size &&
                                 bytes_read + uncompressed_size <=
                                     buffer_capacity;
@@ -1124,7 +1125,7 @@ static uint64_t squashfs_read_file_data(uint64_t inode_ref, uint64_t offset,
                     temp_size = uncompressed_size;
                 } else {
                     temp_size = uncompressed_size + SQFS_DECOMP_PAD;
-                    if (temp_size > sqfs_read_block_capacity) {
+                    if (!block_cached && temp_size > sqfs_read_block_capacity) {
                         temp = krealloc(sqfs_read_block, temp_size);
                         if (!temp) break;
                         sqfs_read_block = temp;
@@ -1132,13 +1133,11 @@ static uint64_t squashfs_read_file_data(uint64_t inode_ref, uint64_t offset,
                                          __ATOMIC_RELAXED);
                     }
                     temp = sqfs_read_block;
-                    use_read_block = 1;
                 }
-                if (use_read_block && sqfs_read_block_position == data_pos &&
-                    sqfs_read_block_stored == stored_size) {
+                if (block_cached) {
                     decomp_ret = sqfs_read_block_size;
                 } else {
-                    if (use_read_block) sqfs_read_block_position = UINT64_MAX;
+                    if (!direct_decomp) sqfs_read_block_position = UINT64_MAX;
                     decomp_ret = squashfs_decompress(squashfs_ctx.base + data_pos,
                         stored_size, temp, temp_size, squashfs_ctx.compression_id);
                 }
@@ -1152,7 +1151,7 @@ static uint64_t squashfs_read_file_data(uint64_t inode_ref, uint64_t offset,
                     printf("SQUASHFS: decompression failed for block[%u] stored=%u uncomp=%u\n", i, stored_size, uncompressed_size);
                     break;
                 }
-                if (use_read_block) {
+                if (!direct_decomp && !block_cached) {
                     sqfs_read_block_size = decomp_ret;
                     sqfs_read_block_stored = stored_size;
                     sqfs_read_block_position = data_pos;

@@ -30,6 +30,7 @@ uint64_t ext4_file_read(ext4_fs_t *fs, uint32_t ino, uint64_t offset, uint64_t s
     uint8_t *block;
     uint8_t *inline_data;
     uint32_t i;
+    uint32_t verified;
     int result;
 
     if (!buffer || size == 0) {
@@ -101,10 +102,17 @@ uint64_t ext4_file_read(ext4_fs_t *fs, uint32_t ino, uint64_t offset, uint64_t s
                                                    buffer + bytes_read);
                 if (result >= 0) {
                     if (ic->ino != ino) break;
-                    for (i = 0; result > 0 && i < run_blocks; i++)
-                        if (ext4_inode_get_block(fs, &ic->inode, block_num + i) !=
-                            phys_block + i) break;
-                    if (result == 0 || i == run_blocks) bytes_read += run_bytes;
+                    verified = 0;
+                    while (result > 0 && verified < run_blocks) {
+                        i = ext4_inode_get_run(fs, &ic->inode,
+                            block_num + verified, run_blocks - verified,
+                            &next_phys_block);
+                        if (!i || next_phys_block != phys_block + verified)
+                            break;
+                        verified += i;
+                    }
+                    if (result == 0 || verified == run_blocks)
+                        bytes_read += run_bytes;
                     continue;
                 }
             }
@@ -199,9 +207,9 @@ uint64_t ext4_file_write_workspace(ext4_fs_t *fs, uint32_t ino,
     uint32_t max_run_blocks;
     uint32_t run_blocks;
     uint32_t run_bytes;
+    uint32_t next_run;
     uint64_t next_phys_block;
     uint32_t allocated_blocks;
-    uint32_t requested_blocks;
     uint32_t set_index;
     uint64_t allocated_first;
 
@@ -253,18 +261,22 @@ uint64_t ext4_file_write_workspace(ext4_fs_t *fs, uint32_t ino,
             to_write = size - bytes_written;
         }
 
-        phys_block = ext4_inode_get_block(fs, &ic->inode, block_num);
+        max_run_blocks = 1;
+        if (block_off == 0 && to_write == fs->block_size) {
+            max_run_blocks = EXT4_RUN_SECTORS / fs->sectors_per_block;
+            if (max_run_blocks == 0) max_run_blocks = 1;
+            if (max_run_blocks > (size - bytes_written) / fs->block_size)
+                max_run_blocks = (size - bytes_written) / fs->block_size;
+        }
+        run_blocks = ext4_inode_get_run(fs, &ic->inode, block_num,
+                                       max_run_blocks, &phys_block);
+        if (!run_blocks) phys_block = 0;
         allocated_now = 0;
 
         if (phys_block == 0 && block_off == 0 &&
             to_write == fs->block_size) {
-            max_run_blocks = EXT4_RUN_SECTORS / fs->sectors_per_block;
-            if (max_run_blocks == 0) max_run_blocks = 1;
-            requested_blocks = (size - bytes_written) / fs->block_size;
-            if (requested_blocks > max_run_blocks)
-                requested_blocks = max_run_blocks;
             allocated_blocks = ext4_alloc_block_run(fs, 0,
-                requested_blocks, &allocated_first);
+                max_run_blocks, &allocated_first);
             if (allocated_blocks == 0) break;
 
             run_blocks = 0;
@@ -307,16 +319,13 @@ uint64_t ext4_file_write_workspace(ext4_fs_t *fs, uint32_t ino,
         }
 
         if (block_off == 0 && to_write == fs->block_size) {
-            max_run_blocks = EXT4_RUN_SECTORS / fs->sectors_per_block;
-            if (max_run_blocks == 0) max_run_blocks = 1;
-            run_blocks = 1;
-            while (run_blocks < max_run_blocks &&
-                   bytes_written + (run_blocks + 1) * fs->block_size <= size) {
-                next_phys_block = ext4_inode_get_block(fs, &ic->inode, block_num + run_blocks);
-                if (next_phys_block != phys_block + run_blocks) {
+            while (run_blocks < max_run_blocks) {
+                next_run = ext4_inode_get_run(fs, &ic->inode,
+                    block_num + run_blocks, max_run_blocks - run_blocks,
+                    &next_phys_block);
+                if (!next_run || next_phys_block != phys_block + run_blocks)
                     break;
-                }
-                run_blocks++;
+                run_blocks += next_run;
             }
             run_bytes = run_blocks * fs->block_size;
             if (ext4_write_blocks_unlocked(fs, phys_block, run_blocks,

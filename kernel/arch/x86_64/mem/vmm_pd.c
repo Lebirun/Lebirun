@@ -416,7 +416,6 @@ int cow_handle_fault(uint64_t fault_addr, uint64_t pml4_phys) {
     uint64_t new_page_phys;
     uint64_t copied_from;
     uint64_t ref;
-    uint64_t remaining_ref;
     uint64_t saved_flags;
     uint64_t pt_idx;
 
@@ -466,12 +465,11 @@ int cow_handle_fault(uint64_t fault_addr, uint64_t pml4_phys) {
 
     vmm_table_write(pt_phys, pt_idx, new_page_phys |
                     ((pte_flags | 0x2) & ~VMM_PTE_COW));
-    remaining_ref = pfa_ref_dec(old_page_phys);
     spin_unlock(&vmm_user_lock);
     if (saved_flags & (1 << 9)) __asm__ volatile ("sti" ::: "memory");
     __asm__ volatile ("invlpg (%0)" : : "r"(fault_addr) : "memory");
     vmm_user_tlb_sync(pml4_phys);
-    if (remaining_ref == 0) pfa_free(old_page_phys);
+    pfa_cow_release64(old_page_phys);
     return 1;
 }
 
