@@ -3,7 +3,6 @@
 #include <lebirun/mutex.h>
 #include <lebirun/inotify.h>
 #include <lebirun/mem_map.h>
-#include <lebirun/rtc.h>
 #include <lebirun/evdev.h>
 #include <lebirun/timekeeping.h>
 
@@ -201,13 +200,17 @@ static void ticks_to_timespec(uint64_t ticks, event_timespec_t *value) {
                                pit_freq);
 }
 
-static uint64_t timerfd_now(event_descriptor_t *descriptor) {
+static uint64_t clock_ticks(int clock_id) {
     uint64_t now;
 
-    if (!descriptor->timer.absolute) return tick_count;
-    timekeeping_get_ns(descriptor->timer.clock_id, &now);
+    timekeeping_get_ns(clock_id, &now);
     return now / 1000000000ULL * pit_freq +
            now % 1000000000ULL * pit_freq / 1000000000ULL;
+}
+
+static uint64_t timerfd_now(event_descriptor_t *descriptor) {
+    return descriptor->timer.absolute ?
+           clock_ticks(descriptor->timer.clock_id) : tick_count;
 }
 
 static uint64_t timerfd_expirations(event_descriptor_t *descriptor,
@@ -967,14 +970,8 @@ static int futex_timeout_ticks(const event_timespec_t *user_timeout,
         *timeout_ticks = deadline;
         return 0;
     }
-    if (realtime) {
-        now = rtc_get_time();
-        if (now > UINT64_MAX / pit_freq) return -EINVAL;
-        now *= pit_freq;
-        now += tick_count % pit_freq;
-    } else {
-        now = tick_count;
-    }
+    now = clock_ticks(realtime ? TIMEKEEPING_CLOCK_REALTIME :
+                                 TIMEKEEPING_CLOCK_MONOTONIC);
     *timeout_ticks = deadline > now ? deadline - now : 0;
     return 0;
 }

@@ -209,16 +209,21 @@ static int select_common(int nfds, uint64_t readfds_ptr,
 
     words = readfds || writefds || exceptfds ? FD_WORDS(nfds) : 0;
     set_bytes = words * sizeof(fd_mask);
-    if (readfds && !user_access_ok(readfds, set_bytes,
-                                   UACCESS_READ | UACCESS_WRITE))
-        return -EFAULT;
-    if (writefds && !user_access_ok(writefds, set_bytes,
-                                    UACCESS_READ | UACCESS_WRITE))
-        return -EFAULT;
-
-    if (exceptfds && !user_access_ok(exceptfds, set_bytes,
-                                     UACCESS_READ | UACCESS_WRITE))
-        return -EFAULT;
+    if (readfds) {
+        if (!user_access_ok(readfds, set_bytes, UACCESS_READ | UACCESS_WRITE))
+            return -EFAULT;
+        user_access_end();
+    }
+    if (writefds) {
+        if (!user_access_ok(writefds, set_bytes, UACCESS_READ | UACCESS_WRITE))
+            return -EFAULT;
+        user_access_end();
+    }
+    if (exceptfds) {
+        if (!user_access_ok(exceptfds, set_bytes, UACCESS_READ | UACCESS_WRITE))
+            return -EFAULT;
+        user_access_end();
+    }
 
     buffer_bytes = set_bytes * (!!readfds + !!writefds + !!exceptfds);
     sets = buffer_bytes <= sizeof(stack_sets) ? stack_sets : kmalloc(buffer_bytes);

@@ -6,7 +6,7 @@
 #include <lebirun/cmdline.h>
 #include <lebirun/drivers/net/e1000/e1000.h>
 #include <lebirun/drivers/sata/ahci.h>
-#include <lebirun/rtc.h>
+#include <lebirun/timekeeping.h>
 #include <lebirun/vring.h>
 #include <lebirun/overlayfs.h>
 #include <lebirun/squashfs.h>
@@ -1102,7 +1102,7 @@ static uint64_t proc_stat_read(vfs_node_t *node, uint64_t offset, uint64_t size,
     int process_count;
     int blocked;
     uint64_t remaining;
-    static uint64_t cached_btime = 0;
+    uint64_t uptime_ns;
     uint64_t btime;
     extern volatile uint64_t cpu_user_ticks;
     extern volatile uint64_t cpu_system_ticks;
@@ -1133,9 +1133,9 @@ static uint64_t proc_stat_read(vfs_node_t *node, uint64_t offset, uint64_t size,
     unlock_scheduler();
     if (running == 0) running = 1;
     
-    if (cached_btime == 0)
-        cached_btime = rtc_get_time();
-    btime = cached_btime;
+    uptime_ns = timekeeping_monotonic_ns();
+    btime = timekeeping_realtime_ns();
+    btime = btime > uptime_ns ? (btime - uptime_ns) / 1000000000ULL : 0;
     
     process_count = 0;
     task_get_cached_stats(&process_count, NULL, NULL, NULL);

@@ -112,6 +112,46 @@ int ext4_write_inode(ext4_fs_t *fs, uint32_t ino, ext4_inode_t *inode) {
     return ext4_store_inode(fs, ino, inode, 0);
 }
 
+static int ext4_inode_has_time_field(const ext4_fs_t *fs,
+                                     const ext4_inode_t *inode, size_t offset) {
+    size_t end;
+
+    end = offset + sizeof(uint32_t);
+    return end <= fs->inode_size &&
+           end <= EXT4_GOOD_OLD_INODE_SIZE + (size_t)inode->i_extra_isize;
+}
+
+int64_t ext4_inode_get_time(const ext4_fs_t *fs, const ext4_inode_t *inode,
+                            uint32_t seconds, size_t extra_offset) {
+    uint32_t extra;
+
+    extra = 0;
+    if (ext4_inode_has_time_field(fs, inode, extra_offset))
+        memcpy(&extra, (const uint8_t *)inode + extra_offset, sizeof(extra));
+    return (int32_t)seconds + (int64_t)(extra & 3) * (1LL << 32);
+}
+
+int64_t ext4_inode_set_time(const ext4_fs_t *fs, ext4_inode_t *inode,
+                            int64_t seconds, size_t offset, size_t extra_offset) {
+    int64_t maximum;
+    uint32_t low;
+    uint32_t extra;
+    int extended;
+
+    if (!ext4_inode_has_time_field(fs, inode, offset)) return 0;
+    extended = ext4_inode_has_time_field(fs, inode, extra_offset);
+    maximum = extended ? INT32_MAX + (3LL << 32) : INT32_MAX;
+    if (seconds > maximum) seconds = maximum;
+    if (seconds < INT32_MIN) seconds = INT32_MIN;
+    low = (uint32_t)seconds;
+    memcpy((uint8_t *)inode + offset, &low, sizeof(low));
+    if (extended) {
+        extra = (uint32_t)((seconds - (int32_t)low) >> 32);
+        memcpy((uint8_t *)inode + extra_offset, &extra, sizeof(extra));
+    }
+    return seconds;
+}
+
 ext4_inode_cache_t *ext4_get_inode(ext4_fs_t *fs, uint32_t ino) {
     ext4_inode_cache_t *ic;
 
@@ -405,7 +445,7 @@ int ext4_alloc_inode(ext4_fs_t *fs, uint16_t mode) {
     ext4_group_desc_t desc;
     ext4_inode_t new_inode;
     ext4_extent_header_t *root;
-    uint32_t now;
+    int64_t now;
     int uninit_bg;
 
     uninit_bg = fs->metadata_csum || fs->gdt_csum;
@@ -472,11 +512,11 @@ int ext4_alloc_inode(ext4_fs_t *fs, uint16_t mode) {
                     count = fs->inode_size - EXT4_GOOD_OLD_INODE_SIZE;
                 new_inode.i_extra_isize = (uint16_t)count;
             }
-            now = (uint32_t)(timekeeping_realtime_ns() / 1000000000ULL);
-            new_inode.i_atime = now;
-            new_inode.i_mtime = now;
-            new_inode.i_ctime = now;
-            new_inode.i_crtime = now;
+            now = timekeeping_realtime_ns() / 1000000000ULL;
+            EXT4_INODE_SET_TIME(fs, &new_inode, i_atime, now);
+            EXT4_INODE_SET_TIME(fs, &new_inode, i_mtime, now);
+            EXT4_INODE_SET_TIME(fs, &new_inode, i_ctime, now);
+            EXT4_INODE_SET_TIME(fs, &new_inode, i_crtime, now);
             ext4_invalidate_inode_cache(fs, ino);
             if (ext4_store_inode(fs, ino, &new_inode, 1) != 0) return -1;
 
@@ -496,6 +536,7 @@ int ext4_free_inode(ext4_fs_t *fs, uint32_t ino) {
     uint32_t bit;
     uint32_t count;
     uint64_t bitmap_block;
+    uint64_t now;
     uint8_t *bitmap;
     ext4_group_desc_t desc;
 
@@ -534,7 +575,8 @@ int ext4_free_inode(ext4_fs_t *fs, uint32_t ino) {
     if (ic && ic->dirty) inode = ic->inode;
     ext4_invalidate_inode_cache(fs, ino);
     inode.i_links_count = 0;
-    inode.i_dtime = (uint32_t)(timekeeping_realtime_ns() / 1000000000ULL);
+    now = timekeeping_realtime_ns() / 1000000000ULL;
+    inode.i_dtime = now > INT32_MAX ? INT32_MAX : (uint32_t)now;
     ext4_write_inode(fs, ino, &inode);
 
     return 0;

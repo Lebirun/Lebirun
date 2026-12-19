@@ -62,12 +62,15 @@ uint64_t hpet_get_ns(void) {
     uint64_t last;
 
     if (!hpet_available()) return 0;
-    now = hpet_base[HPET_COUNTER];
-    if (!hpet_wide) {
+    if (hpet_wide) {
+        now = hpet_base[HPET_COUNTER];
+    } else {
         last = __atomic_load_n(&hpet_last, __ATOMIC_RELAXED);
-        now = (uint32_t)now | (last & ~0xFFFFFFFFULL);
-        if (now < last) now += 1ULL << 32;
-        __atomic_store_n(&hpet_last, now, __ATOMIC_RELAXED);
+        do {
+            now = (uint32_t)hpet_base[HPET_COUNTER] | (last & ~0xFFFFFFFFULL);
+            if (now < last) now += 1ULL << 32;
+        } while (!__atomic_compare_exchange_n(&hpet_last, &last, now, 0,
+                                             __ATOMIC_RELAXED, __ATOMIC_RELAXED));
     }
     return (uint64_t)((__uint128_t)now * hpet_period_fs / 1000000ULL);
 }

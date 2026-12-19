@@ -138,7 +138,7 @@ int partition_scan_mbr(uint64_t port_index, partition_table_t *table) {
     ebr_visit_set_t visited;
     uint64_t extended_base;
     uint64_t ebr_lba;
-    uint64_t next_lba;
+    uint64_t extended_end;
     uint64_t logical_start;
     int visit_result;
     int logical_number;
@@ -176,16 +176,19 @@ int partition_scan_mbr(uint64_t port_index, partition_table_t *table) {
             continue;
         if (pe->lba_start == 0 || pe->sector_count == 0)
             continue;
+        if ((uint64_t)pe->lba_start >= dev->sectors ||
+            (uint64_t)pe->sector_count > dev->sectors - pe->lba_start)
+            continue;
         if (pe->type == PART_TYPE_EXTENDED ||
             pe->type == PART_TYPE_EXTENDED_LBA) {
             extended_base = pe->lba_start;
+            extended_end = extended_base + pe->sector_count;
             ebr_lba = extended_base;
             memset(&visited, 0, sizeof(visited));
             visited.lbas = visited.inline_lbas;
             visited.capacity = sizeof(visited.inline_lbas) /
                                sizeof(visited.inline_lbas[0]);
-            while (ebr_lba) {
-                if (ebr_lba >= dev->sectors) break;
+            while (ebr_lba < extended_end) {
                 visit_result = ebr_visit_add(&visited, ebr_lba);
                 if (visit_result != 0) {
                     if (visit_result < 0) {
@@ -205,46 +208,32 @@ int partition_scan_mbr(uint64_t port_index, partition_table_t *table) {
                     logical->type != PART_TYPE_EXTENDED &&
                     logical->type != PART_TYPE_EXTENDED_LBA &&
                     logical->lba_start && logical->sector_count) {
-                    if ((uint64_t)logical->lba_start <=
-                        UINT64_MAX - ebr_lba) {
-                        logical_start = ebr_lba + logical->lba_start;
-                        if (logical_start < dev->sectors &&
-                            (uint64_t)logical->sector_count <=
-                            dev->sectors - logical_start) {
-                            if (partition_add_mbr_entry(
-                                    table, &count, port_index,
-                                    logical_number, logical_start,
-                                    logical->sector_count,
-                                    logical->type) != 0) {
-                                if (visited.lbas != visited.inline_lbas)
-                                    kfree(visited.lbas);
-                                kfree(buf);
-                                partition_table_free(table);
-                                return -1;
-                            }
-                            logical_number++;
+                    logical_start = ebr_lba + logical->lba_start;
+                    if (logical_start < extended_end &&
+                        logical->sector_count <= extended_end - logical_start) {
+                        if (partition_add_mbr_entry(
+                                table, &count, port_index,
+                                logical_number, logical_start,
+                                logical->sector_count, logical->type) != 0) {
+                            if (visited.lbas != visited.inline_lbas)
+                                kfree(visited.lbas);
+                            kfree(buf);
+                            partition_table_free(table);
+                            return -1;
                         }
+                        logical_number++;
                     }
                 }
                 link = &mbr->partitions[1];
-                next_lba = 0;
-                if ((link->type == PART_TYPE_EXTENDED ||
-                     link->type == PART_TYPE_EXTENDED_LBA) &&
-                    link->lba_start &&
-                    (uint64_t)link->lba_start <=
-                    UINT64_MAX - extended_base) {
-                    next_lba = extended_base + link->lba_start;
-                }
-                ebr_lba = next_lba;
+                if ((link->type != PART_TYPE_EXTENDED &&
+                     link->type != PART_TYPE_EXTENDED_LBA) || !link->lba_start)
+                    break;
+                ebr_lba = extended_base + link->lba_start;
             }
             if (visited.lbas != visited.inline_lbas) kfree(visited.lbas);
             continue;
         }
 
-        if ((uint64_t)pe->lba_start >= dev->sectors ||
-            (uint64_t)pe->sector_count >
-            dev->sectors - (uint64_t)pe->lba_start)
-            continue;
         if (partition_add_mbr_entry(table, &count, port_index, i + 1,
                                     pe->lba_start, pe->sector_count,
                                     pe->type) != 0) {
@@ -261,8 +250,8 @@ int partition_scan_mbr(uint64_t port_index, partition_table_t *table) {
 
 int partition_scan_gpt(uint64_t port_index, partition_table_t *table) {
     blkdev_t *dev BLKDEV_REF = NULL;
-    uint8_t *buf;
     gpt_header_t *hdr;
+    gpt_partition_entry_t *gpe;
     uint64_t entry_lba;
     uint64_t num_entries;
     uint64_t entry_size;
@@ -280,32 +269,16 @@ int partition_scan_gpt(uint64_t port_index, partition_table_t *table) {
     if (!dev)
         return -1;
 
-    buf = (uint8_t *)kmalloc(512);
-    if (!buf)
+    if (blkdev_read(dev, GPT_HEADER_LBA, 1, entry_buf) != 0)
         return -1;
 
-    if (blkdev_read(dev, GPT_HEADER_LBA, 1, buf) != 0) {
-        kfree(buf);
+    hdr = (gpt_header_t *)entry_buf;
+    if (hdr->signature != GPT_SIGNATURE || hdr->revision < GPT_REVISION_1_0)
         return -1;
-    }
-
-    hdr = (gpt_header_t *)buf;
-
-    if (hdr->signature != GPT_SIGNATURE) {
-        kfree(buf);
-        return -1;
-    }
-
-    if (hdr->revision < GPT_REVISION_1_0) {
-        kfree(buf);
-        return -1;
-    }
 
     entry_lba = (uint64_t)hdr->partition_entry_lba;
     num_entries = hdr->num_partition_entries;
     entry_size = hdr->partition_entry_size;
-
-    kfree(buf);
 
     if (entry_size < sizeof(gpt_partition_entry_t))
         return -1;
@@ -326,8 +299,6 @@ int partition_scan_gpt(uint64_t port_index, partition_table_t *table) {
     count = 0;
 
     for (i = 0; i < num_entries; i++) {
-        gpt_partition_entry_t *gpe;
-
         entry_offset = i * entry_size;
         entry_sector = entry_offset / 512;
         entry_sector_offset = entry_offset % 512;
@@ -344,7 +315,7 @@ int partition_scan_gpt(uint64_t port_index, partition_table_t *table) {
             continue;
         if (gpe->starting_lba == 0 || gpe->ending_lba == 0)
             continue;
-        if (gpe->ending_lba < gpe->starting_lba)
+        if (gpe->ending_lba < gpe->starting_lba || gpe->ending_lba >= dev->sectors)
             continue;
         if (i >= INT32_MAX) {
             partition_table_free(table);

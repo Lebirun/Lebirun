@@ -754,6 +754,7 @@ int syscall_fstatat(int dirfd, const char *pathname, uint64_t statbuf,
 
     if (!user_access_ok((void *)(uintptr_t)statbuf, sizeof(result),
                         UACCESS_WRITE)) return -EFAULT;
+    user_access_end();
     error = vfs_stat_path(dirfd, pathname, &result, flags);
     if (error != 0) return error;
     if (copy_to_user((void *)(uintptr_t)statbuf, &result,
@@ -764,6 +765,7 @@ int syscall_fstatat(int dirfd, const char *pathname, uint64_t statbuf,
 static int sys_utimensat(int dirfd, const char *pathname,
                          const at_timespec_t *times, int flags) {
     char *path;
+    char first;
     vfs_node_t *node;
     task_fd_t *fd;
     at_timespec_t requested[2];
@@ -774,24 +776,49 @@ static int sys_utimensat(int dirfd, const char *pathname,
     int explicit_time;
     int have_requested;
     int empty_path;
+    int locked;
+    int result;
 
     if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) return -EINVAL;
     if (!current_task) return -ESRCH;
+    have_requested = times != NULL;
+    explicit_time = 0;
+    if (have_requested) {
+        if (copy_from_user(requested, times, sizeof(requested)) < 0)
+            return -EFAULT;
+        if (requested[0].tv_nsec == UTIME_OMIT && requested[1].tv_nsec == UTIME_OMIT)
+            return 0;
+        if ((requested[0].tv_nsec < 0 || requested[0].tv_nsec >= 1000000000L) &&
+            requested[0].tv_nsec != UTIME_NOW && requested[0].tv_nsec != UTIME_OMIT)
+            return -EINVAL;
+        if ((requested[1].tv_nsec < 0 || requested[1].tv_nsec >= 1000000000L) &&
+            requested[1].tv_nsec != UTIME_NOW && requested[1].tv_nsec != UTIME_OMIT)
+            return -EINVAL;
+        explicit_time = (requested[0].tv_nsec != UTIME_NOW &&
+                         requested[0].tv_nsec != UTIME_OMIT) ||
+                        (requested[1].tv_nsec != UTIME_NOW &&
+                         requested[1].tv_nsec != UTIME_OMIT);
+        if ((requested[0].tv_nsec != UTIME_NOW &&
+             requested[0].tv_nsec != UTIME_OMIT && requested[0].tv_sec < 0) ||
+            (requested[1].tv_nsec != UTIME_NOW &&
+             requested[1].tv_nsec != UTIME_OMIT && requested[1].tv_sec < 0))
+            return -EOVERFLOW;
+    }
     if (pathname &&
         !syscall_user_range_mapped((uint64_t)(uintptr_t)pathname, 1, 0))
         return -EFAULT;
-    node = NULL;
     empty_path = !pathname;
     if (pathname && (flags & AT_EMPTY_PATH)) {
-        char first;
         if (copy_from_user(&first, pathname, 1) != 0) return -EFAULT;
         empty_path = (first == '\0');
     }
     if (empty_path) {
+        locked = task_fd_lock(current_task);
         fd = task_fd_get(current_task, dirfd);
-        if (!fd || !fd->in_use || !fd->node) return -EBADF;
-        node = (vfs_node_t *)fd->node;
-        vfs_open(node, 0);
+        node = fd ? fd->node : NULL;
+        if (node) vfs_open(node, 0);
+        task_fd_unlock(locked);
+        if (!node) return -EBADF;
     } else {
         path = resolve_at_path_alloc(dirfd, pathname);
         if (!path) return -EFAULT;
@@ -803,50 +830,14 @@ static int sys_utimensat(int dirfd, const char *pathname,
         if (!node) return -ENOENT;
     }
     if (vfs_get_mount_flags_for_node(node) & VFS_MS_RDONLY) {
-        vfs_release(node);
-        return -EROFS;
-    }
-    have_requested = times != NULL;
-    explicit_time = 0;
-    if (have_requested) {
-        if (copy_from_user(requested, times, sizeof(requested)) < 0) {
-            vfs_release(node);
-            return -EFAULT;
-        }
-        if ((requested[0].tv_nsec < 0 ||
-             requested[0].tv_nsec >= 1000000000L) &&
-            requested[0].tv_nsec != UTIME_NOW &&
-            requested[0].tv_nsec != UTIME_OMIT) {
-            vfs_release(node);
-            return -EINVAL;
-        }
-        if ((requested[1].tv_nsec < 0 ||
-             requested[1].tv_nsec >= 1000000000L) &&
-            requested[1].tv_nsec != UTIME_NOW &&
-            requested[1].tv_nsec != UTIME_OMIT) {
-            vfs_release(node);
-            return -EINVAL;
-        }
-        if ((requested[0].tv_nsec != UTIME_NOW &&
-             requested[0].tv_nsec != UTIME_OMIT) ||
-            (requested[1].tv_nsec != UTIME_NOW &&
-             requested[1].tv_nsec != UTIME_OMIT))
-            explicit_time = 1;
-        if ((requested[0].tv_nsec != UTIME_NOW &&
-             requested[0].tv_nsec != UTIME_OMIT &&
-             requested[0].tv_sec < 0) ||
-            (requested[1].tv_nsec != UTIME_NOW &&
-             requested[1].tv_nsec != UTIME_OMIT &&
-             requested[1].tv_sec < 0)) {
-            vfs_release(node);
-            return -EOVERFLOW;
-        }
+        result = -EROFS;
+        goto out;
     }
     if (current_task && current_task->euid != 0 &&
         current_task->euid != node->uid) {
         if (explicit_time || vfs_check_perm(node, VFS_PERM_WRITE) != 0) {
-            vfs_release(node);
-            return explicit_time ? -EPERM : -EACCES;
+            result = explicit_time ? -EPERM : -EACCES;
+            goto out;
         }
     }
     if (timekeeping_get_ns(0, &now_ns) != 0) now_ns = 0;
@@ -864,12 +855,11 @@ static int sys_utimensat(int dirfd, const char *pathname,
         else if (requested[1].tv_nsec != UTIME_OMIT)
             mtime = (uint64_t)requested[1].tv_sec;
     }
-    if (vfs_set_times(node, atime, mtime, now) != 0) {
-        vfs_release(node);
-        return -EIO;
-    }
-    vfs_release(node);
-    return 0;
+    result = vfs_set_times(node, atime, mtime, now) == 0 ? 0 : -EIO;
+out:
+    if (empty_path) vfs_close(node);
+    else vfs_release(node);
+    return result;
 }
 
 static int sys_renameat2(int olddirfd, const char *oldpath, int newdirfd,

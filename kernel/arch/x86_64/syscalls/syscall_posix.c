@@ -1646,22 +1646,35 @@ static int sys_ftruncate(int fd, const char *len_ptr, int unused) {
     uint64_t length;
     task_fd_t *tfd;
     vfs_node_t *node;
+    int locked;
+    int result;
 
     (void)unused;
     length = (uint64_t)(uintptr_t)len_ptr;
     if (length > INT64_MAX) return -EINVAL;
     if (!current_task) return -ESRCH;
-    if (fd < 0 || fd >= current_task->fds_capacity) return -EBADF;
-    tfd = &fd_table[fd];
-    if (!tfd->in_use || tfd->type != FD_TYPE_FILE || !tfd->node)
+    locked = task_fd_lock(current_task);
+    tfd = task_fd_get(current_task, fd);
+    if (!tfd || tfd->type != FD_TYPE_FILE || !tfd->node ||
+        (tfd->flags & 3) == VFS_O_RDONLY) {
+        task_fd_unlock(locked);
         return -EBADF;
-    if ((tfd->flags & 3) == VFS_O_RDONLY) return -EBADF;
-    node = (vfs_node_t *)tfd->node;
-    if (VFS_GET_TYPE(node->flags) == VFS_DIRECTORY) return -EISDIR;
-    if (vfs_get_mount_flags_for_node(node) & VFS_MS_RDONLY) return -EROFS;
-    if (node->ops && node->ops->truncate)
-        return vfs_truncate(node, length);
-    return -EINVAL;
+    }
+    node = tfd->node;
+    if (VFS_GET_TYPE(node->flags) == VFS_DIRECTORY)
+        result = -EISDIR;
+    else if (vfs_get_mount_flags_for_node(node) & VFS_MS_RDONLY)
+        result = -EROFS;
+    else if (!node->ops || !node->ops->truncate)
+        result = -EINVAL;
+    else
+        result = 0;
+    if (result == 0) vfs_open(node, 0);
+    task_fd_unlock(locked);
+    if (result != 0) return result;
+    result = vfs_truncate(node, length);
+    vfs_close(node);
+    return result;
 }
 
 #define FALLOC_FL_KEEP_SIZE 0x01

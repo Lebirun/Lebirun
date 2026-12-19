@@ -30,7 +30,7 @@ static void timekeeping_initialize_realtime(void) {
     uint64_t monotonic;
     uint64_t realtime;
 
-    if (realtime_initialized) return;
+    if (__atomic_load_n(&realtime_initialized, __ATOMIC_ACQUIRE)) return;
     spin_lock(&timekeeping_lock);
     if (!realtime_initialized) {
         monotonic = timekeeping_monotonic_ns();
@@ -97,7 +97,7 @@ int timekeeping_set_realtime_ns(uint64_t value) {
         offset = -(int64_t)(monotonic - value);
     }
     spin_lock(&timekeeping_lock);
-    realtime_offset_ns = offset;
+    __atomic_store_n(&realtime_offset_ns, offset, __ATOMIC_RELAXED);
     __atomic_store_n(&realtime_initialized, 1, __ATOMIC_RELEASE);
     spin_unlock(&timekeeping_lock);
     descriptor_ready_notify();

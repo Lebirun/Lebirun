@@ -1670,7 +1670,7 @@ struct tms {
     long tms_cstime;
 };
 
-static int sys_times(struct tms *buf) {
+static int64_t sys_times(struct tms *buf) {
     struct tms value;
     uint64_t frequency;
 
@@ -1686,7 +1686,7 @@ static int sys_times(struct tms *buf) {
     }
     if (buf && copy_to_user(buf, &value, sizeof(value)) < 0)
         return -EFAULT;
-    return (int)(tick_count * 100 / frequency);
+    return (int64_t)(tick_count * 100 / frequency);
 }
 
 #define MEMBARRIER_CMD_QUERY 0

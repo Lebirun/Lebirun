@@ -33,19 +33,23 @@ static void read_rtc(uint8_t *second, uint8_t *minute, uint8_t *hour,
                      uint8_t *day, uint8_t *month, uint16_t *year) {
     uint8_t century;
     uint8_t status_b;
+    uint8_t pm;
 
-    while (is_updating());
+    do {
+        while (is_updating());
+        *second = read_cmos(RTC_SECONDS);
+        *minute = read_cmos(RTC_MINUTES);
+        *hour = read_cmos(RTC_HOURS);
+        *day = read_cmos(RTC_DAY);
+        *month = read_cmos(RTC_MONTH);
+        *year = read_cmos(RTC_YEAR);
+        century = read_cmos(RTC_CENTURY);
+        status_b = read_cmos(RTC_STATUS_B);
+    } while (is_updating() || read_cmos(RTC_SECONDS) != *second);
 
-    *second = read_cmos(RTC_SECONDS);
-    *minute = read_cmos(RTC_MINUTES);
-    *hour = read_cmos(RTC_HOURS);
-    *day = read_cmos(RTC_DAY);
-    *month = read_cmos(RTC_MONTH);
-    *year = read_cmos(RTC_YEAR);
-    century = read_cmos(RTC_CENTURY);
-
-    status_b = read_cmos(RTC_STATUS_B);
-
+    pm = *hour & 0x80;
+    *hour &= 0x7F;
+    if (century == 0xFF) century = 0;
     if (!(status_b & 0x04)) {
         *second = bcd_to_binary(*second);
         *minute = bcd_to_binary(*minute);
@@ -56,10 +60,9 @@ static void read_rtc(uint8_t *second, uint8_t *minute, uint8_t *hour,
         century = bcd_to_binary(century);
     }
 
-    if (!(status_b & 0x02) && (*hour & 0x80)) {
-        *hour = ((*hour & 0x7F) + 12) % 24;
-    }
+    if (!(status_b & 0x02)) *hour = *hour % 12 + (pm ? 12 : 0);
 
+    if (!century) century = *year < 70 ? 20 : 19;
     *year = *year + (century * 100);
 }
 
@@ -98,6 +101,9 @@ uint64_t rtc_get_time(void) {
     uint64_t timestamp;
 
     read_rtc(&second, &minute, &hour, &day, &month, &year);
+    if (year < 1970 || !month || month > 12 || !day || day > 31 ||
+        hour > 23 || minute > 59 || second > 59)
+        return 0;
 
     days = days_since_epoch(year, month, day);
     timestamp = days * 86400 + hour * 3600 + minute * 60 + second;

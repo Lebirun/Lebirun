@@ -508,7 +508,7 @@ void do_syscall(registers_t *regs) {
                num == SYSCALL_MMAP ||
                num == SYSCALL_MMAP2 || num == SYSCALL_MREMAP ||
                num == SYSCALL_SHMAT || num == SYSCALL_GETCWD ||
-               num == SYSCALL_DLSYM || num == SYSCALL_TIME ||
+               num == SYSCALL_DLSYM || num == SYSCALL_TIME || num == SYSCALL_TIMES ||
                num == SYSCALL_PTRACE || num == SYSCALL_RT_SIGRETURN ||
                num == SYSCALL_SIGRETURN) {
         result = ((int64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))handler)(

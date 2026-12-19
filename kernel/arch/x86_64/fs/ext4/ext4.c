@@ -581,9 +581,9 @@ static vfs_node_t *ext4_create_vfs_node(ext4_fs_t *fs, uint32_t ino, const char 
     node->length = ext4_inode_get_size(&ic->inode);
     node->uid = ic->inode.i_uid;
     node->gid = ic->inode.i_gid;
-    node->atime = ic->inode.i_atime;
-    node->mtime = ic->inode.i_mtime;
-    node->ctime = ic->inode.i_ctime;
+    node->atime = EXT4_INODE_GET_TIME(fs, &ic->inode, i_atime);
+    node->mtime = EXT4_INODE_GET_TIME(fs, &ic->inode, i_mtime);
+    node->ctime = EXT4_INODE_GET_TIME(fs, &ic->inode, i_ctime);
 
     mode = ic->inode.i_mode;
     node->mask = mode & 07777;
@@ -1655,14 +1655,13 @@ int ext4_set_times_node(vfs_node_t *node, uint64_t atime, uint64_t mtime,
         mutex_unlock(&priv->fs->lock);
         return -1;
     }
-    ic->inode.i_atime = (uint32_t)atime;
-    ic->inode.i_mtime = (uint32_t)mtime;
-    ic->inode.i_ctime = (uint32_t)ctime;
+    if (atime != node->atime)
+        node->atime = EXT4_INODE_SET_TIME(priv->fs, &ic->inode, i_atime, (int64_t)atime);
+    if (mtime != node->mtime)
+        node->mtime = EXT4_INODE_SET_TIME(priv->fs, &ic->inode, i_mtime, (int64_t)mtime);
+    node->ctime = EXT4_INODE_SET_TIME(priv->fs, &ic->inode, i_ctime, (int64_t)ctime);
     ext4_mark_inode_dirty(ic);
     ext4_release_inode(ic);
-    node->atime = atime;
-    node->mtime = mtime;
-    node->ctime = ctime;
     mutex_unlock(&priv->fs->lock);
     return 0;
 }

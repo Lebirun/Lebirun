@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <lebirun/vfs.h>
 #include <lebirun/mutex.h>
 #include <lebirun/fs/ext4/ext4_types.h>
@@ -111,6 +112,15 @@ int ext4_free_blocks(ext4_fs_t *fs, uint64_t block, uint64_t count);
 
 int ext4_read_inode(ext4_fs_t *fs, uint32_t ino, ext4_inode_t *inode);
 int ext4_write_inode(ext4_fs_t *fs, uint32_t ino, ext4_inode_t *inode);
+int64_t ext4_inode_get_time(const ext4_fs_t *fs, const ext4_inode_t *inode,
+                            uint32_t seconds, size_t extra_offset);
+int64_t ext4_inode_set_time(const ext4_fs_t *fs, ext4_inode_t *inode,
+                            int64_t seconds, size_t offset, size_t extra_offset);
+#define EXT4_INODE_GET_TIME(fs, inode, field) \
+    ext4_inode_get_time(fs, inode, (inode)->field, offsetof(ext4_inode_t, field##_extra))
+#define EXT4_INODE_SET_TIME(fs, inode, field, seconds) \
+    ext4_inode_set_time(fs, inode, seconds, offsetof(ext4_inode_t, field), \
+                        offsetof(ext4_inode_t, field##_extra))
 ext4_inode_cache_t *ext4_get_inode(ext4_fs_t *fs, uint32_t ino);
 void ext4_release_inode(ext4_inode_cache_t *ic);
 int ext4_alloc_inode(ext4_fs_t *fs, uint16_t mode);
