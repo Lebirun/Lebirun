@@ -10,6 +10,7 @@ struct cpu_info;
 
 #define TASK_INIT_FDS 3
 #define TASK_EXIT_PENDING (1ULL << 61)
+#define TASK_EXIT_SIGNAL (1ULL << 59)
 #define USER_DYNAMIC_BASE 0x00500000u
 #define USER_DYNAMIC_LIMIT 0x3F800000u
 #define USER_STACK_FLOOR USER_DYNAMIC_LIMIT
@@ -472,6 +473,9 @@ void clear_syscall_frame(void);
 
 void task_init_fds(task_t *task);
 int task_fd_alloc(task_t *task, int start);
+int task_fd_reserve(task_t *task);
+void task_fd_install_file(task_t *task, int fd, void *node, uint64_t flags,
+                          uint64_t offset);
 int task_fd_lock(task_t *task);
 void task_fd_unlock(int locked);
 int task_fd_ensure_capacity(task_t *task, int min_fd);

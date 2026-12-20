@@ -19,7 +19,7 @@ int task_oom_kill_one(void) {
     while (t && task_ptr_valid(t)) {
         if (t->state != TASK_DEAD &&
             __atomic_load_n(&t->exit_code, __ATOMIC_ACQUIRE) ==
-                (TASK_EXIT_PENDING | 137)) {
+                (TASK_EXIT_PENDING | TASK_EXIT_SIGNAL | 9)) {
             pending = 1;
             break;
         }
@@ -41,7 +41,7 @@ int task_oom_kill_one(void) {
     if (!t || !t->is_user || t->pid == TASK_INIT_PID) return 0;
     printf("oom: killing pid %d (%u pages)\n", victim_pid,
            (unsigned)worst);
-    task_kill(t, 137);
+    task_kill(t, TASK_EXIT_SIGNAL | 9);
     return 1;
 }
 

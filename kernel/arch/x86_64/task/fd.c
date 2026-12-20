@@ -197,7 +197,11 @@ static task_fd_t *fd_table_dup(task_t *parent, int *cap_out) {
     if (count) memcpy(fds, src, (uint64_t)count * sizeof(task_fd_t));
     spin_unlock(&task_fd_array_lock);
     for (i = 0; i < count; i++) {
-        if (fds[i].in_use && task_fd_position_share(&src[i], &fds[i]) < 0) {
+        if (!fds[i].in_use) {
+            memset(&fds[i], 0, sizeof(fds[i]));
+            continue;
+        }
+        if (task_fd_position_share(&src[i], &fds[i]) < 0) {
             while (i > 0) {
                 i--;
                 if (fds[i].in_use) task_fd_position_release(&fds[i]);
@@ -304,27 +308,54 @@ void task_fd_free_table(task_t *task) {
     if (fds) fd_table_free(fds);
 }
 
-int task_fd_alloc(task_t *task, int start) {
+static int task_fd_allocate(task_t *task, int start, int publish) {
     int i;
+    unsigned long limit;
 
     if (!task || start < 0) return -1;
+    limit = task_rlimit_get(task, 7, 0);
+    if ((unsigned long)start >= limit) return -1;
     for (;;) {
         spin_lock(&task_fd_array_lock);
-        for (i = start; task->fds && i < task->fds_capacity; i++) {
-            if (task->fds[i].in_use) continue;
+        for (i = start; task->fds && i < task->fds_capacity &&
+             (unsigned long)i < limit; i++) {
+            if (task->fds[i].identity || task->fds[i].in_use) continue;
             memset(&task->fds[i], 0, sizeof(task_fd_t));
             task->fds[i].identity = __atomic_add_fetch(&fd_identity, 1,
                                                        __ATOMIC_RELAXED);
-            task->fds[i].in_use = 1;
+            task->fds[i].in_use = publish;
             task->fds[i].ref_count = 1;
             spin_unlock(&task_fd_array_lock);
             return i;
         }
         i = task->fds_capacity;
         spin_unlock(&task_fd_array_lock);
-        if (task_fd_ensure_capacity(task, start > i ? start : i) != 0)
+        if ((unsigned long)i >= limit ||
+            task_fd_ensure_capacity(task, start > i ? start : i) != 0)
             return -1;
     }
+}
+
+int task_fd_alloc(task_t *task, int start) {
+    return task_fd_allocate(task, start, 1);
+}
+
+int task_fd_reserve(task_t *task) {
+    return task_fd_allocate(task, 0, 0);
+}
+
+void task_fd_install_file(task_t *task, int fd, void *node, uint64_t flags,
+                          uint64_t offset) {
+    task_fd_t *entry;
+
+    spin_lock(&task_fd_array_lock);
+    entry = &task->fds[fd];
+    entry->type = FD_TYPE_FILE;
+    entry->node = node;
+    entry->flags = flags;
+    entry->offset = offset;
+    __atomic_store_n(&entry->in_use, 1, __ATOMIC_RELEASE);
+    spin_unlock(&task_fd_array_lock);
 }
 
 int task_fd_ensure_capacity(task_t *task, int min_fd) {
@@ -388,7 +419,7 @@ void task_fd_reclaim_unused(task_t *task) {
     if (task->fds_capacity <= TASK_INIT_FDS * 4) return;
     new_cap = TASK_INIT_FDS;
     for (i = task->fds_capacity - 1; i >= TASK_INIT_FDS; i--) {
-        if (task->fds[i].in_use) {
+        if (task->fds[i].in_use || task->fds[i].identity) {
             new_cap = i + 1;
             break;
         }
@@ -430,7 +461,8 @@ task_fd_t *task_fd_get(task_t *task, int fd) {
 
     if (!task || fd < 0) return NULL;
     fds = __atomic_load_n(&task->fds, __ATOMIC_ACQUIRE);
-    if (!fds || fd >= fd_head(fds)->capacity || !fds[fd].in_use) return NULL;
+    if (!fds || fd >= fd_head(fds)->capacity ||
+        !__atomic_load_n(&fds[fd].in_use, __ATOMIC_ACQUIRE)) return NULL;
     return &fds[fd];
 }
 

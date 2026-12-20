@@ -576,7 +576,7 @@ registers_t* interrupt_handler(registers_t* regs, uint64_t fault_addr)
                 kprint_console_printf(current_task->console_id,
                        "SEGV addr=0x%lX rip=0x%lX err=0x%lX\n",
                        sc_fault_addr, regs->rip, regs->err_code);
-                task_exit_deferred(139);
+                task_exit_deferred(TASK_EXIT_SIGNAL | 11);
                 return schedule_from_irq(regs);
             }
         }
@@ -640,7 +640,7 @@ registers_t* interrupt_handler(registers_t* regs, uint64_t fault_addr)
             if (did_exec) {
                 
                 if (regs->rsp < 0x1000 || regs->rsp >= 0x0000800000000000ULL)
-                    task_exit_deferred(139);
+                    task_exit_deferred(TASK_EXIT_SIGNAL | 11);
                 
                 old_cr3 = 0;
                 __asm__ volatile ("mov %%cr3, %0" : "=r"(old_cr3));

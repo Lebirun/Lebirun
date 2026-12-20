@@ -1425,7 +1425,7 @@ static int event_descriptor_poll_entry(int fd, const task_fd_t *descriptor,
     if (descriptor && descriptor->type == FD_TYPE_FILE && descriptor->node) {
         node = (vfs_node_t *)descriptor->node;
         if (evdev_is_node(node))
-            return evdev_node_has_data(node) ? EPOLLIN : 0;
+            return evdev_fd_has_data((task_fd_t *)descriptor) ? EPOLLIN : 0;
     }
     if (descriptor && descriptor->type == FD_TYPE_EPOLL)
         return epoll_poll_events(fd, deadline);

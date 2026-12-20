@@ -238,6 +238,7 @@ int vfs_rename(vfs_node_t *old_parent, const char *old_name,
 
 vfs_node_t *vfs_namei(const char *path);
 vfs_node_t *vfs_namei_nofollow(const char *path);
+vfs_node_t *vfs_namei_error(const char *path, int follow_final, int *error);
 void vfs_block_squashfs_access(void);
 vfs_node_t *vfs_lookup(const char *path);
 void vfs_release(vfs_node_t *node);

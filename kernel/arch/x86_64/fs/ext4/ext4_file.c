@@ -1,6 +1,7 @@
 #include <lebirun/fs/ext4/ext4.h>
 #include <lebirun/mem_map.h>
 #include <lebirun/tty.h>
+#include <lebirun/timekeeping.h>
 #include <string.h>
 #include <stdint.h>
 
@@ -13,6 +14,15 @@ static int ext4_no_data_blocks(ext4_fs_t *fs, ext4_inode_t *inode) {
     return !(inode->i_flags & EXT4_INODE_FLAG_EXTENTS) && !inode->i_blocks_high &&
            inode->i_blocks_lo == ((inode->i_file_acl_lo || inode->i_file_acl_high) ?
                                   fs->sectors_per_block : 0);
+}
+
+static void ext4_touch_modified(ext4_fs_t *fs, ext4_inode_cache_t *ic) {
+    int64_t now;
+
+    now = timekeeping_realtime_ns() / 1000000000ULL;
+    EXT4_INODE_SET_TIME(fs, &ic->inode, i_mtime, now);
+    EXT4_INODE_SET_TIME(fs, &ic->inode, i_ctime, now);
+    ext4_mark_inode_dirty(ic);
 }
 
 uint64_t ext4_file_read(ext4_fs_t *fs, uint32_t ino, uint64_t offset, uint64_t size, uint8_t *buffer) {
@@ -367,11 +377,13 @@ uint64_t ext4_file_write_workspace(ext4_fs_t *fs, uint32_t ino,
         bytes_written += to_write;
     }
 
-    if (offset + bytes_written > file_size) {
-        ext4_inode_set_size(&ic->inode, offset + bytes_written);
+    if (bytes_written) {
+        if (offset + bytes_written > file_size)
+            ext4_inode_set_size(&ic->inode, offset + bytes_written);
+        ext4_touch_modified(fs, ic);
+    } else {
+        ext4_mark_inode_dirty(ic);
     }
-
-    ext4_mark_inode_dirty(ic);
     ext4_release_inode(ic);
 
     return bytes_written;
@@ -498,8 +510,10 @@ int ext4_file_truncate(ext4_fs_t *fs, uint32_t ino, uint64_t new_size) {
     ic = ext4_get_inode(fs, ino);
     if (!ic) return -1;
     result = -1;
-    if ((ic->inode.i_mode & 0xF000) == EXT4_S_IFREG)
+    if ((ic->inode.i_mode & 0xF000) == EXT4_S_IFREG) {
         result = ext4_truncate_inode(fs, ic, new_size);
+        if (result == 0) ext4_touch_modified(fs, ic);
+    }
     ext4_release_inode(ic);
     return result;
 }

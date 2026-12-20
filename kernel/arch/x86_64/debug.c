@@ -557,7 +557,7 @@ retry:
             wake_task(task);
             break;
         case PTRACE_KILL:
-            task_kill(task, 137);
+            task_kill(task, TASK_EXIT_SIGNAL | 9);
             break;
         case PTRACE_SETOPTIONS:
             if (data) result = -EINVAL;
@@ -596,7 +596,7 @@ void task_user_exception(registers_t *frame, int signal) {
     uint64_t exit_code;
 
     if (task_trace_signal(frame, signal)) return;
-    exit_code = 128 + signal;
+    exit_code = TASK_EXIT_SIGNAL | signal;
     if (task_core_dump(frame, signal)) exit_code |= TASK_WAIT_CORE;
     task_exit_deferred(exit_code);
 }

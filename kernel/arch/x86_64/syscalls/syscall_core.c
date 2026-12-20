@@ -5,6 +5,7 @@
 #include <lebirun/cmdline.h>
 #include <lebirun/panic.h>
 #include <lebirun/evdev.h>
+#include <lebirun/pit.h>
 #include <lebirun/vring.h>
 #include <lebirun/uaccess.h>
 
@@ -459,7 +460,7 @@ static int sys_exit(int code, const char *unused1, int unused2) {
     (void)unused2;
     asm volatile("cli");
     asm volatile("sti");
-    task_exit_deferred((uint64_t)code);
+    task_exit_deferred((uint8_t)code);
     schedule();
     for (;;) asm volatile ("hlt");
     return 0;
@@ -574,7 +575,7 @@ struct iovec {
     uint64_t iov_len;
 };
 
-static int pipe_copy_vectors(const struct iovec *vectors, int count,
+static int sys_rw_copy_vectors(const struct iovec *vectors, int count,
                              uint8_t *buffer, size_t length, int write) {
     struct iovec vector;
     size_t done;
@@ -738,7 +739,7 @@ static int __attribute__((optimize("Oz"))) sys_write_impl(
             while (remaining > 0) {
                 chunk = remaining;
                 if (chunk > work_size) chunk = work_size;
-                result = vectors ? pipe_copy_vectors(vectors, vector_count, kbuf, chunk, 1) :
+                result = vectors ? sys_rw_copy_vectors(vectors, vector_count, kbuf, chunk, 1) :
                                    copy_from_user(kbuf, (const void *)(buf_addr + total), chunk);
                 if (result < 0 || (vectors && (uint64_t)result != chunk)) {
                     if (heap_buf) sys_rw_free(kbuf, work_size);
@@ -899,6 +900,60 @@ int syscall_fd_write(int fd, const char *buf, uint64_t len) {
     return sys_write_accounted(fd, buf, len, NULL, NULL, 0);
 }
 
+static int syscall_core_read_console_raw(int con_id, struct kernel_termios *termios,
+                                         char *buffer, int count, int nonblocking) {
+    uint64_t generation;
+    uint64_t deadline;
+    uint64_t delay;
+    uint64_t now;
+    uint64_t wait_ticks;
+    int total;
+    int minimum;
+    int key;
+    int foreground;
+    char c;
+
+    total = 0;
+    minimum = termios->c_cc[VMIN];
+    if (minimum > count) minimum = count;
+    delay = ((uint64_t)termios->c_cc[VTIME] * pit_freq + 9) / 10;
+    deadline = delay && !minimum ? pit_get_ticks() + delay : 0;
+    while (total < count) {
+        generation = descriptor_ready_generation();
+        key = keyboard_getchar_nb_for(con_id);
+        if (key < 0) {
+            if (nonblocking) return total ? total : -EAGAIN;
+            if (total >= minimum && (total || !delay)) break;
+            if (syscall_core_interrupted()) return total ? total : -EINTR;
+            wait_ticks = UINT64_MAX;
+            if (deadline) {
+                now = pit_get_ticks();
+                if (now >= deadline) break;
+                wait_ticks = deadline - now;
+            }
+            descriptor_ready_wait_owned_keys(generation, wait_ticks, NULL, 0);
+            continue;
+        }
+
+        c = (char)key;
+        if ((termios->c_lflag & ISIG) && c == 0x03) {
+            foreground = tty_get_foreground_pgrp(con_id);
+            if (foreground > 0) deliver_signal_to_pgrp((pid_t)foreground, 2);
+            return total ? total : -EINTR;
+        }
+        if ((termios->c_lflag & ISIG) && c == 0x1A) continue;
+        if (termios->c_iflag & ISTRIP) c &= 0x7F;
+        if ((termios->c_iflag & IGNCR) && c == '\r') continue;
+        if ((termios->c_iflag & ICRNL) && c == '\r') c = '\n';
+        else if ((termios->c_iflag & INLCR) && c == '\n') c = '\r';
+        if (copy_to_user(buffer + total, &c, 1) < 0)
+            return total ? total : -EFAULT;
+        total++;
+        if (delay && minimum) deadline = pit_get_ticks() + delay;
+    }
+    return total;
+}
+
 static int __attribute__((optimize("Oz"))) sys_read_impl(
         int fd, char *buf, int len, const struct iovec *vectors, int vector_count) {
     uint64_t buf_addr;
@@ -923,6 +978,16 @@ static int __attribute__((optimize("Oz"))) sys_read_impl(
     pty_read_wait_t pty_wait;
     int to_copy;
     uint8_t kernel_stage;
+    int con_id;
+    struct kernel_termios *t;
+    int canonical;
+    int echo;
+    int key;
+    char c;
+    int idx;
+    int i;
+    int raw_cr;
+    int fg;
 
     if (len == 0) return 0;
     if (!buf && !vectors) return -EFAULT;
@@ -932,8 +997,8 @@ static int __attribute__((optimize("Oz"))) sys_read_impl(
         buf_addr + (uint64_t)len < buf_addr || buf_addr + (uint64_t)len >= KERNEL_VMA))
         return -EFAULT;
     tfd = task_fd_get(current_task, fd);
-    if (vectors && (!tfd || tfd->type == FD_TYPE_PIPE_W ||
-                    !FD_TYPE_IS_PIPE(tfd->type))) return -EBADF;
+    if (vectors && (!tfd || (tfd->type != FD_TYPE_SOCKET &&
+        tfd->type != FD_TYPE_PIPE_R && tfd->type != FD_TYPE_PIPE_RW))) return -EBADF;
     if (event_descriptor_is_entry(tfd) || inotify_is_fd(fd))
         return event_descriptor_read(fd, buf, len);
 
@@ -993,6 +1058,13 @@ static int __attribute__((optimize("Oz"))) sys_read_impl(
     if (tfd && tfd->type == FD_TYPE_FILE && tfd->node) {
         if ((tfd->flags & 3) == VFS_O_WRONLY) return -EBADF;
         node = tfd->node;
+        if (evdev_is_node(node)) {
+            if (len > SYS_RW_STACK_BUF) len = SYS_RW_STACK_BUF;
+            result = evdev_read(fd, tfd->identity, stack_buf, len, 0);
+            if (result > 0 && copy_to_user(buf, stack_buf, result) < 0)
+                return -EFAULT;
+            return result;
+        }
         if (node->flags & VFS_USER_READ) {
             bytes = vfs_read(node, task_fd_position_get(tfd),
                              (uint64_t)len, (uint8_t *)buf);
@@ -1000,7 +1072,8 @@ static int __attribute__((optimize("Oz"))) sys_read_impl(
             task_fd_position_add(tfd, bytes);
             return (int)bytes;
         }
-        if (node->length == 0 && task_fd_position_is_eof(tfd)) return 0;
+        if (VFS_GET_TYPE(node->flags) == VFS_FILE && node->length == 0 &&
+            task_fd_position_is_eof(tfd)) return 0;
         if (node->length > 0 && task_fd_position_get(tfd) >= node->length) return 0;
     }
 
@@ -1019,26 +1092,16 @@ static int __attribute__((optimize("Oz"))) sys_read_impl(
     remaining = (uint64_t)len;
 
     if (tfd && tfd->type == FD_TYPE_SOCKET) {
-        while (remaining > 0) {
-            chunk = remaining;
-            if (chunk > work_size) chunk = work_size;
-            result = socket_read(fd, kbuf, (int)chunk);
-            if (result <= 0) {
-                if (heap_buf) sys_rw_free(kbuf, work_size);
-                if (total > 0) return (int)total;
-                return result;
+        result = socket_read(fd, kbuf, (int)work_size);
+        if (result > 0) {
+            if (vectors) {
+                result = sys_rw_copy_vectors(vectors, vector_count, kbuf, result, 0);
+            } else if (copy_to_user(buf, kbuf, result) < 0) {
+                result = -EFAULT;
             }
-            if (copy_to_user((void *)(buf_addr + total), kbuf, (uint64_t)result) < 0) {
-                if (heap_buf) sys_rw_free(kbuf, work_size);
-                if (total > 0) return (int)total;
-                return -EFAULT;
-            }
-            total += (uint64_t)result;
-            remaining -= (uint64_t)result;
-            if ((uint64_t)result < chunk) break;
         }
         if (heap_buf) sys_rw_free(kbuf, work_size);
-        return (int)total;
+        return result;
     }
 
     if (tfd) {
@@ -1119,7 +1182,7 @@ pipe_consumed:
             if (p->write_waitq.head) waitq_wake_all(&p->write_waitq);
             pipe_unlock_irqrestore(p, pipe_flags);
             descriptor_ready_notify_key((uint64_t)(uintptr_t)p);
-            result = vectors ? pipe_copy_vectors(vectors, vector_count, kbuf, to_read, 0) :
+            result = vectors ? sys_rw_copy_vectors(vectors, vector_count, kbuf, to_read, 0) :
                                copy_to_user((void *)buf_addr, kbuf, to_read);
             if (heap_buf) sys_rw_free(kbuf, work_size);
             else if (kbuf != stack_buf) kfree(kbuf);
@@ -1128,16 +1191,6 @@ pipe_consumed:
         }
         if (tfd->type == FD_TYPE_FILE && tfd->node) {
             node = (vfs_node_t *)tfd->node;
-            if ((task_fd_status_flags(tfd) & VFS_O_NONBLOCK) &&
-                evdev_is_node(node)) {
-                bytes = evdev_read_nonblocking(node, work_size, kbuf);
-                if (bytes > 0 && copy_to_user((void *)buf_addr, kbuf, bytes) < 0) {
-                    if (heap_buf) sys_rw_free(kbuf, work_size);
-                    return -EFAULT;
-                }
-                if (heap_buf) sys_rw_free(kbuf, work_size);
-                return bytes > 0 ? (int)bytes : -EAGAIN;
-            }
             while (remaining > 0) {
                 chunk = remaining;
                 if (chunk > work_size) chunk = work_size;
@@ -1161,7 +1214,8 @@ pipe_consumed:
                 if (bytes < chunk) break;
             }
             task_fd_position_add(tfd, total);
-            if (node->length == 0 && total < (uint64_t)len)
+            if (VFS_GET_TYPE(node->flags) == VFS_FILE &&
+                node->length == 0 && total < (uint64_t)len)
                 task_fd_position_mark_eof(tfd);
             if (heap_buf) sys_rw_free(kbuf, work_size);
             return (int)total;
@@ -1174,11 +1228,8 @@ pipe_consumed:
 
     if (heap_buf) sys_rw_free(kbuf, work_size);
 
-    if (fd == 0) {
-        int con_id = current_task ? current_task->console_id : console_get_current();
-        struct kernel_termios *t;
-        int canonical;
-        int echo;
+    if (fd == 0 || (tfd && tfd->type == FD_TYPE_STDIN)) {
+        con_id = current_task ? current_task->console_id : console_get_current();
         con_id = syscall_core_clamp_console(con_id);
         
         t = &tty_termios[con_id];
@@ -1196,12 +1247,6 @@ pipe_consumed:
             serial_displayed_len[con_id] = 0;
             
             while (!line_ready[con_id]) {
-                int key;
-                char c;
-                int idx;
-                int i;
-                int raw_cr;
-                
                 while (!keyboard_has_data_for(con_id)) {
                     generation = descriptor_ready_generation();
                     if (keyboard_has_data_for(con_id)) break;
@@ -1376,7 +1421,7 @@ pipe_consumed:
                     line_cursor[con_id] = 0;
                     line_ready[con_id] = 0;
                     if (t->c_lflag & ISIG) {
-                        int fg = tty_get_foreground_pgrp(con_id);
+                        fg = tty_get_foreground_pgrp(con_id);
                         if (fg > 0)
                             deliver_signal_to_pgrp((pid_t)fg, 2);
                     }
@@ -1456,46 +1501,11 @@ canonical_ready:
                 line_ready[con_id] = 0;
             }
             return to_copy;
-        } else {
-            int total = 0;
-            int vmin = t->c_cc[VMIN];
-            if (vmin <= 0) vmin = 1;
-            if (vmin > len) vmin = len;
-            while (total < vmin) {
-                while (!keyboard_has_data_for(con_id)) {
-                    generation = descriptor_ready_generation();
-                    if (keyboard_has_data_for(con_id)) break;
-                    descriptor_ready_wait(generation, UINT64_MAX);
-                    if (syscall_core_interrupted()) {
-                        return total > 0 ? total : -EINTR;
-                    }
-                }
-                {
-                    int key = keyboard_getchar_nb_for(con_id);
-                    if (key < 0) break;
-                    {
-                        char c = (char)key;
-                        if ((t->c_lflag & ISIG) && c == 0x03) {
-                            int fg = tty_get_foreground_pgrp(con_id);
-                            if (fg > 0)
-                                deliver_signal_to_pgrp((pid_t)fg, 2);
-                            return total > 0 ? total : -EINTR;
-                        }
-                        if ((t->c_lflag & ISIG) && c == 0x1A) continue;
-                        if (t->c_iflag & ISTRIP) c &= 0x7F;
-                        if ((t->c_iflag & IGNCR) && c == '\r') continue;
-                        if ((t->c_iflag & ICRNL) && c == '\r') c = '\n';
-                        else if ((t->c_iflag & INLCR) && c == '\n') c = '\r';
-                        if (copy_to_user((char *)buf_addr + total, &c, 1) < 0)
-                            return total > 0 ? total : -EFAULT;
-                        total++;
-                    }
-                }
-            }
-            return total;
         }
+        return syscall_core_read_console_raw(con_id, t, (char *)buf_addr, len,
+                                             task_fd_status_flags(tfd) & VFS_O_NONBLOCK);
     }
-    
+
     return initrd_read(fd, (void *)buf_addr, (uint64_t)len);
 }
 
@@ -1522,13 +1532,13 @@ int syscall_fd_read(int fd, char *buf, uint64_t len) {
     return sys_read_accounted(fd, buf, len, NULL, 0);
 }
 
-int syscall_core_read_pipe_vectors(int fd, const void *iov, int count, int len) {
+int syscall_core_read_vectors(int fd, const void *iov, int count, int len) {
     return sys_read_accounted(fd, NULL, len, iov, count);
 }
 
 static int sys_read_nb(int fd, char *buf, int len) {
     uint64_t buf_addr;
-    uint64_t bytes;
+    int bytes;
     task_fd_t *tfd;
     vfs_node_t *node;
     struct kernel_termios *t;
@@ -1550,10 +1560,10 @@ static int sys_read_nb(int fd, char *buf, int len) {
         node = (vfs_node_t *)tfd->node;
         if (evdev_is_node(node)) {
             if (len > SYS_RW_STACK_BUF) len = SYS_RW_STACK_BUF;
-            bytes = evdev_read_nonblocking(node, (uint64_t)len, stack_buf);
+            bytes = evdev_read(fd, tfd->identity, stack_buf, len, 1);
             if (bytes > 0 && copy_to_user((void *)buf_addr, stack_buf, bytes) < 0)
                 return -EFAULT;
-            return (int)bytes;
+            return bytes == -EAGAIN ? 0 : bytes;
         }
     }
 

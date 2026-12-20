@@ -55,10 +55,8 @@ static int wait_status_from_exit_code(uint64_t exit_code) {
     if (exit_code & TASK_WAIT_STOPPED)
         return ((int)(exit_code & 0xFF) << 8) | 0x7F;
     core = (exit_code & TASK_WAIT_CORE) ? 0x80 : 0;
-    exit_code &= ~TASK_WAIT_CORE;
-    if (exit_code >= 128 && exit_code < 192) {
-        return (int)(exit_code - 128) | core;
-    }
+    if (exit_code & TASK_EXIT_SIGNAL)
+        return (int)(exit_code & 0x7F) | core;
     return (int)((exit_code & 0xFF) << 8);
 }
 
@@ -213,11 +211,9 @@ static int sys_waitid(int idtype, const char *id_ptr, uint64_t infop,
         } else if (exit_code & TASK_WAIT_STOPPED) {
             local_info.si_code = 5;
             local_info.si_status = (int)(exit_code & 0xFF);
-        } else if ((exit_code & ~TASK_WAIT_CORE) >= 128 &&
-                   (exit_code & ~TASK_WAIT_CORE) < 192) {
+        } else if (exit_code & TASK_EXIT_SIGNAL) {
             local_info.si_code = (exit_code & TASK_WAIT_CORE) ? 3 : 2;
-            local_info.si_status =
-                (int)((exit_code & ~TASK_WAIT_CORE) - 128);
+            local_info.si_status = (int)(exit_code & 0x7F);
         } else {
             local_info.si_code = 1;
             local_info.si_status = (int)(exit_code & 0xFF);

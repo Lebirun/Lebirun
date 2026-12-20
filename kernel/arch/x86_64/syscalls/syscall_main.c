@@ -525,7 +525,7 @@ void do_syscall(registers_t *regs) {
     } else {
         __asm__ volatile ("" ::: "memory");
         if (regs->rip < 0x1000 || regs->rip >= 0x0000800000000000ULL)
-            task_exit_deferred(139);
+            task_exit_deferred(TASK_EXIT_SIGNAL | 11);
     }
 
     if ((int)regs->rax < 0) {

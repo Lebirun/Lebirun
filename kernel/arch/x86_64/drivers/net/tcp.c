@@ -9,6 +9,7 @@
 #include <lebirun/rng.h>
 #include <lebirun/timekeeping.h>
 #include <string.h>
+#include <errno.h>
 
 typedef struct tcp_timewait {
     ipv4_addr_t local_ip;
@@ -76,6 +77,7 @@ static void tcp_retx_queue_add(tcp_socket_t *sock, uint8_t *data, uint64_t len, 
     tcp_retx_seg_t *seg;
 
     if (!sock || !data || len == 0) return;
+    if (!SEQ_GT(seq + (uint32_t)len, sock->send_una)) return;
     if (len > SIZE_MAX - sizeof(*seg)) return;
     seg = kmalloc(sizeof(*seg) + len);
     if (!seg) return;
@@ -359,7 +361,8 @@ static uint16_t tcp_alloc_port(void) {
     return port;
 }
 
-static int tcp_send_segment(tcp_socket_t *sock, uint8_t flags, uint8_t *data, uint64_t len) {
+static int tcp_send_segment_mode(tcp_socket_t *sock, uint8_t flags, uint8_t *data,
+                                 uint64_t len, int nonblocking) {
     uint64_t header_len;
     uint64_t tcp_len;
     uint8_t *frame;
@@ -369,6 +372,7 @@ static int tcp_send_segment(tcp_socket_t *sock, uint8_t flags, uint8_t *data, ui
     uint16_t mss;
     uint8_t opts[40];
     uint64_t opt_len;
+    uint64_t flags_saved;
 
     if (!sock || !sock->netif) return -1;
 
@@ -405,11 +409,9 @@ static int tcp_send_segment(tcp_socket_t *sock, uint8_t flags, uint8_t *data, ui
     if (!frame) return -1;
     packet = frame + IPV4_TX_HEADROOM;
 
-    {
-        uint64_t f = tcp_lock_irqsave();
-        sock->recv_window = tcp_rcv_wnd(sock);
-        tcp_lock_irqrestore(f);
-    }
+    flags_saved = tcp_lock_irqsave();
+    sock->recv_window = tcp_rcv_wnd(sock);
+    tcp_lock_irqrestore(flags_saved);
 
     tcp = (tcp_header_t *)packet;
     tcp->src_port = htons(sock->local_port);
@@ -436,8 +438,11 @@ static int tcp_send_segment(tcp_socket_t *sock, uint8_t flags, uint8_t *data, ui
 
     if (flags & (TCP_FLAG_SYN | TCP_FLAG_FIN)) sock->send_next++;
     if (len > 0) sock->send_next += (uint32_t)len;
-    result = ipv4_send_frame(sock->netif, sock->remote_ip, IP_PROTO_TCP,
-                             frame, tcp_len, sock->ttl);
+    result = nonblocking ?
+        ipv4_try_send_frame(sock->netif, sock->remote_ip, IP_PROTO_TCP,
+                            frame, tcp_len, sock->ttl) :
+        ipv4_send_frame(sock->netif, sock->remote_ip, IP_PROTO_TCP,
+                        frame, tcp_len, sock->ttl);
     kfree(frame);
 
     if (result != 0) {
@@ -446,6 +451,10 @@ static int tcp_send_segment(tcp_socket_t *sock, uint8_t flags, uint8_t *data, ui
     }
 
     return result;
+}
+
+static int tcp_send_segment(tcp_socket_t *sock, uint8_t flags, uint8_t *data, uint64_t len) {
+    return tcp_send_segment_mode(sock, flags, data, len, 0);
 }
 
 static void tcp_timewait_ack(tcp_timewait_t *tw) {
@@ -639,57 +648,84 @@ int tcp_connect(tcp_socket_t *sock, ipv4_addr_t dest, uint16_t port, uint64_t ti
     return sock->state == TCP_STATE_ESTABLISHED ? 0 : -1;
 }
 
-int tcp_send(tcp_socket_t *sock, uint8_t *data, uint64_t len) {
+static uint32_t tcp_send_space(const tcp_socket_t *sock) {
+    uint32_t flight;
+    uint32_t window;
+
+    if (sock->state != TCP_STATE_ESTABLISHED &&
+        sock->state != TCP_STATE_CLOSE_WAIT) return 0;
+    flight = sock->send_next - sock->send_una;
+    window = sock->cwnd < sock->send_window ? sock->cwnd : sock->send_window;
+    return window > flight ? window - flight : 0;
+}
+
+int tcp_can_send(const tcp_socket_t *sock) {
+    return tcp_send_space(sock) != 0;
+}
+
+int tcp_send_mode(tcp_socket_t *sock, uint8_t *data, uint64_t len,
+                  int nonblocking) {
     uint64_t sent;
     uint64_t chunk;
     uint32_t seq_before;
-    uint32_t flight;
-    uint32_t window;
-    uint32_t avail;
+    uint32_t available;
+    uint32_t payload;
+    int result;
 
-    if (!sock || sock->state != TCP_STATE_ESTABLISHED) return -1;
-
-    sock->ka_last = pit_get_ticks();
-    sock->ka_probes = 0;
-
+    if (!sock) return -EIO;
     sent = 0;
     while (sent < len) {
-        chunk = len - sent;
-        if (chunk > (uint64_t)sock->mss -
-                    (sock->sack_ok && sock->ooo_head ? 36 : 0))
-            chunk = sock->mss - (sock->sack_ok && sock->ooo_head ? 36 : 0);
-        for (;;) {
-            flight = sock->send_next - sock->send_una;
-            window = sock->cwnd < sock->send_window ? sock->cwnd : sock->send_window;
-            avail = window > flight ? window - flight : 0;
-            if (avail >= chunk) break;
-            if (flight == 0) {
-                if (avail) chunk = avail;
-                break;
-            }
+        if (sock->state != TCP_STATE_ESTABLISHED &&
+            sock->state != TCP_STATE_CLOSE_WAIT)
+            return sent ? (int)sent : -EPIPE;
+        available = tcp_send_space(sock);
+        if (!available) {
+            if (nonblocking) return sent ? (int)sent : -EAGAIN;
+            if (task_has_pending_signals()) return sent ? (int)sent : -EINTR;
             __asm__ volatile("sti");
             netif_poll_all();
             tcp_tick();
-            if (sock->state != TCP_STATE_ESTABLISHED || task_has_pending_signals())
-                return sent > 0 ? (int)sent : -1;
             schedule();
+            continue;
         }
+
+        payload = sock->mss;
+        if (sock->sack_ok && sock->ooo_head && payload > 36) payload -= 36;
+        chunk = len - sent;
+        if (chunk > payload) chunk = payload;
+        if (chunk > available) chunk = available;
 
         seq_before = sock->send_next;
-        if (tcp_send_segment(sock, TCP_FLAG_ACK | (sock->cork ? 0 : TCP_FLAG_PSH),
-                             data + sent, chunk) < 0) {
-            return sent > 0 ? (int)sent : -1;
-        }
+        result = tcp_send_segment_mode(sock, TCP_FLAG_ACK |
+                                       (sock->cork ? 0 : TCP_FLAG_PSH),
+                                       data + sent, chunk, nonblocking);
+        if (result != 0)
+            return sent ? (int)sent : result == -EAGAIN ? -EAGAIN : -EIO;
         tcp_retx_queue_add(sock, data + sent, chunk, seq_before);
         sent += chunk;
+        sock->ka_last = pit_get_ticks();
+        sock->ka_probes = 0;
 
-        __asm__ volatile("sti");
-        netif_poll_all();
-        tcp_tick();
-        schedule();
+        if (!nonblocking) {
+            __asm__ volatile("sti");
+            netif_poll_all();
+            tcp_tick();
+            schedule();
+        }
     }
+    return (int)sent;
+}
 
-    return sent;
+int tcp_send(tcp_socket_t *sock, uint8_t *data, uint64_t len) {
+    return tcp_send_mode(sock, data, len, 0);
+}
+
+int tcp_receive_closed(const tcp_socket_t *sock) {
+    return sock->state == TCP_STATE_CLOSE_WAIT ||
+           sock->state == TCP_STATE_LAST_ACK ||
+           sock->state == TCP_STATE_CLOSING ||
+           sock->state == TCP_STATE_TIME_WAIT ||
+           sock->state == TCP_STATE_CLOSED;
 }
 
 int tcp_recv(tcp_socket_t *sock, uint8_t *buffer, uint64_t len, uint64_t timeout_ms, int peek) {
@@ -701,30 +737,40 @@ int tcp_recv(tcp_socket_t *sock, uint8_t *buffer, uint64_t len, uint64_t timeout
     uint32_t old_window;
     uint32_t new_window;
     uint64_t f;
+    uint64_t generation;
+    uint64_t frequency;
 
-    if (!sock) return -1;
-    if (sock->state < TCP_STATE_ESTABLISHED && sock->recv_buffer_head == sock->recv_buffer_tail)
-        return -1;
+    if (!sock) return -EIO;
+    if (!len) return 0;
+    if (sock->state == TCP_STATE_SYN_SENT || sock->state == TCP_STATE_SYN_RCVD)
+        return -EAGAIN;
 
-    timeout_ticks = pit_ms_to_ticks(timeout_ms);
+    frequency = pit_get_frequency();
+    timeout_ticks = UINT64_MAX;
+    if (timeout_ms != UINT64_MAX && timeout_ms <= (UINT64_MAX - 999) / frequency)
+        timeout_ticks = (timeout_ms * frequency + 999) / 1000;
     start = pit_get_ticks();
 
     while (sock->recv_buffer_head == sock->recv_buffer_tail) {
+        if (sock->state == TCP_STATE_CLOSED && !__atomic_load_n(&sock->receive_eof, __ATOMIC_ACQUIRE))
+            return -ECONNRESET;
+        if (tcp_receive_closed(sock)) return 0;
+        generation = descriptor_ready_generation();
+        if (timeout_ms == 0) {
+            netif_poll_all();
+            if (sock->state == TCP_STATE_CLOSED && !__atomic_load_n(&sock->receive_eof, __ATOMIC_ACQUIRE) &&
+                sock->recv_buffer_head == sock->recv_buffer_tail)
+                return -ECONNRESET;
+            break;
+        }
+        if (task_has_pending_signals()) return -EINTR;
+        if (pit_get_ticks() - start >= timeout_ticks) return 0;
         __asm__ volatile("sti");
         netif_poll_all();
         tcp_tick();
-        if (task_has_pending_signals()) {
-            return -1;
-        }
-        if (pit_get_ticks() - start > timeout_ticks) {
-            return 0;
-        }
-        if (sock->state != TCP_STATE_ESTABLISHED &&
-            sock->state != TCP_STATE_FIN_WAIT1 &&
-            sock->state != TCP_STATE_FIN_WAIT2) {
-            break;
-        }
-        schedule();
+        if (sock->recv_buffer_head == sock->recv_buffer_tail &&
+            !tcp_receive_closed(sock))
+            descriptor_ready_wait_owned_keys(generation, 1, NULL, 0);
     }
 
     available = 0;
@@ -771,52 +817,49 @@ int tcp_recv(tcp_socket_t *sock, uint8_t *buffer, uint64_t len, uint64_t timeout
     return copied;
 }
 
+int tcp_shutdown_write(tcp_socket_t *sock) {
+    uint8_t previous;
+    int result;
+
+    previous = sock->state;
+    if (previous != TCP_STATE_ESTABLISHED && previous != TCP_STATE_CLOSE_WAIT)
+        return 0;
+    sock->state = previous == TCP_STATE_ESTABLISHED ?
+                  TCP_STATE_FIN_WAIT1 : TCP_STATE_LAST_ACK;
+    sock->fin_send_time = pit_get_ticks();
+    sock->fin_retries = 0;
+    result = tcp_send_segment(sock, TCP_FLAG_FIN | TCP_FLAG_ACK, NULL, 0);
+    if (result != 0) {
+        sock->state = previous;
+        return -EIO;
+    }
+    return 0;
+}
+
 int tcp_disconnect(tcp_socket_t *sock, uint64_t timeout_ms) {
     uint64_t timeout_ticks;
     uint64_t start;
 
     if (!sock) return -1;
-
-    if (sock->state == TCP_STATE_ESTABLISHED) {
-        sock->state = TCP_STATE_FIN_WAIT1;
-        sock->fin_send_time = pit_get_ticks();
-        sock->fin_retries = 0;
-        tcp_send_segment(sock, TCP_FLAG_FIN | TCP_FLAG_ACK, NULL, 0);
-
-        timeout_ticks = pit_ms_to_ticks(timeout_ms);
-        start = pit_get_ticks();
-        while (sock->state != TCP_STATE_CLOSED &&
-               sock->state != TCP_STATE_TIME_WAIT) {
-            __asm__ volatile("sti");
-            netif_poll_all();
-            tcp_tick();
-            if (task_has_pending_signals()) {
-                sock->state = TCP_STATE_CLOSED;
-                return -1;
-            }
-            if (pit_get_ticks() - start > timeout_ticks) {
-                sock->state = TCP_STATE_CLOSED;
-                return -1;
-            }
-            schedule();
-        }
-    } else if (sock->state == TCP_STATE_CLOSE_WAIT) {
-        sock->state = TCP_STATE_LAST_ACK;
-        sock->fin_send_time = pit_get_ticks();
-        sock->fin_retries = 0;
-        tcp_send_segment(sock, TCP_FLAG_FIN | TCP_FLAG_ACK, NULL, 0);
-        timeout_ticks = pit_ms_to_ticks(timeout_ms);
-        start = pit_get_ticks();
-        while (sock->state == TCP_STATE_LAST_ACK &&
-               pit_get_ticks() - start <= timeout_ticks &&
-               !task_has_pending_signals()) {
-            __asm__ volatile("sti");
-            netif_poll_all();
-            tcp_tick();
-            schedule();
-        }
+    if (tcp_shutdown_write(sock) != 0) {
+        sock->state = TCP_STATE_CLOSED;
+        return -1;
     }
-
+    timeout_ticks = pit_ms_to_ticks(timeout_ms);
+    start = pit_get_ticks();
+    while (sock->state == TCP_STATE_FIN_WAIT1 ||
+           sock->state == TCP_STATE_FIN_WAIT2 ||
+           sock->state == TCP_STATE_CLOSING ||
+           sock->state == TCP_STATE_LAST_ACK) {
+        if (task_has_pending_signals() || pit_get_ticks() - start >= timeout_ticks) {
+            sock->state = TCP_STATE_CLOSED;
+            return -1;
+        }
+        __asm__ volatile("sti");
+        netif_poll_all();
+        tcp_tick();
+        schedule();
+    }
     if (sock->state != TCP_STATE_TIME_WAIT) sock->state = TCP_STATE_CLOSED;
     return 0;
 }
@@ -1104,6 +1147,13 @@ void tcp_receive(netif_t *netif, ipv4_addr_t src, ipv4_addr_t dest, uint8_t *dat
     tcp_socket_t *sock;
     uint32_t window;
     int fin_acked;
+    uint8_t previous_state;
+    uint32_t previous_sequence;
+    uint32_t previous_window;
+    tcp_listener_t *listener;
+    tcp_socket_t *server;
+    tcp_timewait_t *tw;
+    uint32_t isn;
 
     (void)dest;
     if (!netif || !data || len < sizeof(tcp_header_t)) return;
@@ -1132,11 +1182,6 @@ void tcp_receive(netif_t *netif, ipv4_addr_t src, ipv4_addr_t dest, uint8_t *dat
     }
 
     if (!sock) {
-        tcp_listener_t *listener;
-        tcp_socket_t *server;
-        tcp_timewait_t *tw;
-        uint32_t isn;
-
         isn = tcp_new_isn(dest, dest_port, src, src_port);
         tw = tcp_timewait_find(dest_port, src, src_port);
         if (tw) {
@@ -1185,6 +1230,9 @@ void tcp_receive(netif_t *netif, ipv4_addr_t src, ipv4_addr_t dest, uint8_t *dat
     window = (uint32_t)ntohs(tcp->window) <<
              ((flags & TCP_FLAG_SYN) || !sock->ws_ok ? 0 : sock->ws_shift);
 
+    previous_state = sock->state;
+    previous_sequence = sock->recv_next;
+    previous_window = tcp_send_space(sock);
     switch (sock->state) {
         case TCP_STATE_SYN_SENT:
             if (flags & TCP_FLAG_RST) {
@@ -1208,7 +1256,7 @@ void tcp_receive(netif_t *netif, ipv4_addr_t src, ipv4_addr_t dest, uint8_t *dat
         case TCP_STATE_SYN_RCVD:
             if (flags & TCP_FLAG_RST) {
                 tcp_drop_server_socket(sock);
-                break;
+                return;
             }
             if (flags & TCP_FLAG_SYN) {
                 sock->recv_next = seq + 1;
@@ -1226,7 +1274,8 @@ void tcp_receive(netif_t *netif, ipv4_addr_t src, ipv4_addr_t dest, uint8_t *dat
                 sock->ka_last = pit_get_ticks();
                 sock->ka_probes = 0;
                 tcp_listener_complete(sock->local_port, sock);
-                descriptor_ready_notify();
+                descriptor_ready_notify_irq();
+                return;
             }
             break;
 
@@ -1261,6 +1310,7 @@ void tcp_receive(netif_t *netif, ipv4_addr_t src, ipv4_addr_t dest, uint8_t *dat
             if (sock->state == TCP_STATE_FIN_WAIT1 && fin_acked)
                 sock->state = TCP_STATE_FIN_WAIT2;
             if (!tcp_rx_data(sock, seq, flags, payload, payload_len)) break;
+            __atomic_store_n(&sock->receive_eof, 1, __ATOMIC_RELEASE);
             if (sock->state == TCP_STATE_ESTABLISHED) {
                 sock->state = TCP_STATE_CLOSE_WAIT;
             } else if (sock->state == TCP_STATE_FIN_WAIT1) {
@@ -1297,6 +1347,9 @@ void tcp_receive(netif_t *netif, ipv4_addr_t src, ipv4_addr_t dest, uint8_t *dat
         default:
             break;
     }
+    if (sock->state != previous_state || sock->recv_next != previous_sequence ||
+        (!previous_window && tcp_send_space(sock)))
+        descriptor_ready_notify_irq();
 }
 
 static uint64_t tcp_backoff(tcp_socket_t *sock, uint32_t retries) {

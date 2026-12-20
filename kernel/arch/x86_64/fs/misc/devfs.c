@@ -848,12 +848,12 @@ static vfs_node_t *devfs_finddir(vfs_node_t *node, const char *name) {
 
 
 static void devfs_open(vfs_node_t *node, uint64_t flags) {
-    (void)node;
     (void)flags;
+    if (node->read == dev_mice_read) mouse_open();
 }
 
 static void devfs_close(vfs_node_t *node) {
-    (void)node;
+    if (node->read == dev_mice_read) mouse_close();
 }
 
 static int devfs_unmount_impl(vfs_node_t *node) {

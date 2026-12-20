@@ -6,6 +6,7 @@
 #include <lebirun/fs/ext4/ext4.h>
 #include <lebirun/mem_map.h>
 #include <lebirun/pty.h>
+#include <lebirun/evdev.h>
 
 extern int is_socket_fd(int fd);
 extern int socket_close_fd(int fd);
@@ -217,6 +218,7 @@ int syscall_vfs_open_resolved(char *path, int flags, int mode) {
     int perm_ret;
     uint64_t pipe_flags;
     uint64_t mount_flags;
+    uint64_t offset;
     int created;
     int locked;
 
@@ -233,7 +235,11 @@ int syscall_vfs_open_resolved(char *path, int flags, int mode) {
             return fd < 0 ? -ENODEV : fd;
         }
     }
-    node = vfs_namei(path);
+    node = vfs_namei_error(path, 1, &ret);
+    if (!node && ret != -ENOENT) {
+        kfree(path);
+        return ret;
+    }
     created = 0;
 
     if (node && (flags & VFS_O_CREAT) && (flags & VFS_O_EXCL)) {
@@ -331,14 +337,6 @@ int syscall_vfs_open_resolved(char *path, int flags, int mode) {
         return perm_ret;
     }
 
-    if ((flags & VFS_O_TRUNC) && node->ops && node->ops->truncate) {
-        ret = vfs_truncate(node, 0);
-        if (ret != 0) {
-            vfs_release(node);
-            return ret < 0 ? ret : -EIO;
-        }
-    }
-
     if (VFS_GET_TYPE(node->flags) == VFS_PIPE) {
         if ((flags & 0x3) == VFS_O_WRONLY) pipe_type = FD_TYPE_PIPE_W;
         else if ((flags & 0x3) == VFS_O_RDWR) pipe_type = FD_TYPE_PIPE_RW;
@@ -397,21 +395,41 @@ int syscall_vfs_open_resolved(char *path, int flags, int mode) {
     }
 
     locked = task_fd_lock(current_task);
-    fd = task_fd_alloc_from(0);
+    fd = task_fd_reserve(current_task);
+    task_fd_unlock(locked);
     if (fd < 0) {
-        task_fd_unlock(locked);
         vfs_release(node);
-        return fd;
+        return -EMFILE;
     }
 
-    vfs_open(node, node->ops && node->ops->truncate ? flags & ~VFS_O_TRUNC : flags);
+    if ((flags & VFS_O_TRUNC) && node->ops && node->ops->truncate) {
+        ret = vfs_truncate(node, 0);
+        if (ret != 0) {
+            vfs_release(node);
+            goto discard_fd;
+        }
+        flags &= ~VFS_O_TRUNC;
+    }
+    vfs_open(node, flags);
+    offset = 0;
+    if (evdev_is_node(node)) {
+        ret = evdev_open_cursor(node, &offset);
+        if (ret != 0) {
+            vfs_close(node);
+            goto discard_fd;
+        }
+    }
 
-    current_task->fds[fd].type = FD_TYPE_FILE;
-    current_task->fds[fd].node = node;
-    current_task->fds[fd].offset = (flags & VFS_O_APPEND) ? node->length : 0;
-    current_task->fds[fd].flags = (uint64_t)flags;
+    locked = task_fd_lock(current_task);
+    task_fd_install_file(current_task, fd, node, (uint64_t)flags, offset);
     task_fd_unlock(locked);
     return fd;
+
+discard_fd:
+    locked = task_fd_lock(current_task);
+    task_fd_free(current_task, fd);
+    task_fd_unlock(locked);
+    return ret < 0 ? ret : -EIO;
 }
 
 static int sys_vfs_open(uint64_t path_ptr, uint64_t flags_arg,

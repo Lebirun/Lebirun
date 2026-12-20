@@ -649,6 +649,8 @@ ssize_t pty_master_write(int fd, const void *buf, size_t count) {
     int signal_number;
     int sig;
     pid_t signal_pgrp;
+    uint8_t previous;
+    int word;
 
     signal_number = 0;
     signal_pgrp = 0;
@@ -717,6 +719,21 @@ ssize_t pty_master_write(int fd, const void *buf, size_t count) {
             (pty_cc_matches(pty, VERASE, c) ||
              (c == '\b' && pty->termios.c_cc[VERASE] == 127))) {
             pty_erase_input(pty);
+            continue;
+        }
+        if ((pty->termios.c_lflag & (ICANON | IEXTEN)) == (ICANON | IEXTEN) &&
+            pty_cc_matches(pty, VWERASE, c)) {
+            word = 0;
+            while (pty->master_tail != pty->master_head) {
+                previous = pty->master_buf[(pty->master_tail - 1) %
+                                           pty->master_capacity];
+                if (previous == ' ' || previous == '\t') {
+                    if (word) break;
+                } else {
+                    word = 1;
+                }
+                if (!pty_erase_input(pty)) break;
+            }
             continue;
         }
         if ((pty->termios.c_lflag & ICANON) &&

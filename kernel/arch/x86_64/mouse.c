@@ -1,5 +1,6 @@
 #include <lebirun/io.h>
 #include <lebirun/mouse.h>
+#include <lebirun/evdev.h>
 #include <lebirun/idt.h>
 #include <lebirun/task.h>
 #include <lebirun/mem_map.h>
@@ -20,6 +21,7 @@ static uint8_t *ring_buffer;
 static volatile uint32_t ring_head = 0;
 static volatile uint32_t ring_tail = 0;
 static uint32_t ring_capacity;
+static unsigned int mouse_readers;
 static spinlock_t mouse_lock = {0};
 int (*mouse_usb_recent)(void);
 
@@ -111,10 +113,12 @@ static void ring_put(uint8_t byte) {
 void mouse_inject_packet(uint8_t buttons, int8_t dx, int8_t dy, int8_t z,
                          int has_z) {
     uint64_t flags;
+    int queued;
 
     flags = mouse_irqsave();
     spin_lock(&mouse_lock);
-    if (ring_buffer && mouse_reserve_ring(mouse_packet_size)) {
+    queued = mouse_readers && mouse_reserve_ring(mouse_packet_size);
+    if (queued) {
         ring_put(buttons);
         ring_put((uint8_t)dx);
         ring_put((uint8_t)dy);
@@ -124,13 +128,15 @@ void mouse_inject_packet(uint8_t buttons, int8_t dx, int8_t dy, int8_t z,
     spin_unlock(&mouse_lock);
     mouse_irqrestore(flags);
 
-    descriptor_ready_notify_irq();
+    if (queued) descriptor_ready_notify_irq();
 }
 
 void mouse_handler(registers_t *regs) {
     uint8_t status;
     uint8_t data;
     int complete;
+    uint8_t buttons;
+    int8_t wheel;
 
     (void)regs;
 
@@ -171,9 +177,39 @@ void mouse_handler(registers_t *regs) {
     }
 
     if (!complete) return;
-    mouse_inject_packet((uint8_t)(mouse_bytes[0] & 0x07), mouse_bytes[1],
-                        mouse_bytes[2], mouse_bytes[3],
-                        mouse_packet_size == 4);
+    buttons = (uint8_t)(mouse_bytes[0] & 0x07);
+    wheel = mouse_packet_size == 4 ? mouse_bytes[3] & 0x0F : 0;
+    if (wheel & 0x08) wheel -= 16;
+    mouse_inject_packet(buttons, mouse_bytes[1], mouse_bytes[2],
+                        mouse_bytes[3], mouse_packet_size == 4);
+    evdev_mouse_packet(buttons, mouse_bytes[1], mouse_bytes[2], wheel);
+}
+
+void mouse_open(void) {
+    uint64_t flags;
+
+    flags = mouse_irqsave();
+    spin_lock(&mouse_lock);
+    mouse_readers++;
+    spin_unlock(&mouse_lock);
+    mouse_irqrestore(flags);
+}
+
+void mouse_close(void) {
+    uint64_t flags;
+    uint8_t *released;
+
+    released = NULL;
+    flags = mouse_irqsave();
+    spin_lock(&mouse_lock);
+    if (mouse_readers && --mouse_readers == 0) {
+        released = ring_buffer;
+        ring_buffer = NULL;
+        ring_head = ring_tail = ring_capacity = 0;
+    }
+    spin_unlock(&mouse_lock);
+    mouse_irqrestore(flags);
+    kfree(released);
 }
 
 int mouse_has_data(void) {
@@ -182,7 +218,6 @@ int mouse_has_data(void) {
 
     flags = mouse_irqsave();
     spin_lock(&mouse_lock);
-    mouse_reserve_ring(0);
     result = ring_head != ring_tail;
     spin_unlock(&mouse_lock);
     mouse_irqrestore(flags);
@@ -196,11 +231,6 @@ int mouse_read(uint8_t *buf, uint32_t count) {
     i = 0;
     flags = mouse_irqsave();
     spin_lock(&mouse_lock);
-    if (!mouse_reserve_ring(0)) {
-        spin_unlock(&mouse_lock);
-        mouse_irqrestore(flags);
-        return 0;
-    }
     while (i < count && ring_head != ring_tail) {
         buf[i] = ring_buffer[ring_tail];
         ring_tail = (ring_tail + 1) % ring_capacity;

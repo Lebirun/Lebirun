@@ -664,6 +664,8 @@ static uint64_t ext4_vfs_write(vfs_node_t *node, uint64_t offset, uint64_t size,
         ic = ext4_get_inode(priv->fs, priv->ino);
         if (ic) {
             node->length = ext4_inode_get_size(&ic->inode);
+            node->mtime = EXT4_INODE_GET_TIME(priv->fs, &ic->inode, i_mtime);
+            node->ctime = EXT4_INODE_GET_TIME(priv->fs, &ic->inode, i_ctime);
             ext4_release_inode(ic);
         }
     }
@@ -707,6 +709,8 @@ uint64_t ext4_transfer_write(vfs_node_t *node, uint64_t offset,
         ic = ext4_get_inode(priv->fs, priv->ino);
         if (ic) {
             node->length = ext4_inode_get_size(&ic->inode);
+            node->mtime = EXT4_INODE_GET_TIME(priv->fs, &ic->inode, i_mtime);
+            node->ctime = EXT4_INODE_GET_TIME(priv->fs, &ic->inode, i_ctime);
             ext4_release_inode(ic);
         }
     }
@@ -1087,6 +1091,7 @@ static int ext4_vfs_seek_sparse(vfs_node_t *node, uint64_t *offset, int whence) 
 
 static int ext4_vfs_truncate(vfs_node_t *node, uint64_t length) {
     ext4_vfs_private_t *priv;
+    ext4_inode_cache_t *ic;
     int ret;
 
     if (!node || !node->private_data) return -1;
@@ -1097,6 +1102,12 @@ static int ext4_vfs_truncate(vfs_node_t *node, uint64_t length) {
     ret = ext4_file_truncate(priv->fs, priv->ino, length);
     if (ret == 0) {
         node->length = length;
+        ic = ext4_get_inode(priv->fs, priv->ino);
+        if (ic) {
+            node->mtime = EXT4_INODE_GET_TIME(priv->fs, &ic->inode, i_mtime);
+            node->ctime = EXT4_INODE_GET_TIME(priv->fs, &ic->inode, i_ctime);
+            ext4_release_inode(ic);
+        }
     }
     mutex_unlock(&priv->fs->lock);
     return ret;

@@ -2,6 +2,7 @@
 #include <lebirun/drivers/net/netif.h>
 #include <lebirun/drivers/net/ethernet.h>
 #include <lebirun/drivers/net/arp.h>
+#include <errno.h>
 #include <lebirun/drivers/net/icmp.h>
 #include <lebirun/drivers/net/udp.h>
 #include <lebirun/drivers/net/tcp.h>
@@ -75,8 +76,9 @@ int ipv4_is_local(netif_t *netif, ipv4_addr_t ip) {
     return (local & mask) == (target & mask);
 }
 
-int ipv4_send_frame(netif_t *netif, ipv4_addr_t dest, uint8_t protocol,
-                    uint8_t *frame, uint64_t len, uint8_t ttl) {
+static int ipv4_send_frame_mode(netif_t *netif, ipv4_addr_t dest,
+                                uint8_t protocol, uint8_t *frame, uint64_t len,
+                                uint8_t ttl, int nonblocking) {
     uint64_t total_len;
     uint8_t *packet;
     ipv4_header_t *ip;
@@ -142,7 +144,12 @@ int ipv4_send_frame(netif_t *netif, ipv4_addr_t dest, uint8_t protocol,
             next_hop = netif->gateway;
         }
 
-        if (arp_resolve(netif, next_hop, &dest_mac) < 0) {
+        if (nonblocking) {
+            if (arp_lookup(next_hop, &dest_mac) < 0) {
+                arp_request(netif, next_hop);
+                return -EAGAIN;
+            }
+        } else if (arp_resolve(netif, next_hop, &dest_mac) < 0) {
             if (ipv4_eq(next_hop, dest) && !ipv4_eq(netif->gateway, IPV4_ZERO)) {
                 next_hop = netif->gateway;
                 if (arp_resolve(netif, next_hop, &dest_mac) < 0) {
@@ -156,6 +163,16 @@ int ipv4_send_frame(netif_t *netif, ipv4_addr_t dest, uint8_t protocol,
 
     return eth_send_frame(netif, dest_mac, ETH_TYPE_IPV4, frame,
                           total_len + ETH_HEADER_LEN);
+}
+
+int ipv4_send_frame(netif_t *netif, ipv4_addr_t dest, uint8_t protocol,
+                    uint8_t *frame, uint64_t len, uint8_t ttl) {
+    return ipv4_send_frame_mode(netif, dest, protocol, frame, len, ttl, 0);
+}
+
+int ipv4_try_send_frame(netif_t *netif, ipv4_addr_t dest, uint8_t protocol,
+                        uint8_t *frame, uint64_t len, uint8_t ttl) {
+    return ipv4_send_frame_mode(netif, dest, protocol, frame, len, ttl, 1);
 }
 
 int ipv4_send(netif_t *netif, ipv4_addr_t dest, uint8_t protocol,

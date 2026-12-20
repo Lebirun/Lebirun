@@ -1,6 +1,5 @@
 #include <lebirun/evdev.h>
 #include <lebirun/keyboard.h>
-#include <lebirun/mouse.h>
 #include <lebirun/pit.h>
 #include <lebirun/timekeeping.h>
 #include <lebirun/mem_map.h>
@@ -11,6 +10,7 @@
 #include <lebirun/mutex.h>
 #include <stdio.h>
 #include <string.h>
+#include <errno.h>
 
 static struct evdev_device evdev_kbd;
 static struct evdev_device evdev_mouse;
@@ -63,14 +63,12 @@ static dirent_t evdev_dirent;
 
 static uint8_t prev_mouse_buttons = 0;
 
-static void evdev_process_mouse(void);
 static uint16_t evdev_extended_key(uint8_t scancode);
 static void set_bit(uint8_t *bits, int bit);
 static void clear_bit(uint8_t *bits, int bit);
 
 static int evdev_grab_allowed(struct evdev_device *dev) {
     task_t *owner;
-
     pid_t pid;
 
     pid = __atomic_load_n(&dev->grab_pid, __ATOMIC_ACQUIRE);
@@ -116,144 +114,91 @@ static const uint16_t scancode_to_evdev[128] = {
     KEY_RESERVED,  KEY_RESERVED,  KEY_RESERVED,  KEY_RESERVED
 };
 
-static void evdev_ensure_ring(struct evdev_device *dev) {
+int evdev_open_cursor(vfs_node_t *node, uint64_t *cursor) {
+    struct evdev_device *dev;
     struct input_event *ring;
     uint32_t capacity;
     uint64_t flags;
+    int result;
 
-    if (!dev) return;
-    if (dev->touchpad) {
-        flags = evdev_touch_lock_irqsave();
-        capacity = dev->ring ? 0 : dev->touchpad->capacity;
-        evdev_touch_unlock_irqrestore(flags);
-        if (!capacity) return;
-        ring = kmalloc((size_t)capacity * sizeof(*ring));
-        if (!ring) return;
-        flags = evdev_touch_lock_irqsave();
-        if (!dev->ring && __atomic_load_n(&dev->touchpad->node.ref_count,
-                                         __ATOMIC_ACQUIRE) > 1) {
-            dev->ring = ring;
-            dev->ring_capacity = capacity;
-            dev->head = 0;
-            dev->tail = 0;
-            ring = NULL;
-        }
-        evdev_touch_unlock_irqrestore(flags);
-        kfree(ring);
-        return;
-    }
-    if (dev->ring && dev->ring_capacity > 0) return;
-    ring = kmalloc(EVDEV_BUF_INIT_EVENTS * sizeof(*ring));
-    if (!ring) return;
-    dev->ring = ring;
-    dev->ring_capacity = EVDEV_BUF_INIT_EVENTS;
-    dev->head = 0;
-    dev->tail = 0;
-}
-
-static void evdev_ring_put(struct evdev_device *dev, const struct input_event *ev) {
-    uint32_t next;
-    uint32_t old_capacity;
-    uint32_t new_capacity;
-    uint32_t count;
-    struct input_event *new_ring;
-    struct input_event dropped;
-
-    if (!dev->ring || dev->ring_capacity == 0)
-        return;
-    next = (dev->head + 1) & (dev->ring_capacity - 1);
-    if (next == dev->tail && dev->touchpad) {
-        dropped = *ev;
-        dropped.type = EV_SYN;
-        dropped.code = SYN_DROPPED;
-        dropped.value = 0;
-        dev->tail = dev->head;
-        dev->ring[dev->head] = dropped;
-        dev->head = next;
-        next = (next + 1) & (dev->ring_capacity - 1);
-    }
-    if (next == dev->tail) {
-        old_capacity = dev->ring_capacity;
-        if (old_capacity > UINT32_MAX / 2 ||
-            (uint64_t)old_capacity * 2 >
-                SIZE_MAX / sizeof(struct input_event)) return;
-        new_capacity = old_capacity * 2;
-        new_ring = (struct input_event *)kmalloc(new_capacity * sizeof(struct input_event));
-        if (!new_ring)
-            return;
-        count = 0;
-        while (dev->tail != dev->head && count < old_capacity - 1) {
-            new_ring[count] = dev->ring[dev->tail];
-            dev->tail = (dev->tail + 1) & (old_capacity - 1);
-            count++;
-        }
-        kfree(dev->ring);
-        dev->ring = new_ring;
-        dev->ring_capacity = new_capacity;
-        dev->tail = 0;
-        dev->head = count;
-        next = (dev->head + 1) & (dev->ring_capacity - 1);
-        if (next == dev->tail)
-            return;
-    }
-    __atomic_add_fetch(&dev->sequence, 1, __ATOMIC_RELEASE);
-    dev->ring[dev->head] = *ev;
-    dev->head = next;
-}
-
-static int evdev_ring_get(struct evdev_device *dev, struct input_event *ev) {
-    if (!dev->ring || dev->ring_capacity == 0)
-        return 0;
-    if (dev->head == dev->tail)
-        return 0;
-    *ev = dev->ring[dev->tail];
-    dev->tail = (dev->tail + 1) & (dev->ring_capacity - 1);
-    return 1;
-}
-
-int evdev_has_data(struct evdev_device *dev) {
-    uint64_t flags;
-    int ready;
-
-    if (!dev->touchpad) return dev->head != dev->tail;
+    dev = node->private_data;
     flags = evdev_touch_lock_irqsave();
-    ready = dev->head != dev->tail;
+    if (dev->ring) {
+        *cursor = dev->sequence;
+        evdev_touch_unlock_irqrestore(flags);
+        return 0;
+    }
     evdev_touch_unlock_irqrestore(flags);
-    return ready;
+
+    capacity = dev->touchpad ? dev->touchpad->capacity : EVDEV_BUF_INIT_EVENTS;
+    ring = kmalloc((size_t)capacity * sizeof(*ring));
+    flags = evdev_touch_lock_irqsave();
+    if (!dev->ring && ring) {
+        dev->ring = ring;
+        dev->ring_capacity = capacity;
+        ring = NULL;
+    }
+    *cursor = dev->sequence;
+    result = dev->ring ? 0 : -ENOMEM;
+    evdev_touch_unlock_irqrestore(flags);
+    kfree(ring);
+    return result;
 }
 
 uint64_t evdev_node_sequence(vfs_node_t *node) {
     struct evdev_device *dev;
 
-    if (!node) return 0;
     dev = node->private_data;
-    return dev ? __atomic_load_n(&dev->sequence, __ATOMIC_ACQUIRE) : 0;
+    return __atomic_load_n(&dev->sequence, __ATOMIC_ACQUIRE);
 }
 
-int evdev_node_has_data(vfs_node_t *node) {
+int evdev_fd_has_data(task_fd_t *entry) {
+    vfs_node_t *node;
     struct evdev_device *dev;
+    uint64_t flags;
+    int ready;
 
-    if (!node) return 0;
-    dev = (struct evdev_device *)node->private_data;
-    if (!dev) return 0;
+    node = entry->node;
+    dev = node->private_data;
     if (!evdev_grab_allowed(dev)) return 0;
-    evdev_ensure_ring(dev);
-    if (dev == &evdev_mouse) evdev_process_mouse();
-    return evdev_has_data(dev);
+    flags = evdev_touch_lock_irqsave();
+    ready = task_fd_position_get(entry) != dev->sequence;
+    evdev_touch_unlock_irqrestore(flags);
+    return ready;
+}
+
+static void evdev_queue_event(struct evdev_device *dev, uint16_t type,
+                              uint16_t code, int32_t value, uint64_t now) {
+    struct input_event *event;
+
+    if (type == EV_ABS && code <= ABS_Y)
+        dev->abs_info[code].value = value;
+    if (type == EV_KEY && code < KEY_MAX) {
+        if (value) set_bit(dev->key_state, code);
+        else clear_bit(dev->key_state, code);
+    }
+    if (!dev->ring) return;
+    event = &dev->ring[dev->sequence % dev->ring_capacity];
+    event->tv_sec = now / 1000000000ULL;
+    event->tv_usec = (now % 1000000000ULL) / 1000;
+    event->type = type;
+    event->code = code;
+    event->value = value;
+    __atomic_add_fetch(&dev->sequence, 1, __ATOMIC_RELEASE);
 }
 
 void evdev_push_event(struct evdev_device *dev, uint16_t type, uint16_t code, int32_t value) {
-    struct input_event ev;
+    uint64_t flags;
     uint64_t now;
+
     now = dev->touchpad ? dev->touchpad->frame_time : timekeeping_monotonic_ns();
-    ev.tv_sec = now / 1000000000ULL;
-    ev.tv_usec = (now % 1000000000ULL) / 1000;
-    ev.type = type;
-    ev.code = code;
-    ev.value = value;
-    if (type == EV_ABS && code <= ABS_Y)
-        dev->abs_info[code].value = value;
-    evdev_ring_put(dev, &ev);
+    if (dev->touchpad) {
+        evdev_queue_event(dev, type, code, value, now);
+        return;
+    }
+    flags = evdev_touch_lock_irqsave();
+    evdev_queue_event(dev, type, code, value, now);
+    evdev_touch_unlock_irqrestore(flags);
 }
 
 void evdev_mouse_set_abs(int32_t max) {
@@ -368,122 +313,102 @@ int evdev_touchpad_frame(struct evdev_device *dev,
 
 static void evdev_kbd_observer(struct keyboard_event event) {
     uint16_t keycode;
-    int refs;
-
-    if (event.scancode >= 128)
-        return;
-    if (event.is_extended)
-        keycode = evdev_extended_key(event.scancode);
-    else
-        keycode = scancode_to_evdev[event.scancode];
-    if (keycode == KEY_RESERVED)
-        return;
-    if (event.is_release)
-        clear_bit(evdev_kbd.key_state, keycode);
-    else
-        set_bit(evdev_kbd.key_state, keycode);
-    refs = __atomic_load_n(&evdev_event0.ref_count, __ATOMIC_ACQUIRE);
-    if (refs <= 1)
-        return;
-    evdev_push_event(&evdev_kbd, EV_KEY, keycode, event.is_release ? 0 : 1);
-    evdev_push_sync(&evdev_kbd);
-}
-
-static void evdev_process_mouse(void) {
-    uint8_t pkt[4];
-    uint32_t packet_size;
-    int nread;
-    uint8_t buttons;
-    int8_t dx;
-    int8_t dy;
-    int8_t wheel;
-
-    packet_size = mouse_get_packet_size();
-    while (mouse_has_data()) {
-        nread = mouse_read(pkt, packet_size);
-        if (nread < (int)packet_size)
-            break;
-        buttons = pkt[0];
-        dx = (int8_t)pkt[1];
-        dy = (int8_t)pkt[2];
-
-        if (dx != 0)
-            evdev_push_event(&evdev_mouse, EV_REL, REL_X, (int32_t)dx);
-        if (dy != 0)
-            evdev_push_event(&evdev_mouse, EV_REL, REL_Y, (int32_t)(-dy));
-        if (packet_size == 4) {
-            wheel = (int8_t)(pkt[3] & 0x0F);
-            if (wheel & 0x08) wheel = (int8_t)(wheel | 0xF0);
-            if (wheel != 0)
-                evdev_push_event(&evdev_mouse, EV_REL, REL_WHEEL,
-                                 (int32_t)(-wheel));
-        }
-
-        if ((buttons & 0x01) != (prev_mouse_buttons & 0x01))
-            evdev_push_event(&evdev_mouse, EV_KEY, BTN_LEFT, (buttons & 0x01) ? 1 : 0);
-        if ((buttons & 0x02) != (prev_mouse_buttons & 0x02))
-            evdev_push_event(&evdev_mouse, EV_KEY, BTN_RIGHT, (buttons & 0x02) ? 1 : 0);
-        if ((buttons & 0x04) != (prev_mouse_buttons & 0x04))
-            evdev_push_event(&evdev_mouse, EV_KEY, BTN_MIDDLE, (buttons & 0x04) ? 1 : 0);
-
-        prev_mouse_buttons = buttons;
-        evdev_push_sync(&evdev_mouse);
-    }
-}
-
-uint64_t evdev_read_nonblocking(vfs_node_t *node, uint64_t size, uint8_t *buffer) {
-    struct evdev_device *dev;
-    struct input_event ev;
-    uint64_t written;
-    uint64_t ev_size;
     uint64_t flags;
+    uint64_t now;
+    int queued;
 
-    if (!node || !buffer) return 0;
-    dev = (struct evdev_device *)node->private_data;
-    if (!dev) return 0;
-    if (!evdev_grab_allowed(dev)) return 0;
-    evdev_ensure_ring(dev);
-    if (dev == &evdev_mouse) evdev_process_mouse();
-    ev_size = sizeof(struct input_event);
-    written = 0;
-    flags = dev->touchpad ? evdev_touch_lock_irqsave() : 0;
-    while (written + ev_size <= size) {
-        if (!evdev_ring_get(dev, &ev)) break;
-        memcpy(buffer + written, &ev, ev_size);
-        written += ev_size;
-    }
-    if (dev->touchpad) evdev_touch_unlock_irqrestore(flags);
-    return written;
+    if (event.scancode >= 128) return;
+    keycode = event.is_extended ? evdev_extended_key(event.scancode) :
+              scancode_to_evdev[event.scancode];
+    if (keycode == KEY_RESERVED) return;
+    now = timekeeping_monotonic_ns();
+    flags = evdev_touch_lock_irqsave();
+    queued = evdev_kbd.ring != NULL;
+    evdev_queue_event(&evdev_kbd, EV_KEY, keycode, event.is_release ? 0 : 1, now);
+    evdev_queue_event(&evdev_kbd, EV_SYN, SYN_REPORT, 0, now);
+    evdev_touch_unlock_irqrestore(flags);
+    if (queued) descriptor_ready_notify_irq();
 }
 
-uint64_t evdev_read(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buffer) {
+void evdev_mouse_packet(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel) {
+    uint8_t changed;
+    uint64_t flags;
+    uint64_t now;
+    int queued;
+
+    now = timekeeping_monotonic_ns();
+    flags = evdev_touch_lock_irqsave();
+    queued = evdev_mouse.ring != NULL;
+    changed = buttons ^ prev_mouse_buttons;
+    if (dx) evdev_queue_event(&evdev_mouse, EV_REL, REL_X, dx, now);
+    if (dy) evdev_queue_event(&evdev_mouse, EV_REL, REL_Y, -(int)dy, now);
+    if (wheel) evdev_queue_event(&evdev_mouse, EV_REL, REL_WHEEL, -(int)wheel, now);
+    if (changed & 1)
+        evdev_queue_event(&evdev_mouse, EV_KEY, BTN_LEFT, (buttons & 1) != 0, now);
+    if (changed & 2)
+        evdev_queue_event(&evdev_mouse, EV_KEY, BTN_RIGHT, (buttons & 2) != 0, now);
+    if (changed & 4)
+        evdev_queue_event(&evdev_mouse, EV_KEY, BTN_MIDDLE, (buttons & 4) != 0, now);
+    prev_mouse_buttons = buttons;
+    if (dx || dy || wheel || changed)
+        evdev_queue_event(&evdev_mouse, EV_SYN, SYN_REPORT, 0, now);
+    evdev_touch_unlock_irqrestore(flags);
+    if (queued && (dx || dy || wheel || changed)) descriptor_ready_notify_irq();
+}
+
+int evdev_read(int fd, uint64_t identity, uint8_t *buffer, size_t size,
+               int nonblocking) {
     struct evdev_device *dev;
-    uint64_t written;
+    vfs_node_t *node;
+    task_fd_t *entry;
+    struct input_event event;
+    size_t written;
+    uint64_t cursor;
+    uint64_t flags;
     uint64_t generation;
+    int locked;
 
-    (void)offset;
-    dev = (struct evdev_device *)node->private_data;
-    if (!dev)
-        return 0;
-    if (!evdev_grab_allowed(dev)) return 0;
-
-    evdev_ensure_ring(dev);
-    if (dev == &evdev_mouse)
-        evdev_process_mouse();
-
-    while (!evdev_has_data(dev)) {
+    if (size < sizeof(event)) return -EINVAL;
+    for (;;) {
         generation = descriptor_ready_generation();
-        if (dev == &evdev_mouse)
-            evdev_process_mouse();
-        if (evdev_has_data(dev))
-            break;
-        descriptor_ready_wait(generation, UINT64_MAX);
-        if (dev == &evdev_mouse)
-            evdev_process_mouse();
+        locked = task_fd_lock(current_task);
+        entry = task_fd_get(current_task, fd);
+        if (!entry || entry->identity != identity) {
+            task_fd_unlock(locked);
+            return -EBADF;
+        }
+        node = entry->node;
+        dev = node->private_data;
+        written = 0;
+        if (evdev_grab_allowed(dev)) {
+            flags = evdev_touch_lock_irqsave();
+            cursor = task_fd_position_get(entry);
+            if (dev->ring && dev->sequence - cursor > dev->ring_capacity) {
+                cursor = dev->sequence - dev->ring_capacity;
+                event = dev->ring[cursor % dev->ring_capacity];
+                event.type = EV_SYN;
+                event.code = SYN_DROPPED;
+                event.value = 0;
+                memcpy(buffer, &event, sizeof(event));
+                written += sizeof(event);
+            }
+            while (dev->ring && cursor != dev->sequence &&
+                   size - written >= sizeof(event)) {
+                memcpy(buffer + written, &dev->ring[cursor % dev->ring_capacity],
+                       sizeof(event));
+                written += sizeof(event);
+                cursor++;
+            }
+            if (written) task_fd_position_set(entry, cursor);
+            evdev_touch_unlock_irqrestore(flags);
+        }
+        nonblocking = nonblocking || (task_fd_status_flags(entry) & VFS_O_NONBLOCK);
+        task_fd_unlock(locked);
+        if (written) return (int)written;
+        if (nonblocking) return -EAGAIN;
+        if (task_has_pending_signals()) return -EINTR;
+        descriptor_ready_wait_owned_keys(generation, UINT64_MAX, NULL, 0);
     }
-
-    written = evdev_read_nonblocking(node, size, buffer);
-    return written;
 }
 
 uint64_t evdev_write(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buffer) {
@@ -597,6 +522,7 @@ int evdev_ioctl(vfs_node_t *node, unsigned long request, void *arg) {
         } else {
             if (!evdev_grab_allowed(dev)) return -1;
             __atomic_store_n(&dev->grab_pid, 0, __ATOMIC_RELEASE);
+            descriptor_ready_notify();
         }
         return 0;
     }
@@ -622,14 +548,10 @@ int evdev_ioctl(vfs_node_t *node, unsigned long request, void *arg) {
         src = dev->prop_bits;
         copylen = sizeof(dev->prop_bits);
     } else if ((request & 0xE000FFFF) == EVIOCGKEY_BASE) {
-        if (touchpad) {
-            flags = evdev_touch_lock_irqsave();
-            memcpy(keys, dev->key_state, sizeof(keys));
-            evdev_touch_unlock_irqrestore(flags);
-            src = keys;
-        } else {
-            src = dev->key_state;
-        }
+        flags = evdev_touch_lock_irqsave();
+        memcpy(keys, dev->key_state, sizeof(keys));
+        evdev_touch_unlock_irqrestore(flags);
+        src = keys;
         copylen = sizeof(keys);
     } else if ((request & 0xFF) >= 0x20 && (request & 0xFF) <= 0x3F) {
         switch ((request & 0xFF) - 0x20) {
@@ -722,38 +644,30 @@ static vfs_node_t *evdev_input_finddir(vfs_node_t *node, const char *name) {
     return NULL;
 }
 
-static void evdev_device_open(vfs_node_t *node, uint64_t flags) {
-    struct evdev_device *dev;
-    int refs;
-
-    (void)flags;
-    dev = node->private_data;
-    evdev_ensure_ring(dev);
-    refs = __atomic_load_n(&node->ref_count, __ATOMIC_ACQUIRE);
-    if (!dev->touchpad && refs == 2)
-        dev->head = dev->tail;
-}
-
 static void evdev_device_close(vfs_node_t *node) {
     struct evdev_device *dev;
     struct input_event *ring;
     uint64_t flags;
+    int released;
+    pid_t owner;
 
     dev = node->private_data;
-    if (current_task && evdev_grab_allowed(dev))
-        __atomic_store_n(&dev->grab_pid, 0, __ATOMIC_RELEASE);
-    if (!dev->touchpad) return;
     ring = NULL;
+    released = 0;
+    owner = __atomic_load_n(&dev->grab_pid, __ATOMIC_ACQUIRE);
+    if (owner && current_task && evdev_grab_allowed(dev))
+        released = __atomic_compare_exchange_n(&dev->grab_pid, &owner, 0, 0,
+                                               __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     flags = evdev_touch_lock_irqsave();
     if (__atomic_load_n(&node->ref_count, __ATOMIC_ACQUIRE) == 1) {
         ring = dev->ring;
         dev->ring = NULL;
         dev->ring_capacity = 0;
-        dev->head = dev->tail = 0;
-        __atomic_store_n(&dev->grab_pid, 0, __ATOMIC_RELEASE);
+        released |= __atomic_exchange_n(&dev->grab_pid, 0, __ATOMIC_ACQ_REL) != 0;
     }
     evdev_touch_unlock_irqrestore(flags);
     kfree(ring);
+    if (released) descriptor_ready_notify();
 }
 
 static int evdev_event_node_init(vfs_node_t *node, const char *name,
@@ -761,10 +675,8 @@ static int evdev_event_node_init(vfs_node_t *node, const char *name,
     node->flags = VFS_CHARDEVICE;
     if (vfs_node_set_name(node, name) < 0) return -1;
     node->mask = 0660;
-    node->read = evdev_read;
     node->write = evdev_write;
     node->ioctl = evdev_ioctl;
-    node->open = evdev_device_open;
     node->close = evdev_device_close;
     node->parent = &evdev_input_dir;
     node->ref_count = 1;
@@ -843,7 +755,7 @@ vfs_node_t *evdev_get_event_node(int index) {
 }
 
 int evdev_is_node(const vfs_node_t *node) {
-    return node && node->read == evdev_read;
+    return node && node->ioctl == evdev_ioctl;
 }
 
 struct evdev_device *evdev_get_kbd(void) {
@@ -857,19 +769,21 @@ struct evdev_device *evdev_get_mouse(void) {
 void evdev_release_grabs(pid_t pid) {
     struct evdev_touchpad *touchpad;
     pid_t owner;
+    int released;
 
     owner = pid;
-    __atomic_compare_exchange_n(&evdev_kbd.grab_pid, &owner, 0, 0,
+    released = __atomic_compare_exchange_n(&evdev_kbd.grab_pid, &owner, 0, 0,
                                 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     owner = pid;
-    __atomic_compare_exchange_n(&evdev_mouse.grab_pid, &owner, 0, 0,
+    released |= __atomic_compare_exchange_n(&evdev_mouse.grab_pid, &owner, 0, 0,
                                 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     touchpad = __atomic_load_n(&evdev_touchpads, __ATOMIC_ACQUIRE);
     for (; touchpad; touchpad = touchpad->next) {
         owner = pid;
-        __atomic_compare_exchange_n(&touchpad->dev.grab_pid, &owner, 0, 0,
+        released |= __atomic_compare_exchange_n(&touchpad->dev.grab_pid, &owner, 0, 0,
                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     }
+    if (released) descriptor_ready_notify();
 }
 
 void KERNEL_INIT evdev_init(void) {

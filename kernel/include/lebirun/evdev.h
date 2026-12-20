@@ -183,7 +183,7 @@ struct input_absinfo {
     int32_t resolution;
 };
 
-#define EVDEV_BUF_INIT_EVENTS 8
+#define EVDEV_BUF_INIT_EVENTS 64
 
 struct evdev_touchpad;
 
@@ -198,8 +198,6 @@ struct evdev_device {
     struct input_event *ring;
     uint32_t ring_capacity;
     uint64_t sequence;
-    volatile uint32_t head;
-    volatile uint32_t tail;
     struct input_id id;
     char name[64];
     uint8_t ev_bits[4];
@@ -216,14 +214,15 @@ struct evdev_device {
 void evdev_init(void);
 void evdev_push_event(struct evdev_device *dev, uint16_t type, uint16_t code, int32_t value);
 void evdev_push_sync(struct evdev_device *dev);
-int evdev_has_data(struct evdev_device *dev);
-int evdev_node_has_data(vfs_node_t *node);
+int evdev_open_cursor(vfs_node_t *node, uint64_t *cursor);
+int evdev_fd_has_data(task_fd_t *entry);
 uint64_t evdev_node_sequence(vfs_node_t *node);
 void evdev_release_grabs(pid_t pid);
 
 struct evdev_device *evdev_get_kbd(void);
 struct evdev_device *evdev_get_mouse(void);
 void evdev_mouse_set_abs(int32_t max);
+void evdev_mouse_packet(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel);
 struct evdev_device *evdev_register_touchpad(const struct input_id *id,
     const struct input_absinfo *axes, uint32_t slots, int button);
 int evdev_touchpad_frame(struct evdev_device *dev,
@@ -233,8 +232,8 @@ vfs_node_t *evdev_get_input_dir(void);
 vfs_node_t *evdev_get_event_node(int index);
 int evdev_is_node(const vfs_node_t *node);
 
-uint64_t evdev_read(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buffer);
-uint64_t evdev_read_nonblocking(vfs_node_t *node, uint64_t size, uint8_t *buffer);
+int evdev_read(int fd, uint64_t identity, uint8_t *buffer, size_t size,
+               int nonblocking);
 uint64_t evdev_write(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buffer);
 int evdev_ioctl(vfs_node_t *node, unsigned long request, void *arg);
 

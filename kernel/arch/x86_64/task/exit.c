@@ -351,7 +351,7 @@ static void task_release_exit_resources(task_t *t) {
     }
     creds_release_task(t);
     task_free_cwd(t);
-    if (t->exit_code == 137) heap_reclaim_unused();
+    if (t->exit_code == (TASK_EXIT_SIGNAL | 9)) heap_reclaim_unused();
     t->resources_released = 1;
 }
 
@@ -551,7 +551,7 @@ void task_kill(task_t* task, uint64_t exit_code) {
     if (task->is_user &&
         (task_is_current_on_any_cpu(task) || task->syscall_frame ||
          task->running_cpu < -1)) {
-        if (exit_code == 137 ||
+        if (exit_code == (TASK_EXIT_SIGNAL | 9) ||
             !(__atomic_load_n(&task->exit_code, __ATOMIC_ACQUIRE) & TASK_EXIT_PENDING))
             __atomic_store_n(&task->exit_code, exit_code | TASK_EXIT_PENDING,
                              __ATOMIC_RELEASE);

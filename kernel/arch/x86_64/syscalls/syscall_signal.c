@@ -976,7 +976,7 @@ static int deliver_signal(task_t *target, int sig,
     }
 
     if (sig == SIGKILL) {
-        task_kill(target, 128 + SIGKILL);
+        task_kill(target, TASK_EXIT_SIGNAL | SIGKILL);
         return 0;
     }
 
@@ -1010,9 +1010,9 @@ static int deliver_signal(task_t *target, int sig,
                 return 0;
             default:
                 if (target != current_task) {
-                    task_kill(target, 128 + sig);
+                    task_kill(target, TASK_EXIT_SIGNAL | sig);
                 } else {
-                    task_exit_deferred(128 + sig);
+                    task_exit_deferred(TASK_EXIT_SIGNAL | sig);
                 }
                 return 0;
         }
@@ -1527,7 +1527,7 @@ void signal_deliver_pending(registers_t *regs) {
                     signal_notify_parent_job(current_task);
                     return;
                 default:
-                    exit_code = 128 + sig;
+                    exit_code = TASK_EXIT_SIGNAL | sig;
                     if (task_core_dump(regs, sig)) exit_code |= TASK_WAIT_CORE;
                     task_exit_deferred(exit_code);
                     return;
@@ -1569,7 +1569,7 @@ void signal_deliver_pending(registers_t *regs) {
                 task_fpu_signal_save(current_task),
                 task_fpu_frame_size(current_task)) < 0) ||
             signal_write_user(sp - 8, &restorer, sizeof(restorer)) < 0) {
-            task_exit_deferred(128 + sig);
+            task_exit_deferred(TASK_EXIT_SIGNAL | sig);
             return;
         }
         if (fpu_address) task_fpu_signal_reset(current_task);

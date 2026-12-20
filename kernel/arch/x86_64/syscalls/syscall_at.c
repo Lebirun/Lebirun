@@ -692,6 +692,7 @@ int vfs_stat_path(int dirfd, const char *pathname, struct kernel_stat *st,
     vfs_node_t *node;
     uint64_t perms;
     uint64_t mode;
+    int error;
 
     if (!st) return -EFAULT;
     if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH))
@@ -699,10 +700,9 @@ int vfs_stat_path(int dirfd, const char *pathname, struct kernel_stat *st,
     path = resolve_at_path_alloc(dirfd, pathname);
     if (!path) return -EFAULT;
 
-    node = flags & AT_SYMLINK_NOFOLLOW ? vfs_namei_nofollow(path) :
-           vfs_namei(path);
+    node = vfs_namei_error(path, !(flags & AT_SYMLINK_NOFOLLOW), &error);
     kfree(path);
-    if (!node) return -ENOENT;
+    if (!node) return error;
 
     memset(st, 0, sizeof(struct kernel_stat));
     

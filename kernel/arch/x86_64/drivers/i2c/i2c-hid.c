@@ -131,10 +131,7 @@ static void i2c_hid_emit(uint8_t b, int32_t dx, int32_t dy, int32_t w) {
     int32_t cx;
     int32_t cy;
     int32_t cw;
-    int has_z;
 
-    has_z = mouse_get_packet_size() == 4;
-    if (!has_z) w = 0;
     do {
         cx = clampi(dx, -127, 127);
         cy = clampi(dy, -127, 127);
@@ -142,7 +139,8 @@ static void i2c_hid_emit(uint8_t b, int32_t dx, int32_t dy, int32_t w) {
         dx -= cx;
         dy -= cy;
         w -= cw;
-        mouse_inject_packet(b, (int8_t)cx, (int8_t)-cy, (int8_t)cw, has_z);
+        mouse_inject_packet(b, (int8_t)cx, (int8_t)-cy, (int8_t)cw, 1);
+        evdev_mouse_packet(b, (int8_t)cx, (int8_t)-cy, (int8_t)cw);
     } while (dx || dy || w);
 }
 

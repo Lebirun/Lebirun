@@ -69,7 +69,7 @@ static int check_fd_readable(int fd) {
         if (node && strcmp(vfs_node_name(node), "mice") == 0)
             return mouse_has_data() ? 1 : 0;
         if (evdev_is_node(node))
-            return evdev_node_has_data(node);
+            return evdev_fd_has_data(&current_task->fds[fd]);
         return 1;
     }
     return 0;

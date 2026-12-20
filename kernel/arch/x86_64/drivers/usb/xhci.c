@@ -486,6 +486,7 @@ struct usb_dev {
     volatile uint8_t gone;
     volatile uint8_t hid_done;
     volatile uint8_t hid_code;
+    uint8_t hid_length;
     uint64_t outctx;
     uint64_t outctx_phys;
     uint8_t has_hid;
@@ -532,7 +533,7 @@ static void xhci_doorbell(uint64_t slot, uint32_t value) {
 }
 
 static int xhci_next_event(uint64_t *type, uint64_t *code,
-                           uint64_t *ptr, uint64_t *slot) {
+                           uint64_t *ptr, uint64_t *slot, uint32_t *residual) {
     uint32_t *ev;
     uint32_t dw3;
 
@@ -541,6 +542,7 @@ static int xhci_next_event(uint64_t *type, uint64_t *code,
     if (((dw3 & 0x1) != g_xhci.erdq_cycle)) return 0;
     *ptr = (uint64_t)ev[0] | ((uint64_t)ev[1] << 32);
     *code = (ev[2] >> 24) & 0xFF;
+    *residual = ev[2] & 0xFFFFFFu;
     *type = (dw3 >> 10) & 0x3F;
     *slot = (dw3 >> 24) & 0xFF;
     g_xhci.erdq++;
@@ -589,8 +591,9 @@ static void xhci_events(void) {
     uint64_t slot;
     xhci_ring_t *r;
     usb_dev_t *dev;
+    uint32_t residual;
 
-    while (xhci_next_event(&type, &code, &ptr, &slot)) {
+    while (xhci_next_event(&type, &code, &ptr, &slot, &residual)) {
         smp_tlb_flush_poll();
         if (type == 33) {
             if (g_xhci.cmd_busy && ptr == g_xhci.cmd_pend) {
@@ -622,6 +625,7 @@ static void xhci_events(void) {
             if (ptr != dev->ipend) continue;
             dev->ipend = 0;
             dev->hid_code = (uint8_t)code;
+            dev->hid_length = residual < dev->iep_mps ? dev->iep_mps - residual : 0;
             dev->hid_done = 1;
             break;
         }
@@ -1670,7 +1674,7 @@ static void xhci_hid_report(usb_dev_t *dev) {
                                      dev->abs_x_len, dev->abs_y_off,
                                      dev->abs_y_len, dev->abs_max);
         else
-            usb_hid_mouse_report((uint8_t *)dev->ibuf, dev->iep_mps);
+            usb_hid_mouse_report((uint8_t *)dev->ibuf, dev->hid_length);
     }
 #endif
 }
@@ -1773,7 +1777,7 @@ static void xhci_remove(usb_dev_t *dev) {
 #endif
 #if CONFIG_DRIVER_USB_HID_MOUSE
     if (dev->has_hid && dev->proto != 1 && !dev->has_abs)
-        usb_hid_mouse_report(zero, dev->iep_mps);
+        usb_hid_mouse_report(zero, sizeof(zero));
 #endif
     xhci_unlock_irq(flags);
 #if CONFIG_DRIVER_USB_STORAGE

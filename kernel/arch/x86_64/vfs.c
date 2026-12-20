@@ -1418,9 +1418,15 @@ static void vfs_normalize_path(char *path) {
     char *dst;
     char *comp_start;
     size_t comp_len;
+    size_t length;
+    int directory;
     
     if (!path || path[0] != '/') return;
 
+    length = strlen(path);
+    directory = path[length - 1] == '/' ||
+                (length > 1 && path[length - 1] == '.' &&
+                 path[length - 2] == '/');
     src = path;
     dst = path;
     *dst++ = '/';
@@ -1440,6 +1446,7 @@ static void vfs_normalize_path(char *path) {
         dst += comp_len;
     }
 
+    if (directory && dst > path + 1) *dst++ = '/';
     *dst = '\0';
 }
 
@@ -1532,7 +1539,7 @@ static vfs_node_t *vfs_namei_once_dynamic(char *resolved,
                                           int follow_final,
                                           int redirected_before,
                                           char **redirect,
-                                          int *did_redirect) {
+                                          int *did_redirect, int *error) {
     char *component;
     char *target;
     char *newpath;
@@ -1569,18 +1576,22 @@ static vfs_node_t *vfs_namei_once_dynamic(char *resolved,
         return vfs_root;
     }
 
+    node_is_transient = 0;
     mount = find_mount_for_path(resolved);
     if (mount && mount->root) {
         node = mount->root;
         remaining = resolved + mount->path_length;
-        if (*remaining == '/') remaining++;
+        if (*remaining == '/') {
+            if (VFS_GET_TYPE(node->flags) != VFS_DIRECTORY) goto not_directory;
+            remaining++;
+        }
     } else {
         node = vfs_root;
         remaining = resolved + 1;
     }
-    node_is_transient = 0;
     ns = vfs_task_ns();
     while (*remaining) {
+        if (VFS_GET_TYPE(node->flags) != VFS_DIRECTORY) goto not_directory;
         component = remaining;
         plen = component - resolved;
         if (plen > 1) plen--;
@@ -1661,22 +1672,33 @@ static vfs_node_t *vfs_namei_once_dynamic(char *resolved,
         if (node_is_transient) vfs_release(node);
         node = next;
         node_is_transient = (next->flags & VFS_DYNAMIC) != 0;
-        if (separator) remaining++;
+        if (separator) {
+            if (VFS_GET_TYPE(node->flags) != VFS_DIRECTORY) goto not_directory;
+            remaining++;
+        }
     }
 
     kfree(resolved);
     return node;
+
+not_directory:
+    if (error) *error = -ENOTDIR;
+    if (node_is_transient) vfs_release(node);
+    else vfs_lookup_hazard_clear(node);
+    kfree(resolved);
+    return NULL;
 }
 
 #define VFS_SYMLOOP_MAX 40
 
-static vfs_node_t *vfs_namei_internal(const char *path, int follow_final) {
+vfs_node_t *vfs_namei_error(const char *path, int follow_final, int *error) {
     char *redirect;
     char *current;
     vfs_node_t *result;
     int links;
     int did_redirect;
 
+    if (error) *error = -ENOENT;
     current = vfs_resolve_path(path);
     if (!current) return NULL;
     vfs_normalize_path(current);
@@ -1684,7 +1706,7 @@ static vfs_node_t *vfs_namei_internal(const char *path, int follow_final) {
     did_redirect = 0;
     for (;;) {
         result = vfs_namei_once_dynamic(current, follow_final, did_redirect,
-                                        &redirect, &did_redirect);
+                                        &redirect, &did_redirect, error);
         if (!did_redirect) return result;
         if (did_redirect == 1 && ++links > VFS_SYMLOOP_MAX) {
             kfree(redirect);
@@ -1695,10 +1717,7 @@ static vfs_node_t *vfs_namei_internal(const char *path, int follow_final) {
 }
 
 vfs_node_t *vfs_namei(const char *path) {
-    vfs_node_t *result;
-
-    result = vfs_namei_internal(path, 1);
-    return result;
+    return vfs_namei_error(path, 1, NULL);
 }
 
 void KERNEL_INIT vfs_block_squashfs_access(void) {
@@ -1707,7 +1726,7 @@ void KERNEL_INIT vfs_block_squashfs_access(void) {
 }
 
 vfs_node_t *vfs_namei_nofollow(const char *path) {
-    return vfs_namei_internal(path, 0);
+    return vfs_namei_error(path, 0, NULL);
 }
 
 vfs_node_t *vfs_lookup(const char *path) {

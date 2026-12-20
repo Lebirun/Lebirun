@@ -164,7 +164,7 @@ static void watchdog_callback(uint64_t ticks) {
                 wdt_log("WATCHDOG: killing stalled task PID=%d (%s)\n",
                         (int)current_task->pid,
                         current_task->name[0] ? current_task->name : "(none)");
-                task_kill(current_task, 137);
+                task_kill(current_task, TASK_EXIT_SIGNAL | 9);
             }
             watchdog_kick();
             printf("WATCHDOG: scheduler stall detected (%u ms, strike %u/%u)\n",

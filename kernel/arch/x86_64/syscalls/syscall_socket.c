@@ -22,10 +22,13 @@ int tcp_connect_start(tcp_socket_t *sock, ipv4_addr_t dest, uint16_t port) {
     (void)sock; (void)dest; (void)port;
     return -1;
 }
-int tcp_send(tcp_socket_t *sock, uint8_t *data, uint64_t len) {
-    (void)sock; (void)data; (void)len;
-    return -1;
+int tcp_send_mode(tcp_socket_t *sock, uint8_t *data, uint64_t len, int nonblocking) {
+    (void)sock; (void)data; (void)len; (void)nonblocking;
+    return -EIO;
 }
+int tcp_can_send(const tcp_socket_t *sock) { (void)sock; return 0; }
+int tcp_receive_closed(const tcp_socket_t *sock) { (void)sock; return 0; }
+int tcp_shutdown_write(tcp_socket_t *sock) { (void)sock; return -EIO; }
 int tcp_recv(tcp_socket_t *sock, uint8_t *buffer, uint64_t len, uint64_t timeout_ms, int peek) {
     (void)sock; (void)buffer; (void)len; (void)timeout_ms; (void)peek;
     return -1;
@@ -34,7 +37,12 @@ int tcp_disconnect(tcp_socket_t *sock, uint64_t timeout_ms) {
     (void)sock; (void)timeout_ms;
     return -1;
 }
-udp_socket_t *udp_socket_create(uint16_t port) { (void)port; return NULL; }
+udp_socket_t *udp_socket_create(uint16_t port, size_t recv_limit) {
+    (void)port; (void)recv_limit; return NULL;
+}
+int udp_socket_pending(udp_socket_t *sock, uint64_t *length) {
+    (void)sock; (void)length; return 0;
+}
 void udp_socket_close(udp_socket_t *sock) { (void)sock; }
 int udp_socket_send(udp_socket_t *sock, ipv4_addr_t dest, uint16_t port, uint8_t *data, uint64_t len) {
     (void)sock; (void)dest; (void)port; (void)data; (void)len;
@@ -581,6 +589,14 @@ static void socket_reclaim_storage(void) {
     socket_capacity = new_capacity;
 }
 
+static void socket_drop_operation(int *index) {
+    if (*index < 0) return;
+    spin_lock(&socket_table_lock);
+    socket_release_index(*index, 1);
+    if (!sockets[*index].in_use) socket_reclaim_storage();
+    spin_unlock(&socket_table_lock);
+}
+
 void socket_close_task(task_t *task) {
     int i;
     int locked;
@@ -796,17 +812,13 @@ static int recv_buf_write(socket_t *sock, const void *data, size_t len) {
     return (int)amount;
 }
 
-static uint64_t socket_rcv_timeout_ms(socket_t *sock, int nonblocking,
-                                          int flags, uint64_t default_ms) {
-    uint64_t timeout_ms;
-
-    if (nonblocking || (flags & MSG_DONTWAIT)) return 0;
-    if (sock->so_rcvtimeo.tv_sec || sock->so_rcvtimeo.tv_usec) {
-        timeout_ms = (uint64_t)sock->so_rcvtimeo.tv_sec * 1000 +
-                     (uint64_t)sock->so_rcvtimeo.tv_usec / 1000;
-        return timeout_ms;
-    }
-    return default_ms;
+static uint64_t socket_rcv_timeout_ms(long seconds, long microseconds,
+                                      int nonblocking) {
+    if (nonblocking) return 0;
+    if (!seconds && !microseconds) return UINT64_MAX;
+    if ((uint64_t)seconds > (UINT64_MAX - 1000) / 1000)
+        return UINT64_MAX - 1;
+    return (uint64_t)seconds * 1000 + ((uint64_t)microseconds + 999) / 1000;
 }
 
 static uint64_t socket_timeval_to_ticks(const struct timeval *tv) {
@@ -1248,7 +1260,7 @@ static int sys_bind(int sockfd, const char *addr_ptr, int addrlen) {
     sock->local_port = ntohs(addr->sin_port);
     
     if (sock->type == SOCK_DGRAM) {
-        sock->udp = udp_socket_create(sock->local_port);
+        sock->udp = udp_socket_create(sock->local_port, sock->so_rcvbuf);
         if (!sock->udp) {
             result = -EADDRINUSE;
             goto out;
@@ -1474,7 +1486,7 @@ static int sys_connect(int sockfd, const char *addr_ptr, int addrlen) {
     }
     if (sock->type == SOCK_DGRAM) {
         if (!sock->udp) {
-            sock->udp = udp_socket_create(sock->local_port);
+            sock->udp = udp_socket_create(sock->local_port, sock->so_rcvbuf);
             if (!sock->udp) {
                 spin_unlock(&socket_table_lock);
                 return -EADDRINUSE;
@@ -2147,6 +2159,8 @@ static int sys_setsockopt(int sockfd, const char *level_ptr, int optname,
             }
             socket_recv_lock(sock);
             sock->so_rcvbuf = value;
+            if (sock->udp)
+                __atomic_store_n(&sock->udp->recv_limit, (size_t)value, __ATOMIC_RELAXED);
             socket_recv_unlock(sock);
             break;
         case SO_PASSCRED:
@@ -2321,6 +2335,7 @@ static int socket_send_buffer(int sockfd, const char *buf_ptr, int len,
     const void *buf;
     int ret;
     socket_t *sock;
+    int held __attribute__((cleanup(socket_drop_operation))) = -1;
     socket_t *peer;
     struct sockaddr_in destination;
     uint32_t destination_addr;
@@ -2329,12 +2344,12 @@ static int socket_send_buffer(int sockfd, const char *buf_ptr, int len,
     int type;
     int state;
     int peer_idx;
+    int nonblocking;
     uint32_t remote_addr;
     uint16_t remote_port;
     tcp_socket_t *tcp;
     udp_socket_t *udp;
 
-    (void)flags;
     if (len < 0) return -EINVAL;
     if (!kernel_buffer && len > 0 && !user_access_ok(buf_ptr, (size_t)len, UACCESS_READ))
         return -EFAULT;
@@ -2374,10 +2389,11 @@ static int socket_send_buffer(int sockfd, const char *buf_ptr, int len,
     domain = sock->domain;
     type = sock->type;
     state = sock->state;
+    nonblocking = sock->nonblocking || (flags & MSG_DONTWAIT);
     remote_addr = sock->remote_addr;
     remote_port = sock->remote_port;
     if (domain == AF_INET && type == SOCK_DGRAM && !sock->udp) {
-        sock->udp = udp_socket_create(sock->local_port);
+        sock->udp = udp_socket_create(sock->local_port, sock->so_rcvbuf);
         if (!sock->udp) {
             spin_unlock(&socket_table_lock);
             return -EADDRINUSE;
@@ -2387,6 +2403,10 @@ static int socket_send_buffer(int sockfd, const char *buf_ptr, int len,
     tcp = sock->tcp;
     udp = sock->udp;
     if (udp) udp->ttl = (uint8_t)sock->ip_ttl;
+    if (tcp || udp) {
+        held = (int)(sock - sockets);
+        sock->descriptor_refs++;
+    }
     spin_unlock(&socket_table_lock);
 
     if (domain == AF_INET && type == SOCK_DGRAM) {
@@ -2412,9 +2432,7 @@ static int socket_send_buffer(int sockfd, const char *buf_ptr, int len,
     }
 
     if (domain == AF_INET && type == SOCK_STREAM && tcp) {
-        ret = tcp_send(tcp, (uint8_t *)buf, (uint64_t)len);
-        if (ret < 0) return -EIO;
-        return ret;
+        return tcp_send_mode(tcp, (uint8_t *)buf, (uint64_t)len, nonblocking);
     }
     
     return -EOPNOTSUPP;
@@ -2547,6 +2565,7 @@ static int socket_receive_buffer(int sockfd, const char *buf_ptr, int len,
     int total;
     int wait_result;
     socket_t *sock;
+    int held __attribute__((cleanup(socket_drop_operation))) = -1;
     ipv4_addr_t source_ip;
     uint16_t source_port;
     struct sockaddr_in source;
@@ -2581,7 +2600,7 @@ static int socket_receive_buffer(int sockfd, const char *buf_ptr, int len,
     timeout_sec = sock->so_rcvtimeo.tv_sec;
     timeout_usec = sock->so_rcvtimeo.tv_usec;
     if (domain == AF_INET && type == SOCK_DGRAM && !sock->udp) {
-        sock->udp = udp_socket_create(sock->local_port);
+        sock->udp = udp_socket_create(sock->local_port, sock->so_rcvbuf);
         if (!sock->udp) {
             spin_unlock(&socket_table_lock);
             return -EADDRINUSE;
@@ -2590,6 +2609,10 @@ static int socket_receive_buffer(int sockfd, const char *buf_ptr, int len,
     }
     tcp = sock->tcp;
     udp = sock->udp;
+    if (tcp || udp) {
+        held = (int)(sock - sockets);
+        sock->descriptor_refs++;
+    }
     spin_unlock(&socket_table_lock);
 
     if (domain == AF_INET && type == SOCK_DGRAM) {
@@ -2631,37 +2654,28 @@ static int socket_receive_buffer(int sockfd, const char *buf_ptr, int len,
     }
 
     if (domain == AF_INET && type == SOCK_STREAM && tcp) {
-        if (shut_rd) return 0;
-        timeout_ms = socket_rcv_timeout_ms(sock, nonblocking, flags, 15000);
-        if ((flags & MSG_WAITALL) && !nonblocking && !(flags & MSG_DONTWAIT) &&
-            !(flags & MSG_PEEK)) {
+        if (shut_rd || len == 0) return 0;
+        nonblocking = nonblocking || (flags & MSG_DONTWAIT);
+        timeout_ms = socket_rcv_timeout_ms(timeout_sec, timeout_usec, nonblocking);
+        if ((flags & MSG_WAITALL) && !nonblocking && !(flags & MSG_PEEK)) {
             total = 0;
-            while ((uint64_t)total < (uint64_t)len) {
+            while (total < len) {
                 ret = tcp_recv(tcp, (uint8_t *)buf + total,
-                               (uint64_t)len - (uint64_t)total, timeout_ms, 0);
-                if (ret < 0) return total > 0 ? total : -EIO;
-                if (ret == 0) {
-                    if (tcp->state != TCP_STATE_CLOSE_WAIT &&
-                        tcp->state != TCP_STATE_CLOSED)
-                        return total > 0 ? total : -EAGAIN;
-                    return total;
+                               (uint64_t)(len - total), timeout_ms, 0);
+                if (ret <= 0) {
+                    if (total) return total;
+                    if (ret < 0) return ret;
+                    return tcp_receive_closed(tcp) ? 0 : -EAGAIN;
                 }
                 total += ret;
             }
             return total;
         }
         ret = tcp_recv(tcp, (uint8_t *)buf, (uint64_t)len, timeout_ms,
-                       (flags & MSG_PEEK) ? 1 : 0);
-        if (ret < 0) return -EIO;
-        if (ret == 0) {
-            if (nonblocking || (flags & MSG_DONTWAIT)) return -EAGAIN;
-            if (tcp->state != TCP_STATE_CLOSE_WAIT &&
-                tcp->state != TCP_STATE_CLOSED)
-                return -EAGAIN;
-        }
-        return ret;
+                       (flags & MSG_PEEK) != 0);
+        return ret == 0 && !tcp_receive_closed(tcp) ? -EAGAIN : ret;
     }
-    
+
     wait_result = socket_wait_for_data(&sock, sockfd, flags);
     if (wait_result <= 0) return wait_result;
     if ((flags & MSG_WAITALL) && !(flags & MSG_DONTWAIT) &&
@@ -2919,7 +2933,10 @@ static int sys_recvmsg(int sockfd, const char *msg_ptr, int flags) {
 
 static int sys_shutdown(int sockfd, const char *how_ptr, int unused) {
     int how;
+    int result;
+    int send_fin;
     socket_t *sock;
+    int held __attribute__((cleanup(socket_drop_operation))) = -1;
     socket_t *peer;
     tcp_socket_t *tcp;
 
@@ -2938,6 +2955,7 @@ static int sys_shutdown(int sockfd, const char *how_ptr, int unused) {
         return -ENOTCONN;
     }
     
+    send_fin = !sock->shut_wr && (how == SHUT_WR || how == SHUT_RDWR);
     switch (how) {
         case SHUT_RD:
             sock->shut_rd = 1;
@@ -2962,11 +2980,19 @@ static int sys_shutdown(int sockfd, const char *how_ptr, int unused) {
         }
     }
     tcp = sock->tcp;
+    if (tcp && send_fin) {
+        held = (int)(sock - sockets);
+        sock->descriptor_refs++;
+    }
     spin_unlock(&socket_table_lock);
+    result = held >= 0 ? tcp_shutdown_write(tcp) : 0;
+    if (result != 0) {
+        spin_lock(&socket_table_lock);
+        sockets[held].shut_wr = 0;
+        spin_unlock(&socket_table_lock);
+    }
     descriptor_ready_notify();
-    if (tcp && (how == SHUT_WR || how == SHUT_RDWR))
-        tcp_disconnect(tcp, 1000);
-    return 0;
+    return result;
 }
 
 void socket_poll_sequence_entry(const task_fd_t *entry, uint64_t *input, uint64_t *output) {
@@ -2986,7 +3012,7 @@ void socket_poll_sequence_entry(const task_fd_t *entry, uint64_t *input, uint64_
             *input = sock->tcp->recv_next;
             *output = sock->tcp->send_una;
         }
-        if (sock->udp) *input = sock->udp->read_sequence;
+        if (sock->udp) *input = __atomic_load_n(&sock->udp->read_sequence, __ATOMIC_ACQUIRE);
         if (sock->peer_socket >= 0 && sock->peer_socket < socket_capacity) {
             peer = &sockets[sock->peer_socket];
             if (peer->in_use) *output = peer->write_sequence;
@@ -3042,15 +3068,17 @@ int socket_poll_events_entry(const task_fd_t *entry) {
     if (sock->tcp && sock->tcp->recv_buffer_head != sock->tcp->recv_buffer_tail) {
         events |= 0x01;
     }
-    if (sock->tcp && (sock->tcp->state == TCP_STATE_CLOSE_WAIT ||
-                     sock->tcp->state == TCP_STATE_CLOSED)) {
+    if (sock->tcp && tcp_receive_closed(sock->tcp)) {
         events |= 0x2001;
-        if (sock->tcp->recv_buffer_head == sock->tcp->recv_buffer_tail)
+        if (sock->tcp->state == TCP_STATE_CLOSED ||
+            sock->tcp->state == TCP_STATE_TIME_WAIT)
             events |= 0x10;
     }
-    if (sock->udp && sock->udp->has_data) events |= 0x01;
+    if (sock->udp && udp_socket_pending(sock->udp, NULL)) events |= 0x01;
     
-    if ((sock->tcp && sock->state != SOCKSTATE_CONNECTING) || sock->udp) {
+    if (sock->udp || (sock->tcp && sock->state != SOCKSTATE_CONNECTING &&
+        (sock->shut_wr || tcp_can_send(sock->tcp) ||
+         sock->tcp->state == TCP_STATE_CLOSED))) {
         events |= 0x04;
     } else if (sock->peer_socket >= 0 && sock->peer_socket < socket_capacity) {
         peer = &sockets[sock->peer_socket];
@@ -3170,8 +3198,8 @@ int socket_ioctl(int fd, unsigned long request, uint64_t arg) {
     if (sock->tcp)
         available = sock->tcp->recv_buffer_tail -
                     sock->tcp->recv_buffer_head;
-    else if (sock->udp && sock->udp->has_data)
-        available = sock->udp->recv_len;
+    else if (sock->udp)
+        udp_socket_pending(sock->udp, &available);
     spin_unlock(&socket_table_lock);
     if (available > INT32_MAX) available = INT32_MAX;
     value = (int)available;
@@ -3186,6 +3214,7 @@ int socket_write(int fd, const void *buf, int len) {
     int nonblocking;
     int peer_idx;
     socket_t *sock;
+    int held __attribute__((cleanup(socket_drop_operation))) = -1;
     socket_t *peer;
     tcp_socket_t *tcp;
     udp_socket_t *udp;
@@ -3276,7 +3305,7 @@ retry:
             return -EDESTADDRREQ;
         }
         if (!sock->udp) {
-            sock->udp = udp_socket_create(sock->local_port);
+            sock->udp = udp_socket_create(sock->local_port, sock->so_rcvbuf);
             if (!sock->udp) {
                 spin_unlock(&socket_table_lock);
                 return -EADDRINUSE;
@@ -3287,6 +3316,8 @@ retry:
         remote_port = sock->remote_port;
         udp = sock->udp;
         udp->ttl = (uint8_t)sock->ip_ttl;
+        held = (int)(sock - sockets);
+        sock->descriptor_refs++;
         spin_unlock(&socket_table_lock);
         ret = udp_socket_send(udp,
                               socket_ipv4_from_addr(remote_addr),
@@ -3295,17 +3326,20 @@ retry:
     }
     tcp = sock->tcp;
     inet_stream = sock->domain == AF_INET && sock->type == SOCK_STREAM && tcp;
-    spin_unlock(&socket_table_lock);
+    nonblocking = sock->nonblocking;
     if (inet_stream) {
-        ret = tcp_send(tcp, (uint8_t *)buf, (uint64_t)len);
-        if (ret < 0) return -EIO;
-        return ret;
+        held = (int)(sock - sockets);
+        sock->descriptor_refs++;
     }
+    spin_unlock(&socket_table_lock);
+    if (inet_stream)
+        return tcp_send_mode(tcp, (uint8_t *)buf, (uint64_t)len, nonblocking);
     return -EOPNOTSUPP;
 }
 
 int socket_read(int fd, void *buf, int len) {
     socket_t *sock;
+    int held __attribute__((cleanup(socket_drop_operation))) = -1;
     tcp_socket_t *tcp;
     udp_socket_t *udp;
     int ret;
@@ -3333,10 +3367,11 @@ int socket_read(int fd, void *buf, int len) {
         return 0;
     }
     if (inet_stream)
-        timeout_ms = socket_rcv_timeout_ms(sock, nonblocking, 0, 15000);
+        timeout_ms = socket_rcv_timeout_ms(sock->so_rcvtimeo.tv_sec,
+                                           sock->so_rcvtimeo.tv_usec, nonblocking);
     if (inet_dgram) {
         if (!sock->udp) {
-            sock->udp = udp_socket_create(sock->local_port);
+            sock->udp = udp_socket_create(sock->local_port, sock->so_rcvbuf);
             if (!sock->udp) {
                 spin_unlock(&socket_table_lock);
                 return -EADDRINUSE;
@@ -3352,6 +3387,10 @@ int socket_read(int fd, void *buf, int len) {
         else
             timeout_ms = UINT64_MAX;
     }
+    if (inet_stream || inet_dgram) {
+        held = (int)(sock - sockets);
+        sock->descriptor_refs++;
+    }
     spin_unlock(&socket_table_lock);
     if (inet_dgram) {
         ret = udp_socket_recv(udp, (uint8_t *)buf, (uint64_t)len,
@@ -3361,14 +3400,7 @@ int socket_read(int fd, void *buf, int len) {
     }
     if (inet_stream) {
         ret = tcp_recv(tcp, (uint8_t *)buf, (uint64_t)len, timeout_ms, 0);
-        if (ret < 0) return -EIO;
-        if (ret == 0) {
-            if (nonblocking) return -EAGAIN;
-            if (tcp->state != TCP_STATE_CLOSE_WAIT &&
-                tcp->state != TCP_STATE_CLOSED)
-                return -EAGAIN;
-        }
-        return ret;
+        return ret == 0 && !tcp_receive_closed(tcp) ? -EAGAIN : ret;
     }
     wait_result = socket_wait_for_data(&sock, fd, 0);
     if (wait_result <= 0) return wait_result;

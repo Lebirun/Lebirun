@@ -25,23 +25,21 @@ int usb_hid_mouse_recent(void) {
     return now - hid_mouse_last_ns < 250000000ULL;
 }
 
-void usb_hid_mouse_report(uint8_t *r, uint64_t mps) {
+void usb_hid_mouse_report(uint8_t *r, uint64_t length) {
     uint8_t buttons;
     int8_t dx;
     int8_t dy;
     int8_t z;
 
+    if (length < 3) return;
     hid_mouse_last_ns = hid_mouse_now_ns();
     mouse_usb_recent = usb_hid_mouse_recent;
     buttons = (uint8_t)(r[0] & 0x07);
     dx = (int8_t)r[1];
     dy = (int8_t)(0 - (int)(int8_t)r[2]);
-    if (mouse_get_packet_size() == 4) {
-        z = mps >= 4 ? (int8_t)r[3] : 0;
-        mouse_inject_packet(buttons, dx, dy, z, 1);
-    } else {
-        mouse_inject_packet(buttons, dx, dy, 0, 0);
-    }
+    z = length >= 4 ? (int8_t)r[3] : 0;
+    mouse_inject_packet(buttons, dx, dy, z, length >= 4);
+    evdev_mouse_packet(buttons, dx, dy, z);
 }
 
 static uint32_t hid_abs_field(uint8_t *r, uint16_t off, uint8_t len) {

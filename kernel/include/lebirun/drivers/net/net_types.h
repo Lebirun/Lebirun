@@ -327,6 +327,7 @@ typedef struct tcp_socket {
     uint64_t fin_send_time;
     uint8_t fin_retries;
     uint8_t ttl;
+    uint8_t receive_eof;
     netif_t *netif;
     struct tcp_socket *next;
     struct tcp_socket *accept_next;
@@ -341,13 +342,10 @@ typedef struct udp_socket {
     ipv4_addr_t local_ip;
     uint16_t local_port;
     uint8_t ttl;
-    uint8_t *recv_buffer;
-    uint64_t recv_buffer_size;
-    uint64_t recv_len;
-    ipv4_addr_t recv_from_ip;
-    uint16_t recv_from_port;
-    uint8_t has_data;
-    uint64_t rx_stamp;
+    struct udp_datagram *recv_head;
+    struct udp_datagram *recv_tail;
+    size_t recv_bytes;
+    size_t recv_limit;
     uint64_t read_sequence;
     udp_mcast_t *mcast;
     netif_t *netif;

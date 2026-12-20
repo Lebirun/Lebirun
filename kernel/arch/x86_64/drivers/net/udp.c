@@ -112,6 +112,14 @@ int udp_send6(netif_t *netif, ipv6_addr_t dest, uint16_t src_port, uint16_t dest
     return result;
 }
 
+typedef struct udp_datagram {
+    struct udp_datagram *next;
+    ipv4_addr_t source;
+    uint16_t port;
+    uint16_t length;
+    uint8_t data[];
+} udp_datagram_t;
+
 void udp_receive(netif_t *netif, ipv4_addr_t src, ipv4_addr_t dest, uint8_t *data, uint64_t len) {
     udp_header_t *udp;
     uint16_t src_port;
@@ -120,8 +128,10 @@ void udp_receive(netif_t *netif, ipv4_addr_t src, ipv4_addr_t dest, uint8_t *dat
     uint8_t *payload;
     uint64_t payload_len;
     udp_socket_t *sock;
-    uint32_t src_ipv4;
-    uint8_t *resized;
+    uint64_t flags;
+    size_t bytes;
+    size_t limit;
+    udp_datagram_t *packet;
 
     (void)dest;
     if (!netif || !data || len < sizeof(udp_header_t)) return;
@@ -149,56 +159,37 @@ void udp_receive(netif_t *netif, ipv4_addr_t src, ipv4_addr_t dest, uint8_t *dat
     }
 
     if (udp_port_hook && udp_port_hook->port_active && udp_port_hook->receive4 && udp_port_hook->port_active(dest_port)) {
-        src_ipv4 = ipv4_to_u32(src);
-        udp_port_hook->receive4(dest_port, src_ipv4, src_port, payload, payload_len);
+        udp_port_hook->receive4(dest_port, ipv4_to_u32(src), src_port, payload, payload_len);
         return;
     }
 
-    sock = NULL;
-    {
-        uint64_t f = udp_lock_irqsave();
-        sock = udp_sockets;
-        while (sock) {
-            if (sock->local_port == dest_port) break;
-            sock = sock->next;
-        }
-        if (sock) {
-            if (payload_len > sock->recv_buffer_size) {
-                udp_lock_irqrestore(f);
-                resized = (uint8_t *)kmalloc(payload_len);
-                if (!resized) return;
-                f = udp_lock_irqsave();
-                sock = udp_sockets;
-                while (sock) {
-                    if (sock->local_port == dest_port) break;
-                    sock = sock->next;
-                }
-                if (!sock) {
-                    udp_lock_irqrestore(f);
-                    kfree(resized);
-                    return;
-                }
-                if (payload_len > sock->recv_buffer_size) {
-                    kfree(sock->recv_buffer);
-                    sock->recv_buffer = resized;
-                    sock->recv_buffer_size = payload_len;
-                    resized = NULL;
-                }
-                if (resized) kfree(resized);
-            }
-            if (payload_len) memcpy(sock->recv_buffer, payload, payload_len);
-            sock->recv_len = payload_len;
-            sock->recv_from_ip = src;
-            sock->recv_from_port = src_port;
-            sock->read_sequence++;
-            sock->has_data = 1;
-            sock->rx_stamp = pit_get_ticks();
-            udp_lock_irqrestore(f);
-            descriptor_ready_notify_irq();
-            return;
-        }
-        udp_lock_irqrestore(f);
+    bytes = sizeof(*packet) + payload_len;
+    flags = udp_lock_irqsave();
+    sock = udp_sockets;
+    while (sock && sock->local_port != dest_port) sock = sock->next;
+    limit = sock ? __atomic_load_n(&sock->recv_limit, __ATOMIC_RELAXED) : 0;
+    if (!sock || (sock->recv_head && (sock->recv_bytes > limit ||
+        bytes > limit - sock->recv_bytes))) {
+        udp_lock_irqrestore(flags);
+        return;
     }
+    packet = kmalloc(bytes);
+    if (!packet) {
+        udp_lock_irqrestore(flags);
+        return;
+    }
+    packet->next = NULL;
+    packet->source = src;
+    packet->port = src_port;
+    packet->length = payload_len;
+    memcpy(packet->data, payload, payload_len);
+    if (sock->recv_tail) sock->recv_tail->next = packet;
+    else sock->recv_head = packet;
+    sock->recv_tail = packet;
+    sock->recv_bytes += bytes;
+    __atomic_add_fetch(&sock->read_sequence, 1, __ATOMIC_RELEASE);
+    udp_lock_irqrestore(flags);
+    descriptor_ready_notify_irq();
 }
 
 void udp_receive6(netif_t *netif, ipv6_addr_t src, ipv6_addr_t dest, uint8_t *data, uint64_t len) {
@@ -241,7 +232,7 @@ void udp_receive6(netif_t *netif, ipv6_addr_t src, ipv6_addr_t dest, uint8_t *da
     (void)payload_len;
 }
 
-udp_socket_t *udp_socket_create(uint16_t port) {
+udp_socket_t *udp_socket_create(uint16_t port, size_t recv_limit) {
     udp_socket_t *sock;
     udp_socket_t *existing;
     uint64_t flags;
@@ -252,6 +243,7 @@ udp_socket_t *udp_socket_create(uint16_t port) {
     if (!sock) return NULL;
     memset(sock, 0, sizeof(udp_socket_t));
     sock->ttl = 64;
+    sock->recv_limit = recv_limit;
     sock->netif = netif_get_default();
 
     flags = udp_lock_irqsave();
@@ -290,21 +282,21 @@ void udp_socket_close(udp_socket_t *sock) {
     udp_socket_t **prev;
     udp_mcast_t *mc;
     udp_mcast_t *next;
+    udp_datagram_t *packet;
+    uint64_t flags;
 
     if (!sock) return;
 
-    {
-        uint64_t f = udp_lock_irqsave();
-        prev = &udp_sockets;
-        while (*prev) {
-            if (*prev == sock) {
-                *prev = sock->next;
-                break;
-            }
-            prev = &(*prev)->next;
+    flags = udp_lock_irqsave();
+    prev = &udp_sockets;
+    while (*prev) {
+        if (*prev == sock) {
+            *prev = sock->next;
+            break;
         }
-        udp_lock_irqrestore(f);
+        prev = &(*prev)->next;
     }
+    udp_lock_irqrestore(flags);
 
     mc = sock->mcast;
     while (mc) {
@@ -313,10 +305,22 @@ void udp_socket_close(udp_socket_t *sock) {
         mc = next;
     }
     sock->mcast = NULL;
-    if (sock->recv_buffer) {
-        kfree(sock->recv_buffer);
+    while ((packet = sock->recv_head)) {
+        sock->recv_head = packet->next;
+        kfree(packet);
     }
     kfree(sock);
+}
+
+int udp_socket_pending(udp_socket_t *sock, uint64_t *length) {
+    uint64_t flags;
+    int pending;
+
+    flags = udp_lock_irqsave();
+    pending = sock->recv_head != NULL;
+    if (length) *length = pending ? sock->recv_head->length : 0;
+    udp_lock_irqrestore(flags);
+    return pending;
 }
 
 int udp_socket_send(udp_socket_t *sock, ipv4_addr_t dest, uint16_t port, uint8_t *data, uint64_t len) {
@@ -329,6 +333,7 @@ int udp_socket_recv(udp_socket_t *sock, uint8_t *buffer, uint64_t len, ipv4_addr
     uint64_t start;
     uint64_t copy_len;
     uint64_t flags;
+    udp_datagram_t *packet;
 
     if (!sock || (!buffer && len)) return -1;
     timeout_ticks = pit_ms_to_ticks(timeout_ms);
@@ -336,7 +341,8 @@ int udp_socket_recv(udp_socket_t *sock, uint8_t *buffer, uint64_t len, ipv4_addr
 
     for (;;) {
         flags = udp_lock_irqsave();
-        if (sock->has_data) break;
+        packet = sock->recv_head;
+        if (packet) break;
         udp_lock_irqrestore(flags);
         if (timeout_ms == 0 || (timeout_ms != UINT64_MAX &&
             pit_get_ticks() - start > timeout_ticks)) return -1;
@@ -345,15 +351,17 @@ int udp_socket_recv(udp_socket_t *sock, uint8_t *buffer, uint64_t len, ipv4_addr
         schedule();
     }
 
-    copy_len = sock->recv_len < len ? sock->recv_len : len;
-    if (copy_len) memcpy(buffer, sock->recv_buffer, copy_len);
-    if (from_ip) *from_ip = sock->recv_from_ip;
-    if (from_port) *from_port = sock->recv_from_port;
-    if (full_len) *full_len = sock->recv_len;
+    copy_len = packet->length < len ? packet->length : len;
+    if (copy_len) memcpy(buffer, packet->data, copy_len);
+    if (from_ip) *from_ip = packet->source;
+    if (from_port) *from_port = packet->port;
+    if (full_len) *full_len = packet->length;
     if (!peek) {
-        sock->has_data = 0;
-        sock->recv_len = 0;
+        sock->recv_head = packet->next;
+        if (!sock->recv_head) sock->recv_tail = NULL;
+        sock->recv_bytes -= sizeof(*packet) + packet->length;
     }
     udp_lock_irqrestore(flags);
+    if (!peek) kfree(packet);
     return copy_len;
 }

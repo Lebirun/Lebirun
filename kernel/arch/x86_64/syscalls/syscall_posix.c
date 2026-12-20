@@ -1,6 +1,7 @@
 #include "syscall_defs.h"
 #include <lebirun/pit.h>
 #include <lebirun/pty.h>
+#include <lebirun/evdev.h>
 #include <lebirun/common.h>
 #include <lebirun/ramfs.h>
 #include <lebirun/spinlock.h>
@@ -17,7 +18,7 @@ extern int is_socket_fd(int fd);
 extern int socket_fcntl(int fd, int cmd, int arg);
 extern void socket_retain_task_fd(task_fd_t *descriptor);
 extern void socket_release_task_fd(task_fd_t *descriptor);
-extern int syscall_core_read_pipe_vectors(int fd, const void *iov, int count, int len);
+extern int syscall_core_read_vectors(int fd, const void *iov, int count, int len);
 void file_locks_release_process_node(pid_t owner, vfs_node_t *node);
 
 #define fd_table (current_task->fds)
@@ -512,6 +513,7 @@ static int fd_dup2(int oldfd, int newfd, int flags) {
     if (oldfd == newfd) return newfd;
     if (newfd >= current_task->fds_capacity &&
         task_fd_ensure_capacity(current_task, newfd) != 0) return -EMFILE;
+    if (!fd_table[newfd].in_use && fd_table[newfd].identity) return -EBUSY;
     return fd_copy_entry(oldfd, newfd, flags, 1);
 }
 
@@ -858,8 +860,9 @@ static int64_t sys_lseek_new(int fd, const char *offset_ptr, int whence) {
     if (tfd->type == FD_TYPE_STDIN || tfd->type == FD_TYPE_STDOUT || tfd->type == FD_TYPE_STDERR) return -ESPIPE;
     if (tfd->type != FD_TYPE_FILE || !tfd->node) return -EBADF;
 
-    task_fd_io_begin(&io, tfd, NULL);
     node = (vfs_node_t *)tfd->node;
+    if (evdev_is_node(node)) return -ESPIPE;
+    task_fd_io_begin(&io, tfd, NULL);
 
     offset = (int64_t)(intptr_t)offset_ptr;
     switch (whence) {
@@ -2108,6 +2111,7 @@ static int positional_file_io(int fd, void *buffer, size_t count,
     if (offset < 0) return -EINVAL;
     node = tfd->node;
     if (!node) return -EBADF;
+    if (evdev_is_node(node)) return -ESPIPE;
     if (VFS_GET_TYPE(node->flags) == VFS_DIRECTORY) return -EISDIR;
     if (count > INT32_MAX) count = INT32_MAX;
     if (!user_access_ok(buffer, count, write ? UACCESS_READ : UACCESS_WRITE))
@@ -2377,6 +2381,7 @@ static int sys_readv(int fd, const struct iovec *iov, int iovcnt) {
     struct iovec local_iov;
     task_fd_t *entry;
     int total;
+    int limit;
     int ret;
     int i;
 
@@ -2391,17 +2396,18 @@ static int sys_readv(int fd, const struct iovec *iov, int iovcnt) {
 
     entry = task_fd_get(current_task, fd);
     if (!entry) return -EBADF;
-    if (FD_TYPE_IS_PIPE(entry->type)) {
+    if (FD_TYPE_IS_PIPE(entry->type) || entry->type == FD_TYPE_SOCKET) {
         if (entry->type == FD_TYPE_PIPE_W) return -EBADF;
+        limit = FD_TYPE_IS_PIPE(entry->type) ? PIPE_CAPACITY : INT32_MAX;
         total = 0;
-        for (i = 0; i < iovcnt && total < PIPE_CAPACITY; i++) {
+        for (i = 0; i < iovcnt && total < limit; i++) {
             if (copy_from_user(&local_iov, &iov[i], sizeof(local_iov)) < 0)
                 return -EFAULT;
             len = local_iov.iov_len;
-            if (len > (uint64_t)(PIPE_CAPACITY - total)) len = PIPE_CAPACITY - total;
+            if (len > (uint64_t)(limit - total)) len = limit - total;
             total += (int)len;
         }
-        return syscall_core_read_pipe_vectors(fd, iov, i, total);
+        return syscall_core_read_vectors(fd, iov, i, total);
     }
     task_fd_io_begin(&io, entry, NULL);
     total = 0;
