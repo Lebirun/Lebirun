@@ -20,72 +20,215 @@ task_t* bootstrap_task = NULL;
 task_t* all_tasks_head = NULL;
 int idle_wake_pending;
 
+static char *task_path_copy(const char *path) {
+    char *copy;
+    size_t size;
+
+    if (!path) return NULL;
+    size = strlen(path) + 1;
+    copy = kmalloc(size);
+    if (copy) memcpy(copy, path, size);
+    return copy;
+}
+
 int task_set_cwd(task_t *task, const char *cwd) {
     char *copy;
+    char *previous;
     const char *visible;
-    size_t len;
     size_t root_len;
 
     if (!task || !cwd) return -1;
+    lock_scheduler();
     visible = cwd;
     if (task->root) {
         root_len = strlen(task->root);
-        if (strncmp(cwd, task->root, root_len) == 0 &&
-            (cwd[root_len] == '\0' || cwd[root_len] == '/')) {
-            visible = cwd + root_len;
-            if (visible[0] == '\0') visible = "/";
-        }
+        if (!strncmp(cwd, task->root, root_len) &&
+            (!cwd[root_len] || cwd[root_len] == '/'))
+            visible = cwd[root_len] ? cwd + root_len : "/";
     }
-    if (visible[0] == '/' && visible[1] == '\0') {
-        if (task->cwd) kfree(task->cwd);
-        task->cwd = NULL;
-        return 0;
+    copy = NULL;
+    if (strcmp(visible, "/") && !(copy = task_path_copy(visible))) {
+        unlock_scheduler();
+        return -1;
     }
-    len = strlen(visible);
-    if (len == SIZE_MAX) return -1;
-    copy = (char *)kmalloc(len + 1);
-    if (!copy) return -1;
-    memcpy(copy, visible, len + 1);
-    if (task->cwd) kfree(task->cwd);
+    previous = task->cwd;
     task->cwd = copy;
+    unlock_scheduler();
+    kfree(previous);
     return 0;
 }
 
 int task_set_root(task_t *task, const char *root) {
     char *copy;
-    size_t len;
+    char *previous;
 
     if (!task || !root || root[0] != '/') return -1;
-    if (root[1] == '\0') {
-        if (task->root) kfree(task->root);
-        task->root = NULL;
-        return 0;
-    }
-    len = strlen(root);
-    if (len == SIZE_MAX) return -1;
-    copy = (char *)kmalloc(len + 1);
-    if (!copy) return -1;
-    memcpy(copy, root, len + 1);
-    if (task->root) kfree(task->root);
+    copy = NULL;
+    if (root[1] && !(copy = task_path_copy(root))) return -1;
+    lock_scheduler();
+    previous = task->root;
     task->root = copy;
+    unlock_scheduler();
+    kfree(previous);
     return 0;
 }
 
 int task_copy_cwd(task_t *task, const task_t *source) {
-    int result;
+    char *cwd;
+    char *root;
 
     if (!source) return task_set_cwd(task, "/");
-    result = task_set_cwd(task, source->cwd ? source->cwd : "/");
-    if (result != 0) return result;
-    return task_set_root(task, source->root ? source->root : "/");
+    lock_scheduler();
+    cwd = task_path_copy(source->cwd);
+    root = task_path_copy(source->root);
+    if ((source->cwd && !cwd) || (source->root && !root)) {
+        unlock_scheduler();
+        kfree(cwd);
+        kfree(root);
+        return -1;
+    }
+    kfree(task->cwd);
+    kfree(task->root);
+    task->cwd = cwd;
+    task->root = root;
+    unlock_scheduler();
+    return 0;
 }
 
 void task_free_cwd(task_t *task) {
+    char *cwd;
+    char *root;
+
     if (!task) return;
-    if (task->cwd) kfree(task->cwd);
-    if (task->root) kfree(task->root);
+    lock_scheduler();
+    cwd = task->cwd;
+    root = task->root;
     task->cwd = NULL;
     task->root = NULL;
+    unlock_scheduler();
+    kfree(cwd);
+    kfree(root);
+}
+
+char *task_cwd_path(const task_t *task, const char *suffix) {
+    const char *cwd;
+    size_t length;
+    size_t suffix_len;
+    size_t separator;
+    char *path;
+
+    suffix_len = suffix ? strlen(suffix) : 0;
+    lock_scheduler();
+    cwd = task && task->cwd ? task->cwd : "/";
+    length = strlen(cwd);
+    separator = suffix_len && cwd[length - 1] != '/';
+    path = length > SIZE_MAX - suffix_len - separator - 1 ?
+           NULL : kmalloc(length + separator + suffix_len + 1);
+    if (path) {
+        memcpy(path, cwd, length);
+        if (separator) path[length++] = '/';
+        if (suffix_len) memcpy(path + length, suffix, suffix_len);
+        path[length + suffix_len] = '\0';
+    }
+    unlock_scheduler();
+    return path;
+}
+
+struct task_cwd_move {
+    struct task_cwd_move *next;
+    pid_t pid;
+    uint64_t id;
+    char *expected;
+    char *replacement;
+    const char *original;
+    const char *root;
+    struct vfs_mnt_ns *ns;
+};
+
+int task_prepare_cwd_move(const char *from, const char *to,
+                          struct task_cwd_move **moves) {
+    task_t *task;
+    const char *old_path;
+    const char *new_path;
+    const char *suffix;
+    size_t root_len;
+    size_t old_len;
+    size_t new_len;
+    size_t suffix_len;
+    struct task_cwd_move *move;
+
+    if (!current_task || !strcmp(from, to)) return 0;
+    lock_scheduler();
+    for (task = all_tasks_head; task && task_ptr_valid(task); task = task->all_next) {
+        if (!task->cwd || task->state == TASK_DEAD ||
+            task->mnt_ns != current_task->mnt_ns) continue;
+        old_path = from;
+        new_path = to;
+        if (task->root) {
+            root_len = strlen(task->root);
+            if (strncmp(from, task->root, root_len) || from[root_len] != '/' ||
+                strncmp(to, task->root, root_len) || to[root_len] != '/')
+                continue;
+            old_path += root_len;
+            new_path += root_len;
+        }
+        old_len = strlen(old_path);
+        if (strncmp(task->cwd, old_path, old_len) ||
+            (task->cwd[old_len] && task->cwd[old_len] != '/')) continue;
+        suffix = task->cwd + old_len;
+        suffix_len = strlen(suffix);
+        new_len = strlen(new_path);
+        move = kmalloc(sizeof(*move));
+        if (!move) goto failed;
+        move->replacement = new_len > SIZE_MAX - suffix_len - 1 ?
+                            NULL : kmalloc(new_len + suffix_len + 1);
+        move->expected = task_path_copy(task->cwd);
+        move->original = task->cwd;
+        move->root = task->root;
+        move->ns = task->mnt_ns;
+        move->pid = task->pid;
+        move->id = task->id;
+        move->next = *moves;
+        *moves = move;
+        if (!move->replacement || !move->expected) goto failed;
+        memcpy(move->replacement, new_path, new_len);
+        memcpy(move->replacement + new_len, suffix, suffix_len + 1);
+    }
+    unlock_scheduler();
+    return 0;
+
+failed:
+    unlock_scheduler();
+    return -1;
+}
+
+void task_finish_cwd_move(struct task_cwd_move *moves, int moved) {
+    struct task_cwd_move *move;
+    struct task_cwd_move *next;
+    task_t *task;
+    char *previous;
+
+    if (moved && moves) {
+        lock_scheduler();
+        for (move = moves; move; move = move->next) {
+            task = task_find(move->pid);
+            if (task && task->id == move->id && task->cwd == move->original &&
+                task->root == move->root && task->mnt_ns == move->ns &&
+                !strcmp(task->cwd, move->expected)) {
+                previous = task->cwd;
+                task->cwd = move->replacement;
+                move->replacement = previous;
+            }
+        }
+        unlock_scheduler();
+    }
+    while (moves) {
+        next = moves->next;
+        kfree(moves->expected);
+        kfree(moves->replacement);
+        kfree(moves);
+        moves = next;
+    }
 }
 
 volatile uint32_t task_deferred_pending = 0;

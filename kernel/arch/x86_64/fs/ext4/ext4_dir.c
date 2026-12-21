@@ -361,80 +361,64 @@ int ext4_dir_add_entry(ext4_fs_t *fs, uint32_t dir_ino, const char *name, uint32
     return 0;
 }
 
-int ext4_dir_remove_entry(ext4_fs_t *fs, uint32_t dir_ino, const char *name) {
-    if (!name) {
-        return -1;
-    }
+int ext4_dir_replace_entry(ext4_fs_t *fs, uint32_t dir_ino, const char *name,
+                           uint32_t ino, uint8_t type) {
+    ext4_inode_cache_t *ic;
+    ext4_dir_entry_t *entry;
+    ext4_dir_entry_t *previous;
+    uint8_t *block;
+    uint64_t phys;
+    uint64_t offset;
+    uint64_t size;
+    uint32_t within;
+    uint32_t length;
+    size_t name_len;
 
-    ext4_inode_cache_t *ic = ext4_get_inode(fs, dir_ino);
-    if (!ic) {
-        return -1;
-    }
-
+    if (!name) return -1;
+    ic = ext4_get_inode(fs, dir_ino);
+    if (!ic) return -1;
     if ((ic->inode.i_mode & 0xF000) != EXT4_S_IFDIR) {
         ext4_release_inode(ic);
         return -1;
     }
 
-    uint64_t dir_size = ext4_inode_get_size(&ic->inode);
-    uint64_t offset = 0;
-    size_t name_len = strlen(name);
-
-    ext4_dir_entry_t *prev_entry = NULL;
-    uint64_t prev_phys_block = 0;
-
-    while (offset < dir_size) {
-        uint64_t block_num = offset / fs->block_size;
-        uint32_t block_off = offset % fs->block_size;
-
-        uint64_t phys_block = ext4_inode_get_block(fs, &ic->inode, block_num);
-        if (phys_block == 0) {
-            break;
-        }
-
-        uint8_t *block = ext4_get_block(fs, phys_block);
-        if (!block) {
-            break;
-        }
-
-        prev_entry = NULL;
-
-        while (block_off < fs->block_size && offset < dir_size) {
-            ext4_dir_entry_t *entry = (ext4_dir_entry_t *)(block + block_off);
-
-            if (entry->rec_len == 0) {
-                ext4_release_block(fs, phys_block);
-                ext4_release_inode(ic);
-                return -1;
-            }
-
-            if (entry->inode != 0 && entry->name_len == name_len) {
-                if (memcmp(entry->name, name, name_len) == 0) {
-                    if (prev_entry && prev_phys_block == phys_block) {
-                        prev_entry->rec_len += entry->rec_len;
-                    } else {
-                        entry->inode = 0;
-                    }
-
-                    ext4_dir_csum(fs, dir_ino, &ic->inode, block);
-                    ext4_mark_block_dirty(fs, phys_block);
-                    ext4_release_block(fs, phys_block);
-                    ext4_release_inode(ic);
-                    return 0;
+    name_len = strlen(name);
+    size = ext4_inode_get_size(&ic->inode);
+    for (offset = 0; offset < size; offset += fs->block_size) {
+        phys = ext4_inode_get_block(fs, &ic->inode, offset / fs->block_size);
+        if (!phys || !(block = ext4_get_block(fs, phys))) break;
+        previous = NULL;
+        for (within = 0; within + 8 <= fs->block_size; within += length) {
+            entry = (ext4_dir_entry_t *)(block + within);
+            length = entry->rec_len;
+            if (length < 8 || length > fs->block_size - within ||
+                entry->name_len > length - 8) break;
+            if (entry->inode && entry->name_len == name_len &&
+                !memcmp(entry->name, name, name_len)) {
+                if (ino) {
+                    entry->inode = ino;
+                    entry->file_type = type;
+                } else if (previous) {
+                    previous->rec_len += length;
+                } else {
+                    entry->inode = 0;
                 }
+                ext4_dir_csum(fs, dir_ino, &ic->inode, block);
+                ext4_mark_block_dirty(fs, phys);
+                ext4_release_block(fs, phys);
+                ext4_release_inode(ic);
+                return 0;
             }
-
-            prev_entry = entry;
-            prev_phys_block = phys_block;
-            offset += entry->rec_len;
-            block_off += entry->rec_len;
+            previous = entry;
         }
-
-        ext4_release_block(fs, phys_block);
+        ext4_release_block(fs, phys);
     }
-
     ext4_release_inode(ic);
     return -1;
+}
+
+int ext4_dir_remove_entry(ext4_fs_t *fs, uint32_t dir_ino, const char *name) {
+    return ext4_dir_replace_entry(fs, dir_ino, name, 0, 0);
 }
 
 int ext4_dir_is_empty(ext4_fs_t *fs, uint32_t dir_ino) {

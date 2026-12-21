@@ -664,8 +664,9 @@ int tcp_can_send(const tcp_socket_t *sock) {
 }
 
 int tcp_send_mode(tcp_socket_t *sock, uint8_t *data, uint64_t len,
-                  int nonblocking) {
+                  int nonblocking, uint64_t timeout_ticks) {
     uint64_t sent;
+    uint64_t start;
     uint64_t chunk;
     uint32_t seq_before;
     uint32_t available;
@@ -674,20 +675,13 @@ int tcp_send_mode(tcp_socket_t *sock, uint8_t *data, uint64_t len,
 
     if (!sock) return -EIO;
     sent = 0;
+    start = pit_get_ticks();
     while (sent < len) {
         if (sock->state != TCP_STATE_ESTABLISHED &&
             sock->state != TCP_STATE_CLOSE_WAIT)
             return sent ? (int)sent : -EPIPE;
         available = tcp_send_space(sock);
-        if (!available) {
-            if (nonblocking) return sent ? (int)sent : -EAGAIN;
-            if (task_has_pending_signals()) return sent ? (int)sent : -EINTR;
-            __asm__ volatile("sti");
-            netif_poll_all();
-            tcp_tick();
-            schedule();
-            continue;
-        }
+        if (!available) goto wait_for_space;
 
         payload = sock->mss;
         if (sock->sack_ok && sock->ooo_head && payload > 36) payload -= 36;
@@ -698,7 +692,9 @@ int tcp_send_mode(tcp_socket_t *sock, uint8_t *data, uint64_t len,
         seq_before = sock->send_next;
         result = tcp_send_segment_mode(sock, TCP_FLAG_ACK |
                                        (sock->cork ? 0 : TCP_FLAG_PSH),
-                                       data + sent, chunk, nonblocking);
+                                       data + sent, chunk,
+                                       nonblocking || timeout_ticks != UINT64_MAX);
+        if (result == -EAGAIN) goto wait_for_space;
         if (result != 0)
             return sent ? (int)sent : result == -EAGAIN ? -EAGAIN : -EIO;
         tcp_retx_queue_add(sock, data + sent, chunk, seq_before);
@@ -712,12 +708,23 @@ int tcp_send_mode(tcp_socket_t *sock, uint8_t *data, uint64_t len,
             tcp_tick();
             schedule();
         }
+        continue;
+
+wait_for_space:
+        if (nonblocking || (timeout_ticks != UINT64_MAX &&
+            pit_get_ticks() - start >= timeout_ticks))
+            return sent ? (int)sent : -EAGAIN;
+        if (task_has_pending_signals()) return sent ? (int)sent : -EINTR;
+        __asm__ volatile("sti");
+        netif_poll_all();
+        tcp_tick();
+        schedule();
     }
     return (int)sent;
 }
 
 int tcp_send(tcp_socket_t *sock, uint8_t *data, uint64_t len) {
-    return tcp_send_mode(sock, data, len, 0);
+    return tcp_send_mode(sock, data, len, 0, UINT64_MAX);
 }
 
 int tcp_receive_closed(const tcp_socket_t *sock) {

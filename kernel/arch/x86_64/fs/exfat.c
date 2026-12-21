@@ -544,7 +544,8 @@ static int ex_store(ex_node_t *n) {
 }
 
 static int ex_add(ex_node_t *dn, const uint16_t *nm, int len,
-                  const uint8_t *fe, const ex_stream_t *st, uint64_t valid) {
+                  const uint8_t *fe, const ex_stream_t *st, uint64_t valid,
+                  uint64_t *index) {
     ex_fs_t *fs = dn->fs;
     int cnt = 2 + (len + 14) / 15;
     int run = 0;
@@ -571,6 +572,7 @@ static int ex_add(ex_node_t *dn, const uint16_t *nm, int len,
         run = p[0] & 0x80 ? 0 : run + 1;
     }
     i -= cnt;
+    if (index) *index = i;
     for (k = 0; k < cnt; k++) {
         if (!(p = ex_ent(fs, &dn->st, i + k))) return -1;
         memset(p, 0, 32);
@@ -705,9 +707,14 @@ static int ex_vfs_truncate(vfs_node_t *v, uint64_t len) {
 }
 
 static void ex_vfs_close(vfs_node_t *v) {
+    vfs_node_t *parent;
+
     if (v->ref_count) return;
+    parent = !((ex_node_t *)v)->root && VFS_GET_TYPE(v->flags) == VFS_DIRECTORY ?
+             v->parent : NULL;
     vfs_node_release_name(v);
     kfree(v);
+    vfs_close(parent);
 }
 
 static vfs_node_t *ex_vfs_finddir(vfs_node_t *v, const char *name);
@@ -775,6 +782,10 @@ static vfs_node_t *ex_vfs_finddir(vfs_node_t *v, const char *name) {
     if (!ex_load(n) && (len = fsname_to_utf16(name, fs->name)) > 0 &&
         !ex_find(fs, &n->st, fs->name, len, &e))
         r = ex_mknode(fs, name, &e, &n->st);
+    if (r && VFS_GET_TYPE(r->flags) == VFS_DIRECTORY) {
+        r->parent = v;
+        __atomic_add_fetch(&v->ref_count, 1, __ATOMIC_ACQ_REL);
+    }
     ex_done(fs, 0);
     return r;
 }
@@ -842,7 +853,7 @@ static int ex_mk(vfs_node_t *v, const char *name, int dir, int excl) {
     wr(fe + 8, t, 4);
     wr(fe + 12, t, 4);
     wr(fe + 16, t, 4);
-    if (!(r = ex_add(n, fs->name, len, fe, &st, st.size))) {
+    if (!(r = ex_add(n, fs->name, len, fe, &st, st.size, NULL))) {
         v->mtime = ramfs_get_time();
         goto out;
     }
@@ -887,41 +898,82 @@ out:
     return ex_done(fs, r);
 }
 
+static void ex_restore(ex_fs_t *fs, ex_stream_t *dir, const ex_ent_t *entry) {
+    uint8_t *p;
+    int k;
+
+    for (k = 0; k <= entry->fe[1]; k++) {
+        p = ex_ent(fs, dir, entry->idx + k);
+        if (!p) break;
+        p[0] |= 0x80;
+        fs->dirty = 1;
+    }
+}
+
 static int ex_vfs_rename(vfs_node_t *ov, const char *on, vfs_node_t *nv,
-                         const char *nn) {
+                         const char *nn, unsigned int flags) {
     ex_node_t *o = (ex_node_t *)ov;
     ex_node_t *d = (ex_node_t *)nv;
     ex_fs_t *fs = o->fs;
     ex_ent_t e;
     ex_ent_t t;
     ex_ent_t c;
+    ex_ent_t added;
     uint64_t i = 0;
-    uint64_t dir;
+    int dir;
+    int replace;
     int len;
     int r = -1;
 
-    if (!on || !nn || nv->ops != &ex_ops || d->fs != fs) return -1;
+    if (!on || !nn || nv->ops != &ex_ops || d->fs != fs) return -18;
     mutex_lock(&fs->lock);
     if (ex_load(o) || ex_load(d) || (len = fsname_to_utf16(on, fs->name)) <= 0 ||
         ex_find(fs, &o->st, fs->name, len, &e) ||
         (len = fsname_to_utf16(nn, fs->name)) <= 0 ||
         (r = ex_find(fs, &d->st, fs->name, len, &t)) < 0)
         goto out;
-    if (!r && (d->st.first != o->st.first || t.idx != e.idx)) {
-        dir = rd(t.fe + 4, 2) & EX_DIR;
-        if (dir != (rd(e.fe + 4, 2) & EX_DIR)) {
+    if (!r && (flags & VFS_RENAME_NOREPLACE)) {
+        r = -17;
+        goto out;
+    }
+    replace = !r && (d->st.first != o->st.first || t.idx != e.idx);
+    if (!r && !replace && !strcmp(on, nn)) goto out;
+    if (replace) {
+        dir = (rd(t.fe + 4, 2) & EX_DIR) != 0;
+        if (dir != ((rd(e.fe + 4, 2) & EX_DIR) != 0)) {
             r = dir ? -21 : -20;
             goto out;
         }
         if (dir && (r = ex_next(fs, &t.st, &i, &c)) <= 0) {
-            r = r ? -1 : -39;
+            r = r < 0 ? -1 : -39;
             goto out;
         }
-        if ((r = ex_del(fs, &d->st, &t))) goto out;
+    }
+
+    added.idx = UINT64_MAX;
+    added.fe[1] = (uint8_t)(1 + (len + 14) / 15);
+    r = ex_add(d, fs->name, len, e.fe, &e.st, e.valid, &added.idx);
+    if (r) {
+        if (added.idx != UINT64_MAX) ex_del(fs, &d->st, &added);
+        goto out;
+    }
+    if (o->st.first == d->st.first) o->st = d->st;
+    r = ex_del(fs, &o->st, &e);
+    if (r) {
+        ex_restore(fs, &o->st, &e);
+        ex_del(fs, &d->st, &added);
+        goto out;
+    }
+    if (replace) {
+        r = ex_del(fs, &d->st, &t);
+        if (r) {
+            ex_restore(fs, &d->st, &t);
+            ex_restore(fs, &o->st, &e);
+            ex_del(fs, &d->st, &added);
+            goto out;
+        }
         ex_free(fs, &t.st, 0);
     }
-    if (!(r = ex_add(d, fs->name, len, e.fe, &e.st, e.valid)))
-        r = ex_del(fs, &o->st, &e);
 out:
     return ex_done(fs, r);
 }
@@ -1054,6 +1106,7 @@ static int ex_do_unmount(vfs_node_t *root) {
     ex_fs_t *fs;
 
     if (!root) return -1;
+    if (__atomic_load_n(&root->ref_count, __ATOMIC_ACQUIRE) != 1) return -16;
     fs = ((ex_node_t *)root)->fs;
     ex_do_sync(root, 0);
     if (fs->vdirty == 1) ex_flag(fs, 0);

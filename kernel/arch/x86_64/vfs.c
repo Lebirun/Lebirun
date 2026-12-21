@@ -220,7 +220,7 @@ static vfs_node_t *root_finddir(vfs_node_t *node, const char *name);
 static int root_create(vfs_node_t *parent, const char *name, uint64_t flags);
 static int root_unlink(vfs_node_t *parent, const char *name);
 static int root_mkdir(vfs_node_t *parent, const char *name, uint64_t perms);
-static int root_rename(vfs_node_t *old_parent, const char *old_name, vfs_node_t *new_parent, const char *new_name);
+static int root_rename(vfs_node_t *old_parent, const char *old_name, vfs_node_t *new_parent, const char *new_name, unsigned int flags);
 static vfs_node_t *root_mount_root(void);
 
 static const vfs_node_ops_t root_ops = {
@@ -1279,15 +1279,13 @@ int vfs_unlink(vfs_node_t *parent, const char *name) {
     unlink = parent->ops ? parent->ops->unlink : NULL;
     if (unlink) {
         target = vfs_finddir(parent, name);
-        if (target)
-            inotify_invalidate_node(target);
-        if (target) {
-            vfs_release(target);
-        }
+        vfs_open(target, 0);
         result = unlink(parent, name);
         if (result == 0) {
+            if (target) inotify_invalidate_node(target);
             inotify_notify(parent, 0x00000200U, name);
         }
+        vfs_close(target);
         return result;
     }
     return -1;
@@ -1305,13 +1303,16 @@ int vfs_unlink_checked(vfs_node_t *parent, const char *name, int remove_director
         result = -2;
     } else {
         is_directory = VFS_GET_TYPE(target->flags) == VFS_DIRECTORY;
+        result = target->flags & VFS_MOUNTPOINT ? -EBUSY : 0;
         vfs_release(target);
-        if (remove_directory && !is_directory)
-            result = -20;
-        else if (!remove_directory && is_directory)
-            result = -21;
-        else
-            result = vfs_unlink(parent, name);
+        if (!result) {
+            if (remove_directory && !is_directory)
+                result = -ENOTDIR;
+            else if (!remove_directory && is_directory)
+                result = -EISDIR;
+            else
+                result = vfs_unlink(parent, name);
+        }
     }
     vfs_lookup_hazard_set(parent);
     __atomic_sub_fetch(&parent->ref_count, 1, __ATOMIC_ACQ_REL);
@@ -1334,12 +1335,63 @@ int vfs_mkdir(vfs_node_t *parent, const char *name, uint64_t perms) {
     return -1;
 }
 
+static int vfs_prepare_cwd_move(vfs_node_t *source, vfs_node_t *parent,
+                                const char *name, struct task_cwd_move **moves) {
+    char *from;
+    char *to;
+    char *parent_path;
+    size_t from_len;
+    size_t parent_len;
+    size_t name_len;
+    int result;
+
+    if (VFS_GET_TYPE(source->flags) != VFS_DIRECTORY) return 0;
+    from = vfs_get_path_alloc(source);
+    parent_path = vfs_get_path_alloc(parent);
+    to = NULL;
+    result = -ENOMEM;
+    if (from && parent_path) {
+        from_len = strlen(from);
+        if (!strncmp(parent_path, from, from_len) &&
+            (!parent_path[from_len] || parent_path[from_len] == '/')) {
+            result = -EINVAL;
+            goto out;
+        }
+        parent_len = strlen(parent_path);
+        name_len = strlen(name);
+        if (name_len <= SIZE_MAX - parent_len - 2)
+            to = kmalloc(parent_len + name_len + 2);
+        if (to) {
+            memcpy(to, parent_path, parent_len);
+            if (to[parent_len - 1] != '/') to[parent_len++] = '/';
+            memcpy(to + parent_len, name, name_len + 1);
+            if (!task_prepare_cwd_move(from, to, moves)) result = 0;
+        }
+    }
+
+out:
+    kfree(from);
+    kfree(to);
+    kfree(parent_path);
+    return result;
+}
+
 int vfs_rename(vfs_node_t *old_parent, const char *old_name,
-               vfs_node_t *new_parent, const char *new_name) {
+               vfs_node_t *new_parent, const char *new_name, unsigned int flags) {
     rename_type_t rename;
     vfs_node_t *root;
+    vfs_node_t *source;
+    vfs_node_t *old_watch;
+    vfs_node_t *new_watch;
+    struct task_cwd_move *moves;
+    vfs_mount_t *source_mount;
+    int result;
 
-    if (!old_parent || !old_name || !new_parent || !new_name) return -1;
+    if (!old_parent || !old_name || !new_parent || !new_name ||
+        !strcmp(old_name, ".") || !strcmp(old_name, "..") ||
+        !strcmp(new_name, ".") || !strcmp(new_name, "..")) return -EINVAL;
+    old_watch = old_parent;
+    new_watch = new_parent;
     if (old_parent == vfs_root || new_parent == vfs_root) {
         root = root_mount_root();
         if (root) {
@@ -1347,11 +1399,31 @@ int vfs_rename(vfs_node_t *old_parent, const char *old_name,
             if (new_parent == vfs_root) new_parent = root;
         }
     }
-    if (VFS_GET_TYPE(old_parent->flags) != VFS_DIRECTORY) return -1;
-    if (VFS_GET_TYPE(new_parent->flags) != VFS_DIRECTORY) return -1;
+    if (VFS_GET_TYPE(old_parent->flags) != VFS_DIRECTORY ||
+        VFS_GET_TYPE(new_parent->flags) != VFS_DIRECTORY) return -ENOTDIR;
     rename = old_parent->ops ? old_parent->ops->rename : NULL;
-    if (!rename) return -1;
-    return rename(old_parent, old_name, new_parent, new_name);
+    if (!rename || vfs_get_mount_for_node(old_parent) !=
+                   vfs_get_mount_for_node(new_parent)) return -EXDEV;
+    source = vfs_finddir(old_parent, old_name);
+    if (!source) return -ENOENT;
+    vfs_open(source, 0);
+    source_mount = vfs_get_mount_for_node(source);
+    if ((source->flags & VFS_MOUNTPOINT) ||
+        (source_mount && source_mount != vfs_get_mount_for_node(old_parent))) {
+        vfs_close(source);
+        return -EBUSY;
+    }
+    if (old_parent == new_parent && !strcmp(old_name, new_name)) {
+        vfs_close(source);
+        return flags & VFS_RENAME_NOREPLACE ? -EEXIST : 0;
+    }
+    moves = NULL;
+    result = vfs_prepare_cwd_move(source, new_parent, new_name, &moves);
+    if (!result) result = rename(old_parent, old_name, new_parent, new_name, flags);
+    task_finish_cwd_move(moves, !result);
+    if (!result) inotify_rename(source, old_watch, old_name, new_watch, new_name);
+    vfs_close(source);
+    return result;
 }
 
 static vfs_mount_t *find_mount_for_path(const char *path) {
@@ -1381,35 +1453,14 @@ static vfs_mount_t *find_mount_for_path(const char *path) {
 }
 
 static char *vfs_resolve_path(const char *path) {
-    const char *cwd;
-    size_t cwd_len;
-    size_t path_len;
-    size_t pos;
     char *resolved;
+    size_t size;
 
     if (!path) return NULL;
-    path_len = strlen(path);
-    if (path_len == SIZE_MAX) return NULL;
-    if (path[0] == '/') {
-        resolved = (char *)kmalloc(path_len + 1);
-        if (!resolved) return NULL;
-        memcpy(resolved, path, path_len + 1);
-        return resolved;
-    }
-    cwd = "/";
-    if (current_task && current_task->cwd && current_task->cwd[0])
-        cwd = current_task->cwd;
-    cwd_len = strlen(cwd);
-    if (cwd_len > SIZE_MAX - path_len - 2) return NULL;
-    resolved = (char *)kmalloc(cwd_len + path_len + 2);
-    if (!resolved) return NULL;
-    pos = 0;
-    memcpy(resolved, cwd, cwd_len);
-    pos += cwd_len;
-    if (pos == 0 || resolved[pos - 1] != '/') resolved[pos++] = '/';
-    memcpy(resolved + pos, path, path_len);
-    pos += path_len;
-    resolved[pos] = '\0';
+    if (path[0] != '/') return task_cwd_path(current_task, path);
+    size = strlen(path) + 1;
+    resolved = kmalloc(size);
+    if (resolved) memcpy(resolved, path, size);
     return resolved;
 }
 
@@ -1976,57 +2027,57 @@ int vfs_mknod(vfs_node_t *parent, const char *name, uint64_t mode) {
 
 int vfs_exchange(vfs_node_t *old_parent, const char *old_name,
                  vfs_node_t *new_parent, const char *new_name) {
-    vfs_mount_t *old_mount;
-    vfs_mount_t *new_mount;
+    vfs_mount_t *mount;
     vfs_node_t *old_node;
     vfs_node_t *new_node;
-    vfs_node_t *ancestor;
+    vfs_node_t *root;
+    struct task_cwd_move *moves;
     int result;
 
-    old_mount = vfs_get_mount_for_node(old_parent);
-    new_mount = vfs_get_mount_for_node(new_parent);
-    if (!old_mount || old_mount != new_mount || !old_mount->fs_type ||
-        !old_mount->fs_type->name || (old_mount->flags & VFS_MS_RDONLY))
-        return -1;
+    if (!strcmp(old_name, ".") || !strcmp(old_name, "..") ||
+        !strcmp(new_name, ".") || !strcmp(new_name, "..")) return -EINVAL;
+    root = root_mount_root();
+    if (root && old_parent == vfs_root) old_parent = root;
+    if (root && new_parent == vfs_root) new_parent = root;
+    mount = vfs_get_mount_for_node(old_parent);
+    if (!mount || mount != vfs_get_mount_for_node(new_parent) ||
+        !mount->fs_type || !mount->fs_type->name) return -EXDEV;
+    if (mount->flags & VFS_MS_RDONLY) return -EROFS;
     old_node = vfs_finddir(old_parent, old_name);
+    if (!old_node) return -ENOENT;
+    vfs_open(old_node, 0);
     new_node = vfs_finddir(new_parent, new_name);
-    if (!old_node || !new_node) {
-        if (old_node) vfs_release(old_node);
-        if (new_node) vfs_release(new_node);
-        return -2;
+    if (!new_node) {
+        vfs_close(old_node);
+        return -ENOENT;
     }
-    if (VFS_GET_TYPE(old_node->flags) == VFS_DIRECTORY) {
-        ancestor = new_parent;
-        while (ancestor) {
-            if (ancestor == old_node) {
-                vfs_release(old_node);
-                vfs_release(new_node);
-                return -2;
-            }
-            ancestor = ancestor->parent;
+    vfs_open(new_node, 0);
+    result = 0;
+    moves = NULL;
+    if ((old_node->flags | new_node->flags) & VFS_MOUNTPOINT) {
+        result = -EBUSY;
+    } else if (old_node != new_node) {
+        result = vfs_prepare_cwd_move(old_node, new_parent, new_name, &moves);
+        if (!result)
+            result = vfs_prepare_cwd_move(new_node, old_parent, old_name, &moves);
+        if (!result) {
+            if (!strcmp(mount->fs_type->name, "ramfs") ||
+                !strcmp(mount->fs_type->name, "tmpfs"))
+                result = ramfs_err_to_errno(ramfs_exchange_nodes(old_parent,
+                    old_name, new_parent, new_name));
+            else if (!strcmp(mount->fs_type->name, "ext4"))
+                result = ext4_exchange_nodes(old_parent, old_name, new_parent, new_name);
+            else
+                result = -EXDEV;
+        }
+        task_finish_cwd_move(moves, !result);
+        if (!result) {
+            inotify_rename(old_node, old_parent, old_name, new_parent, new_name);
+            inotify_rename(new_node, new_parent, new_name, old_parent, old_name);
         }
     }
-    if (VFS_GET_TYPE(new_node->flags) == VFS_DIRECTORY) {
-        ancestor = old_parent;
-        while (ancestor) {
-            if (ancestor == new_node) {
-                vfs_release(old_node);
-                vfs_release(new_node);
-                return -2;
-            }
-            ancestor = ancestor->parent;
-        }
-    }
-    vfs_release(old_node);
-    vfs_release(new_node);
-    result = -1;
-    if (strcmp(old_mount->fs_type->name, "ramfs") == 0 ||
-        strcmp(old_mount->fs_type->name, "tmpfs") == 0)
-        result = ramfs_exchange_nodes(old_parent, old_name, new_parent,
-                                      new_name);
-    else if (strcmp(old_mount->fs_type->name, "ext4") == 0)
-        result = ext4_exchange_nodes(old_parent, old_name, new_parent,
-                                     new_name);
+    vfs_close(new_node);
+    vfs_close(old_node);
     return result;
 }
 
@@ -2304,12 +2355,12 @@ static int root_mkdir(vfs_node_t *parent, const char *name, uint64_t perms) {
     return -1;
 }
 
-static int root_rename(vfs_node_t *old_parent, const char *old_name, vfs_node_t *new_parent, const char *new_name) {
+static int root_rename(vfs_node_t *old_parent, const char *old_name, vfs_node_t *new_parent, const char *new_name, unsigned int flags) {
     vfs_node_t *r;
 
     (void)old_parent;
     r = root_mount_root();
     if (r && r->ops && r->ops->rename)
-        return r->ops->rename(r, old_name, new_parent, new_name);
+        return r->ops->rename(r, old_name, new_parent, new_name, flags);
     return -1;
 }

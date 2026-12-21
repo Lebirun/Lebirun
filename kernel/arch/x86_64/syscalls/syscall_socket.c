@@ -22,8 +22,8 @@ int tcp_connect_start(tcp_socket_t *sock, ipv4_addr_t dest, uint16_t port) {
     (void)sock; (void)dest; (void)port;
     return -1;
 }
-int tcp_send_mode(tcp_socket_t *sock, uint8_t *data, uint64_t len, int nonblocking) {
-    (void)sock; (void)data; (void)len; (void)nonblocking;
+int tcp_send_mode(tcp_socket_t *sock, uint8_t *data, uint64_t len, int nonblocking, uint64_t timeout_ticks) {
+    (void)sock; (void)data; (void)len; (void)nonblocking; (void)timeout_ticks;
     return -EIO;
 }
 int tcp_can_send(const tcp_socket_t *sock) { (void)sock; return 0; }
@@ -822,13 +822,16 @@ static uint64_t socket_rcv_timeout_ms(long seconds, long microseconds,
 }
 
 static uint64_t socket_timeval_to_ticks(const struct timeval *tv) {
-    uint64_t ms;
+    uint64_t frequency;
+    uint64_t ticks;
+    uint64_t fraction;
 
     if (!tv->tv_sec && !tv->tv_usec) return UINT64_MAX;
-    if (tv->tv_sec > (long)(INT64_MAX / 1000)) return (uint64_t)INT64_MAX;
-    ms = (uint64_t)tv->tv_sec * 1000 + (uint64_t)tv->tv_usec / 1000;
-    if (ms > (uint64_t)INT64_MAX) return (uint64_t)INT64_MAX;
-    return pit_ms_to_ticks(ms);
+    frequency = pit_freq ? pit_freq : 1000;
+    fraction = ((uint64_t)tv->tv_usec * frequency + 999999) / 1000000;
+    if (__builtin_mul_overflow((uint64_t)tv->tv_sec, frequency, &ticks) ||
+        ticks >= (uint64_t)INT64_MAX - fraction) return INT64_MAX;
+    return ticks + fraction;
 }
 
 static int socket_wait_for_data(socket_t **sock_ptr, int fd, int flags) {
@@ -2334,6 +2337,7 @@ static int socket_send_buffer(int sockfd, const char *buf_ptr, int len,
                                int kernel_buffer) {
     const void *buf;
     int ret;
+    int total;
     socket_t *sock;
     int held __attribute__((cleanup(socket_drop_operation))) = -1;
     socket_t *peer;
@@ -2345,6 +2349,10 @@ static int socket_send_buffer(int sockfd, const char *buf_ptr, int len,
     int state;
     int peer_idx;
     int nonblocking;
+    uint64_t generation;
+    uint64_t timeout_ticks;
+    uint64_t start;
+    uint64_t elapsed;
     uint32_t remote_addr;
     uint16_t remote_port;
     tcp_socket_t *tcp;
@@ -2353,8 +2361,13 @@ static int socket_send_buffer(int sockfd, const char *buf_ptr, int len,
     if (len < 0) return -EINVAL;
     if (!kernel_buffer && len > 0 && !user_access_ok(buf_ptr, (size_t)len, UACCESS_READ))
         return -EFAULT;
+    start = pit_get_ticks();
+    total = 0;
+
+retry:
+    generation = descriptor_ready_generation();
     spin_lock(&socket_table_lock);
-    sock = get_socket(sockfd);
+    sock = held >= 0 ? &sockets[held] : get_socket(sockfd);
     if (!sock) {
         spin_unlock(&socket_table_lock);
         return -EBADF;
@@ -2369,27 +2382,54 @@ static int socket_send_buffer(int sockfd, const char *buf_ptr, int len,
     }
     if (sock->shut_wr) {
         spin_unlock(&socket_table_lock);
-        return -EPIPE;
+        return total ? total : -EPIPE;
     }
     buf = (const void *)(uintptr_t)buf_ptr;
+    nonblocking = sock->nonblocking || (flags & MSG_DONTWAIT);
+    timeout_ticks = socket_timeval_to_ticks(&sock->so_sndtimeo);
     if (sock->domain == AF_UNIX) {
-        if (sock->peer_socket >= 0 && sock->peer_socket < socket_capacity) {
-            peer = &sockets[sock->peer_socket];
-            if (peer->in_use) {
-                ret = recv_buf_write(peer, buf, len);
-                peer_idx = sock->peer_socket;
-                spin_unlock(&socket_table_lock);
-                if (ret >= 0) descriptor_ready_notify_key(SOCKET_KEY(peer_idx));
-                return ret;
-            }
+        peer_idx = sock->peer_socket;
+        if (peer_idx < 0 || peer_idx >= socket_capacity ||
+            !(peer = &sockets[peer_idx])->in_use || peer->shut_rd) {
+            spin_unlock(&socket_table_lock);
+            return total ? total : -EPIPE;
         }
+        if (!len && sock->type == SOCK_STREAM) {
+            spin_unlock(&socket_table_lock);
+            return 0;
+        }
+        if (sock->type != SOCK_STREAM &&
+            (uint64_t)len + sizeof(uint64_t) > (size_t)peer->so_rcvbuf) {
+            spin_unlock(&socket_table_lock);
+            return -EMSGSIZE;
+        }
+        if (held < 0) {
+            held = (int)(sock - sockets);
+            sock->descriptor_refs++;
+        }
+        ret = recv_buf_write(peer, len ? (const uint8_t *)buf + total : buf,
+                             (size_t)(len - total));
         spin_unlock(&socket_table_lock);
-        return -EPIPE;
+        if (ret > 0 || (!len && ret == 0)) {
+            total += ret;
+            descriptor_ready_notify_key(SOCKET_KEY(peer_idx));
+            if (total == len || nonblocking) return total;
+        }
+        if (ret < 0 && ret != -EAGAIN) return total ? total : ret;
+        elapsed = pit_get_ticks() - start;
+        if (nonblocking || (timeout_ticks != UINT64_MAX && elapsed >= timeout_ticks))
+            return total ? total : -EAGAIN;
+        if (!kernel_buffer) user_access_end();
+        descriptor_ready_wait_borrowed_keys(generation,
+            timeout_ticks == UINT64_MAX ? UINT64_MAX : timeout_ticks - elapsed,
+            NULL, 0);
+        if (!kernel_buffer) user_access_begin();
+        if (task_has_pending_signals()) return total ? total : -EINTR;
+        goto retry;
     }
     domain = sock->domain;
     type = sock->type;
     state = sock->state;
-    nonblocking = sock->nonblocking || (flags & MSG_DONTWAIT);
     remote_addr = sock->remote_addr;
     remote_port = sock->remote_port;
     if (domain == AF_INET && type == SOCK_DGRAM && !sock->udp) {
@@ -2432,7 +2472,8 @@ static int socket_send_buffer(int sockfd, const char *buf_ptr, int len,
     }
 
     if (domain == AF_INET && type == SOCK_STREAM && tcp) {
-        return tcp_send_mode(tcp, (uint8_t *)buf, (uint64_t)len, nonblocking);
+        return tcp_send_mode(tcp, (uint8_t *)buf, (uint64_t)len, nonblocking,
+                             timeout_ticks);
     }
     
     return -EOPNOTSUPP;
@@ -2620,15 +2661,13 @@ static int socket_receive_buffer(int sockfd, const char *buf_ptr, int len,
         if (nonblocking || (flags & MSG_DONTWAIT))
             timeout_ms = 0;
         else if (timeout_sec || timeout_usec)
-            timeout_ms = (uint64_t)timeout_sec * 1000 +
-                         (uint64_t)timeout_usec / 1000;
+            timeout_ms = socket_rcv_timeout_ms(timeout_sec, timeout_usec, 0);
         else
             timeout_ms = UINT64_MAX;
         ret = udp_socket_recv(udp, (uint8_t *)buf, (uint64_t)len,
                               &source_ip, &source_port, timeout_ms,
                               (flags & MSG_PEEK) ? 1 : 0, &full_dgram);
-        if (ret < 0)
-            return timeout_ms == 0 ? -EAGAIN : -ETIMEDOUT;
+        if (ret < 0) return ret;
         if ((flags & MSG_TRUNC) && full_dgram > (uint64_t)ret)
             ret = (int)full_dgram;
         if (src_addr_ptr && addrlen_ptr) {
@@ -3083,9 +3122,10 @@ int socket_poll_events_entry(const task_fd_t *entry) {
     } else if (sock->peer_socket >= 0 && sock->peer_socket < socket_capacity) {
         peer = &sockets[sock->peer_socket];
         writable = 0;
-        if (peer->in_use) {
+        if (peer->in_use && !sock->shut_wr && !peer->shut_rd) {
             socket_recv_lock(peer);
-            writable = recv_buf_free(peer) > 0;
+            writable = recv_buf_free(peer) > (sock->type == SOCK_STREAM ?
+                                             0 : sizeof(uint64_t));
             socket_recv_unlock(peer);
         }
         if (writable) events |= 0x04;
@@ -3209,132 +3249,8 @@ int socket_ioctl(int fd, unsigned long request, uint64_t arg) {
 }
 
 int socket_write(int fd, const void *buf, int len) {
-    int ret;
-    int total;
-    int nonblocking;
-    int peer_idx;
-    socket_t *sock;
-    int held __attribute__((cleanup(socket_drop_operation))) = -1;
-    socket_t *peer;
-    tcp_socket_t *tcp;
-    udp_socket_t *udp;
-    uint64_t remote_addr;
-    uint16_t remote_port;
-    int inet_stream;
-    uint64_t ready_generation;
-    uint64_t snd_ticks;
-    uint64_t snd_deadline;
-    int snd_timed;
-    int snd_have_deadline;
-    const uint8_t *bytes;
-
-    if (len < 0) return -EINVAL;
-    if (len == 0) return 0;
-    total = 0;
-    bytes = (const uint8_t *)buf;
-    snd_have_deadline = 0;
-    snd_deadline = 0;
-
-retry:
-    ready_generation = descriptor_ready_generation();
-
-    spin_lock(&socket_table_lock);
-    sock = get_socket(fd);
-    if (!sock) {
-        spin_unlock(&socket_table_lock);
-        return -EBADF;
-    }
-    if (sock->type == SOCK_STREAM && sock->state != SOCKSTATE_CONNECTED) {
-        if (sock->state == SOCKSTATE_CONNECTING) {
-            spin_unlock(&socket_table_lock);
-            return total > 0 ? total : -EAGAIN;
-        }
-        spin_unlock(&socket_table_lock);
-        return -ENOTCONN;
-    }
-    if (sock->shut_wr) {
-        spin_unlock(&socket_table_lock);
-        return total > 0 ? total : -EPIPE;
-    }
-    if (sock->domain == AF_UNIX) {
-        nonblocking = sock->nonblocking;
-        snd_timed = sock->so_sndtimeo.tv_sec || sock->so_sndtimeo.tv_usec;
-        if (snd_timed && !snd_have_deadline) {
-            snd_deadline = pit_get_ticks() +
-                socket_timeval_to_ticks(&sock->so_sndtimeo);
-            snd_have_deadline = 1;
-        }
-        if (snd_timed) {
-            snd_ticks = snd_deadline - pit_get_ticks();
-            if ((int64_t)snd_ticks <= 0) {
-                spin_unlock(&socket_table_lock);
-                return total > 0 ? total : -EAGAIN;
-            }
-        } else {
-            snd_ticks = UINT64_MAX;
-        }
-        peer_idx = sock->peer_socket;
-        if (peer_idx >= 0 && peer_idx < socket_capacity) {
-            peer = &sockets[peer_idx];
-            if (peer->in_use && !peer->peer_write_closed) {
-                ret = recv_buf_write(peer, bytes + total,
-                                     (size_t)(len - total));
-                spin_unlock(&socket_table_lock);
-                if (ret < 0) return total > 0 ? total : ret;
-                if (ret > 0) {
-                    total += ret;
-                    descriptor_ready_notify_key(SOCKET_KEY(peer_idx));
-                    if (total == len || nonblocking) return total;
-                    goto retry;
-                }
-                if (nonblocking) return total > 0 ? total : -EAGAIN;
-                if (task_has_pending_signals())
-                    return total > 0 ? total : -EINTR;
-                descriptor_ready_wait(ready_generation, snd_ticks);
-                if (task_has_pending_signals())
-                    return total > 0 ? total : -EINTR;
-                goto retry;
-            }
-        }
-        spin_unlock(&socket_table_lock);
-        return total > 0 ? total : -EPIPE;
-    }
-    if (sock->domain == AF_INET && sock->type == SOCK_DGRAM) {
-        if (sock->state != SOCKSTATE_CONNECTED) {
-            spin_unlock(&socket_table_lock);
-            return -EDESTADDRREQ;
-        }
-        if (!sock->udp) {
-            sock->udp = udp_socket_create(sock->local_port, sock->so_rcvbuf);
-            if (!sock->udp) {
-                spin_unlock(&socket_table_lock);
-                return -EADDRINUSE;
-            }
-            sock->local_port = sock->udp->local_port;
-        }
-        remote_addr = sock->remote_addr;
-        remote_port = sock->remote_port;
-        udp = sock->udp;
-        udp->ttl = (uint8_t)sock->ip_ttl;
-        held = (int)(sock - sockets);
-        sock->descriptor_refs++;
-        spin_unlock(&socket_table_lock);
-        ret = udp_socket_send(udp,
-                              socket_ipv4_from_addr(remote_addr),
-                              remote_port, (uint8_t *)bytes, (uint64_t)len);
-        return ret < 0 ? -EIO : len;
-    }
-    tcp = sock->tcp;
-    inet_stream = sock->domain == AF_INET && sock->type == SOCK_STREAM && tcp;
-    nonblocking = sock->nonblocking;
-    if (inet_stream) {
-        held = (int)(sock - sockets);
-        sock->descriptor_refs++;
-    }
-    spin_unlock(&socket_table_lock);
-    if (inet_stream)
-        return tcp_send_mode(tcp, (uint8_t *)buf, (uint64_t)len, nonblocking);
-    return -EOPNOTSUPP;
+    if (!len) return 0;
+    return socket_send_buffer(fd, buf, len, 0, 0, 0, 1);
 }
 
 int socket_read(int fd, void *buf, int len) {
@@ -3379,13 +3295,8 @@ int socket_read(int fd, void *buf, int len) {
             sock->local_port = sock->udp->local_port;
         }
         udp = sock->udp;
-        if (nonblocking)
-            timeout_ms = 0;
-        else if (sock->so_rcvtimeo.tv_sec || sock->so_rcvtimeo.tv_usec)
-            timeout_ms = (uint64_t)sock->so_rcvtimeo.tv_sec * 1000 +
-                         (uint64_t)sock->so_rcvtimeo.tv_usec / 1000;
-        else
-            timeout_ms = UINT64_MAX;
+        timeout_ms = socket_rcv_timeout_ms(sock->so_rcvtimeo.tv_sec,
+                                           sock->so_rcvtimeo.tv_usec, nonblocking);
     }
     if (inet_stream || inet_dgram) {
         held = (int)(sock - sockets);
@@ -3395,7 +3306,6 @@ int socket_read(int fd, void *buf, int len) {
     if (inet_dgram) {
         ret = udp_socket_recv(udp, (uint8_t *)buf, (uint64_t)len,
                               &source_ip, &source_port, timeout_ms, 0, NULL);
-        if (ret < 0) return timeout_ms == 0 ? -EAGAIN : -ETIMEDOUT;
         return ret;
     }
     if (inet_stream) {

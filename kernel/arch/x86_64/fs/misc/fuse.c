@@ -18,6 +18,7 @@
 #define F_UNLINK 10
 #define F_RMDIR 11
 #define F_RENAME 12
+#define F_RENAME2 45
 #define F_OPEN 14
 #define F_READ 15
 #define F_WRITE 16
@@ -141,6 +142,7 @@ typedef struct {
     int32_t of;
     uint8_t fo;
     uint8_t dop;
+    uint8_t parent_pinned;
 } f_node_t;
 
 static const vfs_node_ops_t f_ops;
@@ -638,6 +640,7 @@ static void f_vopen(vfs_node_t *v, uint64_t flags) {
 
 static void f_close(vfs_node_t *v) {
     f_node_t *n = (f_node_t *)v;
+    vfs_node_t *parent;
 
     if (v->ref_count) return;
     if (n->fo)
@@ -645,8 +648,10 @@ static void f_close(vfs_node_t *v) {
     if (n->dop) f_rel(n->c, n->id, F_RELEASEDIR, n->dfh, 0);
     if (n->id != 1) f_forget(n->c, n->id);
     f_put(n->c);
+    parent = n->parent_pinned ? v->parent : NULL;
     vfs_node_release_name(v);
     kfree(n);
+    vfs_close(parent);
 }
 
 static vfs_node_t *f_finddir(vfs_node_t *v, const char *name);
@@ -697,7 +702,14 @@ static vfs_node_t *f_finddir(vfs_node_t *v, const char *name) {
     if (f_ncall(n, F_LOOKUP, NULL, 0, name, NULL, &e, sizeof(e)) <
         (int)sizeof(e) || !e.nodeid)
         return NULL;
-    if (!(r = f_mknode(n->c, e.nodeid, &e.attr, name))) f_forget(n->c, e.nodeid);
+    r = f_mknode(n->c, e.nodeid, &e.attr, name);
+    if (!r) {
+        f_forget(n->c, e.nodeid);
+    } else if (VFS_GET_TYPE(r->flags) == VFS_DIRECTORY) {
+        r->parent = v;
+        ((f_node_t *)r)->parent_pinned = 1;
+        __atomic_add_fetch(&v->ref_count, 1, __ATOMIC_ACQ_REL);
+    }
     return r;
 }
 
@@ -783,14 +795,22 @@ static int f_unlink(vfs_node_t *v, const char *name) {
 }
 
 static int f_rename(vfs_node_t *ov, const char *on, vfs_node_t *nv,
-                    const char *nn) {
+                    const char *nn, unsigned int flags) {
     f_node_t *o = (f_node_t *)ov;
-    uint64_t dir;
+    struct {
+        uint64_t dir;
+        uint32_t flags;
+        uint32_t padding;
+    } request;
     int r;
 
     if (nv->ops != &f_ops || ((f_node_t *)nv)->c != o->c) return -18;
-    dir = ((f_node_t *)nv)->id;
-    r = f_ncall(o, F_RENAME, &dir, 8, on, nn, NULL, 0);
+    request.dir = ((f_node_t *)nv)->id;
+    request.flags = flags;
+    request.padding = 0;
+    r = f_ncall(o, flags ? F_RENAME2 : F_RENAME, &request,
+                flags ? sizeof(request) : sizeof(request.dir),
+                on, nn, NULL, 0);
     return r < 0 ? r : 0;
 }
 

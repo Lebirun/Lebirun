@@ -21,6 +21,8 @@
 #define VFS_TYPE_MASK   0x07
 #define VFS_GET_TYPE(flags) ((flags) & VFS_TYPE_MASK)
 
+#define VFS_RENAME_NOREPLACE 1
+
 #define VFS_O_RDONLY    0x0000
 #define VFS_O_WRONLY    0x0001
 #define VFS_O_RDWR      0x0002
@@ -80,7 +82,7 @@ typedef int (*unlink_type_t)(struct vfs_node *parent, const char *name);
 typedef int (*mkdir_type_t)(struct vfs_node *parent, const char *name, uint64_t perms);
 typedef int (*symlink_type_t)(struct vfs_node *parent, const char *name, const char *target);
 typedef int (*truncate_type_t)(struct vfs_node *, uint64_t length);
-typedef int (*rename_type_t)(struct vfs_node *old_parent, const char *old_name, struct vfs_node *new_parent, const char *new_name);
+typedef int (*rename_type_t)(struct vfs_node *old_parent, const char *old_name, struct vfs_node *new_parent, const char *new_name, unsigned int flags);
 typedef int (*chmod_type_t)(struct vfs_node *, uint64_t mode);
 typedef int (*chown_type_t)(struct vfs_node *, uint64_t uid, uint64_t gid);
 typedef int (*ioctl_type_t)(struct vfs_node *, unsigned long request, void *arg);
@@ -234,7 +236,7 @@ int vfs_unlink(vfs_node_t *parent, const char *name);
 int vfs_unlink_checked(vfs_node_t *parent, const char *name, int remove_directory);
 int vfs_mkdir(vfs_node_t *parent, const char *name, uint64_t perms);
 int vfs_rename(vfs_node_t *old_parent, const char *old_name,
-               vfs_node_t *new_parent, const char *new_name);
+               vfs_node_t *new_parent, const char *new_name, unsigned int flags);
 
 vfs_node_t *vfs_namei(const char *path);
 vfs_node_t *vfs_namei_nofollow(const char *path);

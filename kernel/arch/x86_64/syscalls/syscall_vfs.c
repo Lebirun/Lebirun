@@ -135,32 +135,12 @@ static int task_fd_alloc_from(int start) {
 }
 
 static char *resolve_cwd_path_alloc(const char *pathname) {
-    size_t path_len;
-    size_t cwd_len;
-    size_t position;
-    const char *cwd;
     char *path;
     char *input;
 
-    input = copy_string_from_user_alloc_len(pathname, &path_len);
-    if (!input) return NULL;
-    if (input[0] == '/') return input;
-    cwd = current_task && current_task->cwd && current_task->cwd[0] ?
-          current_task->cwd : "/";
-    cwd_len = strlen(cwd);
-    if (path_len > SIZE_MAX - 2 || cwd_len > SIZE_MAX - path_len - 2) {
-        kfree(input);
-        return NULL;
-    }
-    path = (char *)kmalloc(cwd_len + path_len + 2);
-    if (!path) {
-        kfree(input);
-        return NULL;
-    }
-    memcpy(path, cwd, cwd_len);
-    position = cwd_len;
-    if (position == 0 || path[position - 1] != '/') path[position++] = '/';
-    memcpy(path + position, input, path_len + 1);
+    input = copy_string_from_user_alloc(pathname);
+    if (!input || input[0] == '/') return input;
+    path = task_cwd_path(current_task, input);
     kfree(input);
     return path;
 }
@@ -722,40 +702,9 @@ static int sys_vfs_create(uint64_t path_ptr, const char *perms_ptr, int unused) 
 }
 
 static int sys_vfs_mkdir(uint64_t path_ptr, const char *perms_ptr, int unused) {
-    uint64_t path_addr;
-    char *path;
-    char *parent_path;
-    char *dirname;
-    uint64_t perms;
-    int ret;
-    vfs_node_t *parent;
-    int perm_ret;
-    int r;
-
     (void)unused;
-    path_addr = (uint64_t)path_ptr;
-    if (path_addr >= KERNEL_VMA || path_addr < 0x1000) return -EFAULT;
-    path = resolve_cwd_path_alloc((const char *)path_addr);
-    if (!path) return -EFAULT;
-    perms = (uint64_t)(uintptr_t)perms_ptr;
-    if (current_task) perms &= ~current_task->creation_mask;
-
-    ret = split_parent_child_inplace(path, &parent_path, &dirname);
-    if (ret < 0) { kfree(path); return ret; }
-
-    parent = vfs_namei(parent_path);
-    if (!parent) { kfree(path); return -ENOENT; }
-    if (vfs_get_mount_flags_for_node(parent) & VFS_MS_RDONLY) {
-        vfs_release(parent);
-        kfree(path);
-        return -EROFS;
-    }
-    perm_ret = vfs_check_perm(parent, VFS_PERM_WRITE | VFS_PERM_EXEC);
-    if (perm_ret < 0) { vfs_release(parent); kfree(path); return perm_ret; }
-    r = vfs_mkdir(parent, dirname, perms);
-    vfs_release(parent);
-    kfree(path);
-    return r;
+    return syscall_mkdirat(-100, (const char *)(uintptr_t)path_ptr,
+                           (int)(uintptr_t)perms_ptr);
 }
 
 static int sys_vfs_unlink(uint64_t path_ptr, const char *unused1, int unused2) {

@@ -38,6 +38,8 @@ int vfs_dir_write_check(vfs_node_t *dir, const char *name);
 int syscall_vfs_open_resolved(char *path, int flags, int mode);
 int syscall_fd_read(int fd, char *buf, uint64_t len);
 int syscall_fd_write(int fd, const char *buf, uint64_t len);
+int syscall_console_readable(int console_id);
+int syscall_mkdirat(int dirfd, const char *pathname, int mode);
 int syscall_renameat(int olddirfd, const char *oldpath, int newdirfd,
                      const char *newpath);
 int syscall_linkat(int olddirfd, const char *oldpath, int newdirfd,
@@ -572,6 +574,25 @@ struct kernel_timespec {
 struct kernel_timeval {
     long tv_sec;
     long tv_usec;
+};
+
+struct rusage {
+    struct kernel_timeval ru_utime;
+    struct kernel_timeval ru_stime;
+    long ru_maxrss;
+    long ru_ixrss;
+    long ru_idrss;
+    long ru_isrss;
+    long ru_minflt;
+    long ru_majflt;
+    long ru_nswap;
+    long ru_inblock;
+    long ru_oublock;
+    long ru_msgsnd;
+    long ru_msgrcv;
+    long ru_nsignals;
+    long ru_nvcsw;
+    long ru_nivcsw;
 };
 
 #define TIOCGETA    TCGETS

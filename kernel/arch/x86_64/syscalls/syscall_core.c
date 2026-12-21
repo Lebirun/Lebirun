@@ -106,6 +106,65 @@ static int syscall_core_clamp_console(int con_id) {
     return con_id;
 }
 
+typedef struct {
+    tcflag_t input_flags;
+    int last_cr;
+    int escape;
+} console_input_scan_t;
+
+static int console_map_input(int c, tcflag_t flags, int *last_cr) {
+    int raw_cr;
+
+    if (flags & ISTRIP) c &= 0x7F;
+    raw_cr = c == '\r';
+    if ((flags & IGNCR) && raw_cr) {
+        *last_cr = 0;
+        return -1;
+    }
+    if ((flags & ICRNL) && raw_cr) c = '\n';
+    else if ((flags & INLCR) && c == '\n') c = '\r';
+    if (*last_cr && !raw_cr && c == '\n') {
+        *last_cr = 0;
+        return -1;
+    }
+    *last_cr = raw_cr && c == '\n';
+    return c;
+}
+
+static int console_line_delimiter(int c, void *context) {
+    console_input_scan_t *scan;
+
+    scan = context;
+    c = console_map_input(c, scan->input_flags, &scan->last_cr);
+    if (c < 0) return 0;
+    if (scan->escape == 1) {
+        scan->escape = c == '[' ? 2 : 0;
+    } else if (scan->escape == 2) {
+        if (c < '0' || c > '9') scan->escape = 0;
+    } else if (c == 27) {
+        scan->escape = 1;
+    } else {
+        return c == '\n' || c == '\r' || c == 4 || c == 3;
+    }
+    return 0;
+}
+
+int syscall_console_readable(int console_id) {
+    console_input_scan_t scan;
+    struct kernel_termios *termios;
+
+    console_id = syscall_core_clamp_console(console_id);
+    if (!tty_termios) return 0;
+    termios = &tty_termios[console_id];
+    if (!(termios->c_lflag & ICANON)) return keyboard_has_data_for(console_id);
+    if (line_ready && line_ready[console_id]) return 1;
+    scan.input_flags = termios->c_iflag;
+    scan.last_cr = line_last_cr ? line_last_cr[console_id] : 0;
+    scan.escape = esc_state ? esc_state[console_id] : 0;
+    return keyboard_scan_for(console_id, console_line_delimiter, &scan);
+}
+
+
 static int syscall_core_valid_console(int con_id) {
     return con_id >= 0 && con_id < syscall_core_console_count();
 }
@@ -986,7 +1045,7 @@ static int __attribute__((optimize("Oz"))) sys_read_impl(
     char c;
     int idx;
     int i;
-    int raw_cr;
+    int mapped;
     int fg;
 
     if (len == 0) return 0;
@@ -1242,12 +1301,16 @@ pipe_consumed:
             }
             if (line_ready[con_id]) goto canonical_ready;
             
-            history_browse[con_id] = -1;
-            in_line_editing[con_id] = 1;
-            serial_displayed_len[con_id] = 0;
-            
+            if (!in_line_editing[con_id]) {
+                history_browse[con_id] = -1;
+                in_line_editing[con_id] = 1;
+                serial_displayed_len[con_id] = 0;
+            }
+
             while (!line_ready[con_id]) {
                 while (!keyboard_has_data_for(con_id)) {
+                    if (task_fd_status_flags(tfd) & VFS_O_NONBLOCK)
+                        return -EAGAIN;
                     generation = descriptor_ready_generation();
                     if (keyboard_has_data_for(con_id)) break;
                     descriptor_ready_wait(generation, UINT64_MAX);
@@ -1259,24 +1322,10 @@ pipe_consumed:
                 key = keyboard_getchar_nb_for(con_id);
                 if (key < 0) continue;
                 
-                c = (char)key;
-                if (t->c_iflag & ISTRIP) c &= 0x7F;
-                raw_cr = (c == '\r');
-                if ((t->c_iflag & IGNCR) && c == '\r') {
-                    line_last_cr[con_id] = 0;
-                    continue;
-                }
-                if ((t->c_iflag & ICRNL) && c == '\r') {
-                    c = '\n';
-                } else if ((t->c_iflag & INLCR) && c == '\n') {
-                    c = '\r';
-                }
-                if (line_last_cr[con_id] && !raw_cr && c == '\n') {
-                    line_last_cr[con_id] = 0;
-                    continue;
-                }
-                line_last_cr[con_id] = raw_cr && c == '\n';
-                
+                mapped = console_map_input(key, t->c_iflag, &line_last_cr[con_id]);
+                if (mapped < 0) continue;
+                c = (char)mapped;
+
                 if (esc_state[con_id] == 1) {
                     if (c == '[') {
                         esc_state[con_id] = 2;

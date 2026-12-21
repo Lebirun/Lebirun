@@ -550,21 +550,23 @@ static int sys_pipe(uint64_t pipefd_ptr, const char *unused1, int unused2) {
 static int64_t sys_getcwd(uint64_t buf_ptr, const char *size_ptr, int unused) {
     uint64_t buf_addr;
     uint64_t size;
-    const char *cwd;
+    char *cwd;
+    int result;
     uint64_t len;
     (void)unused;
     buf_addr = (uint64_t)buf_ptr;
     size = (uint64_t)(uintptr_t)size_ptr;
     if (!buf_addr || buf_addr >= KERNEL_VMA || buf_addr < 0x1000) return -EFAULT;
     if (size == 0) return -EINVAL;
-    cwd = current_task && current_task->cwd ? current_task->cwd : "/";
-    if (!cwd[0]) cwd = "/";
-    len = 0;
-    while (cwd[len]) len++;
-    if (len + 1 > size) return -ERANGE;
-    if (!posix_user_range_mapped(buf_addr, len + 1)) return -EFAULT;
-    if (copy_to_user((void *)buf_addr, cwd, len + 1) != 0) return -EFAULT;
-    return (int64_t)buf_ptr;
+    cwd = task_cwd_path(current_task, NULL);
+    if (!cwd) return -ENOMEM;
+    len = strlen(cwd) + 1;
+    result = 0;
+    if (len > size) result = -ERANGE;
+    else if (!posix_user_range_mapped(buf_addr, len) ||
+             copy_to_user((void *)buf_addr, cwd, len) != 0) result = -EFAULT;
+    kfree(cwd);
+    return result ? result : (int64_t)buf_ptr;
 }
 
 static int sys_chdir(uint64_t path_ptr, const char *unused1, int unused2) {
@@ -1019,6 +1021,10 @@ static int sys_clock_nanosleep(int clock_id, const char *flags_ptr,
     uint64_t deadline_ns;
     uint64_t start_ns;
     uint64_t elapsed_ns;
+    uint64_t generation;
+    uint64_t frequency;
+    uint64_t ticks;
+    uint64_t fraction;
     int flags;
     int result;
 
@@ -1031,6 +1037,24 @@ static int sys_clock_nanosleep(int clock_id, const char *flags_ptr,
     result = timespec_to_ns(&request, &requested_ns);
     if (result != 0) return result;
     if (timekeeping_get_ns(clock_id, &now_ns) != 0) return -EINVAL;
+    if ((flags & 1) && clock_id == TIMEKEEPING_CLOCK_REALTIME) {
+        frequency = pit_freq ? pit_freq : 1000;
+        for (;;) {
+            generation = descriptor_ready_generation();
+            if (timekeeping_get_ns(clock_id, &now_ns) != 0) return -EINVAL;
+            if (requested_ns <= now_ns) return 0;
+            if (task_has_pending_signals()) return -EINTR;
+            sleep_ns = requested_ns - now_ns;
+            fraction = (sleep_ns % 1000000000ULL * frequency + 999999999ULL) /
+                       1000000000ULL;
+            if (__builtin_mul_overflow(sleep_ns / 1000000000ULL, frequency, &ticks) ||
+                ticks >= UINT64_MAX - fraction)
+                ticks = UINT64_MAX - 1;
+            else
+                ticks += fraction;
+            descriptor_ready_wait_borrowed_keys(generation, ticks, NULL, 0);
+        }
+    }
     if (flags & 1) {
         sleep_ns = requested_ns > now_ns ? requested_ns - now_ns : 0;
     } else {
@@ -1406,8 +1430,12 @@ static int file_lock_set(vfs_node_t *node, uint64_t owner, uint64_t start,
     file_lock_record_t *record;
     file_lock_record_t *removed;
     file_lock_record_t *conflict;
+    file_lock_record_t **link;
+    file_lock_record_t *lock;
+    file_lock_record_t *right;
 
     record = NULL;
+    right = NULL;
     if (type != F_UNLCK) {
         record = (file_lock_record_t *)kmalloc(sizeof(file_lock_record_t));
         if (!record) return -ENOMEM;
@@ -1426,7 +1454,43 @@ static int file_lock_set(vfs_node_t *node, uint64_t owner, uint64_t start,
         conflict = type == F_UNLCK ? NULL :
             file_lock_conflict(node, owner, start, end, type, kind);
         if (!conflict) {
-            removed = file_lock_detach_owned(node, owner, start, end, kind);
+            for (lock = file_locks; lock; lock = lock->next) {
+                if (lock->node == node && lock->owner == owner &&
+                    lock->kind == kind && lock->start < start && lock->end > end)
+                    break;
+            }
+            if (lock && !right) {
+                spin_unlock(&file_locks_lock);
+                right = kmalloc(sizeof(*right));
+                if (!right) {
+                    kfree(record);
+                    return -ENOMEM;
+                }
+                continue;
+            }
+            link = &file_locks;
+            while ((lock = *link) != NULL) {
+                if (lock->node != node || lock->owner != owner ||
+                    lock->kind != kind || !file_lock_overlaps(lock, start, end)) {
+                    link = &lock->next;
+                } else if (lock->start < start) {
+                    if (lock->end > end) {
+                        *right = *lock;
+                        right->start = end;
+                        lock->next = right;
+                        right = NULL;
+                    }
+                    lock->end = start;
+                    link = &lock->next;
+                } else if (lock->end > end) {
+                    lock->start = end;
+                    link = &lock->next;
+                } else {
+                    *link = lock->next;
+                    lock->next = removed;
+                    removed = lock;
+                }
+            }
             if (record) {
                 record->next = file_locks;
                 file_locks = record;
@@ -1435,13 +1499,18 @@ static int file_lock_set(vfs_node_t *node, uint64_t owner, uint64_t start,
         }
         spin_unlock(&file_locks_lock);
         file_lock_free_records(removed);
-        if (!conflict) return 0;
+        if (!conflict) {
+            kfree(right);
+            return 0;
+        }
         if (!wait) {
-            if (record) kfree(record);
+            kfree(record);
+            kfree(right);
             return -EAGAIN;
         }
         if (signal_pending_mask(current_task)) {
-            if (record) kfree(record);
+            kfree(record);
+            kfree(right);
             return -EINTR;
         }
         sleep_ticks(1);

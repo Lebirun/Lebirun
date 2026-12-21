@@ -1,6 +1,7 @@
 #include <lebirun/fs/ext4/ext4.h>
 #include <lebirun/mem_map.h>
 #include <lebirun/tty.h>
+#include <lebirun/vfs.h>
 #include <lebirun/timekeeping.h>
 #include <string.h>
 #include <stdint.h>
@@ -622,62 +623,95 @@ int ext4_create_file(ext4_fs_t *fs, uint32_t parent_ino, const char *name, uint1
     return new_ino;
 }
 
-int ext4_unlink_file(ext4_fs_t *fs, uint32_t parent_ino, const char *name) {
-    uint32_t ino;
+static int ext4_orphan_add(ext4_fs_t *fs, ext4_inode_cache_t *ic, uint32_t ino) {
+    ic->inode.i_dtime = fs->sb.s_last_orphan;
+    ext4_mark_inode_dirty(ic);
+    fs->sb.s_last_orphan = ino;
+    fs->super_dirty = true;
+    return ext4_sync(fs);
+}
+
+static void ext4_orphan_cancel(ext4_fs_t *fs, ext4_inode_cache_t *ic) {
+    fs->sb.s_last_orphan = ic->inode.i_dtime;
+    fs->super_dirty = true;
+    ic->inode.i_dtime = 0;
+    ext4_mark_inode_dirty(ic);
+    ext4_sync(fs);
+}
+
+int ext4_finish_orphan(ext4_fs_t *fs, uint32_t ino) {
     ext4_inode_cache_t *ic;
-    ext4_inode_cache_t *parent;
-    uint64_t file_size;
-    uint32_t old_orphan;
+    ext4_inode_cache_t *previous;
+    uint32_t cursor;
+    uint32_t prev;
+    uint32_t next;
+    uint64_t remaining;
     int inline_symlink;
-    int orphaned;
-    int is_dir;
 
-    if (!name) {
-        return -1;
-    }
-
-    if (ext4_dir_lookup(fs, parent_ino, name, &ino) != 0) {
-        return -1;
-    }
-
-    ic = ext4_get_inode(fs, ino);
-    if (!ic) {
-        return -1;
-    }
-
-    is_dir = (ic->inode.i_mode & 0xF000) == EXT4_S_IFDIR;
-    if (ic->inode.i_links_count == 0 || (is_dir && !ext4_dir_is_empty(fs, ino))) {
-        ext4_release_inode(ic);
-        return -1;
-    }
-
-    orphaned = !is_dir && ic->inode.i_links_count == 1;
-    old_orphan = 0;
-    if (orphaned) {
-        old_orphan = fs->sb.s_last_orphan;
-        ic->inode.i_dtime = old_orphan;
-        ext4_mark_inode_dirty(ic);
-        fs->sb.s_last_orphan = ino;
-        fs->super_dirty = true;
-        if (ext4_sync(fs) != 0) {
+    if (fs->read_only || !fs->sb.s_last_orphan ||
+        ext4_vfs_inode_held(fs, ino, 0)) return 0;
+    prev = 0;
+    cursor = fs->sb.s_last_orphan;
+    remaining = fs->total_inodes;
+    while (cursor && remaining--) {
+        ic = ext4_get_inode(fs, cursor);
+        if (!ic) return -1;
+        next = ic->inode.i_dtime;
+        if (cursor != ino) {
+            ext4_release_inode(ic);
+            prev = cursor;
+            cursor = next;
+            continue;
+        }
+        if (ic->inode.i_links_count) {
+            ext4_release_inode(ic);
+            return 0;
+        }
+        previous = prev ? ext4_get_inode(fs, prev) : NULL;
+        if (prev && !previous) {
             ext4_release_inode(ic);
             return -1;
         }
-    }
-
-    if (ext4_dir_remove_entry(fs, parent_ino, name) != 0) {
-        if (orphaned) {
-            ic->inode.i_dtime = 0;
-            ext4_mark_inode_dirty(ic);
-            fs->sb.s_last_orphan = old_orphan;
-            fs->super_dirty = true;
-            ext4_sync(fs);
+        inline_symlink = (ic->inode.i_mode & 0xF000) == EXT4_S_IFLNK &&
+                         ext4_inode_get_size(&ic->inode) <= sizeof(ic->inode.i_block) &&
+                         ext4_no_data_blocks(fs, &ic->inode);
+        if (!inline_symlink && ext4_truncate_inode(fs, ic, 0) != 0) {
+            ext4_release_inode(ic);
+            if (previous) ext4_release_inode(previous);
+            return -1;
         }
         ext4_release_inode(ic);
-        return -1;
+        if (previous) {
+            previous->inode.i_dtime = next;
+            ext4_mark_inode_dirty(previous);
+        } else {
+            fs->sb.s_last_orphan = next;
+            fs->super_dirty = true;
+        }
+        if (ext4_sync(fs) != 0 || ext4_free_inode(fs, ino) != 0) {
+            if (previous) {
+                previous->inode.i_dtime = ino;
+                ext4_mark_inode_dirty(previous);
+                ext4_release_inode(previous);
+            } else {
+                fs->sb.s_last_orphan = ino;
+                fs->super_dirty = true;
+            }
+            return -1;
+        }
+        if (previous) ext4_release_inode(previous);
+        return ext4_sync(fs);
     }
+    return cursor ? -1 : 0;
+}
 
-    if (is_dir) {
+static int ext4_drop_link(ext4_fs_t *fs, ext4_inode_cache_t *ic,
+                          uint32_t ino, uint32_t parent_ino) {
+    ext4_inode_cache_t *parent;
+    int orphan;
+    int held;
+
+    if ((ic->inode.i_mode & 0xF000) == EXT4_S_IFDIR) {
         ic->inode.i_links_count = 0;
         parent = ext4_get_inode(fs, parent_ino);
         if (parent) {
@@ -688,32 +722,41 @@ int ext4_unlink_file(ext4_fs_t *fs, uint32_t parent_ino, const char *name) {
     } else {
         ic->inode.i_links_count--;
     }
+    orphan = !ic->inode.i_links_count;
+    held = orphan && ext4_vfs_inode_held(fs, ino, 1);
     ext4_mark_inode_dirty(ic);
-    if (ext4_sync(fs) != 0) {
+    ext4_release_inode(ic);
+    if (ext4_sync(fs) != 0) return -1;
+    return orphan && !held ? ext4_finish_orphan(fs, ino) : 0;
+}
+
+int ext4_unlink_file(ext4_fs_t *fs, uint32_t parent_ino, const char *name) {
+    uint32_t ino;
+    ext4_inode_cache_t *ic;
+    int orphan;
+    int is_dir;
+
+    if (!name || ext4_dir_lookup(fs, parent_ino, name, &ino)) return -2;
+    ic = ext4_get_inode(fs, ino);
+    if (!ic) return -5;
+    is_dir = (ic->inode.i_mode & 0xF000) == EXT4_S_IFDIR;
+    if (!ic->inode.i_links_count || (is_dir && !ext4_dir_is_empty(fs, ino))) {
         ext4_release_inode(ic);
-        return -1;
+        return is_dir ? -39 : -5;
     }
 
-    if (ic->inode.i_links_count == 0) {
-        file_size = ext4_inode_get_size(&ic->inode);
-        inline_symlink = ((ic->inode.i_mode & 0xF000) == EXT4_S_IFLNK &&
-                          file_size <= sizeof(ic->inode.i_block) &&
-                          ext4_no_data_blocks(fs, &ic->inode));
-        if (!inline_symlink && ext4_truncate_inode(fs, ic, 0) != 0) {
-            ext4_release_inode(ic);
-            return -1;
-        }
-
+    orphan = is_dir || ic->inode.i_links_count == 1;
+    if (orphan && ext4_orphan_add(fs, ic, ino) != 0) {
+        ext4_orphan_cancel(fs, ic);
         ext4_release_inode(ic);
-        if (ext4_free_inode(fs, ino) != 0) return -1;
-        fs->sb.s_last_orphan = old_orphan;
-        fs->super_dirty = true;
-        return ext4_sync(fs);
-    } else {
-        ext4_release_inode(ic);
+        return -5;
     }
-
-    return 0;
+    if (ext4_dir_remove_entry(fs, parent_ino, name) != 0) {
+        if (orphan) ext4_orphan_cancel(fs, ic);
+        ext4_release_inode(ic);
+        return -5;
+    }
+    return ext4_drop_link(fs, ic, ino, parent_ino);
 }
 
 int ext4_link_file(ext4_fs_t *fs, uint32_t ino, uint32_t parent_ino,
@@ -783,45 +826,84 @@ static void ext4_reparent_dir(ext4_fs_t *fs, uint32_t ino,
 }
 
 int ext4_rename_file(ext4_fs_t *fs, uint32_t old_parent_ino, const char *old_name,
-                     uint32_t new_parent_ino, const char *new_name) {
+                     uint32_t new_parent_ino, const char *new_name, unsigned int flags) {
     uint32_t ino;
     uint32_t existing_ino;
+    uint32_t ancestor;
+    uint32_t parent;
+    uint64_t remaining;
     ext4_inode_cache_t *ic;
+    ext4_inode_cache_t *target;
     uint8_t file_type;
+    uint8_t target_type;
+    int has_target;
+    int orphan;
+    int result;
 
-    if (!old_name || !new_name) {
-        return -1;
-    }
-
-    if (old_parent_ino == new_parent_ino &&
-        strcmp(old_name, new_name) == 0)
-        return 0;
-
-    if (ext4_dir_lookup(fs, old_parent_ino, old_name, &ino) != 0) {
-        return -1;
-    }
+    if (!old_name || !new_name || !strcmp(old_name, ".") ||
+        !strcmp(old_name, "..") || !strcmp(new_name, ".") ||
+        !strcmp(new_name, "..")) return -22;
+    if (ext4_dir_lookup(fs, old_parent_ino, old_name, &ino)) return -2;
+    has_target = !ext4_dir_lookup(fs, new_parent_ino, new_name, &existing_ino);
+    if (has_target && (flags & VFS_RENAME_NOREPLACE)) return -17;
+    if (has_target && existing_ino == ino) return 0;
 
     ic = ext4_get_inode(fs, ino);
-    if (!ic) {
-        return -1;
-    }
+    if (!ic) return -5;
     file_type = ext4_mode_to_type(ic->inode.i_mode);
     ext4_release_inode(ic);
 
-    if (ext4_dir_lookup(fs, new_parent_ino, new_name, &existing_ino) == 0) {
-        if (ext4_unlink_file(fs, new_parent_ino, new_name) != 0)
-            return -1;
+    if (file_type == EXT4_FT_DIR) {
+        ancestor = new_parent_ino;
+        remaining = fs->total_inodes;
+        while (ancestor != EXT4_ROOT_INO && remaining--) {
+            if (ancestor == ino) return -22;
+            if (ext4_dir_lookup(fs, ancestor, "..", &parent) ||
+                parent == ancestor) return -5;
+            ancestor = parent;
+        }
+        if (ancestor != EXT4_ROOT_INO) return -5;
     }
 
-    if (ext4_dir_add_entry(fs, new_parent_ino, new_name, ino, file_type) != 0) {
-        return -1;
+    target = NULL;
+    target_type = 0;
+    orphan = 0;
+    if (has_target) {
+        target = ext4_get_inode(fs, existing_ino);
+        if (!target) return -5;
+        target_type = ext4_mode_to_type(target->inode.i_mode);
+        if ((target_type == EXT4_FT_DIR) != (file_type == EXT4_FT_DIR)) {
+            ext4_release_inode(target);
+            return target_type == EXT4_FT_DIR ? -21 : -20;
+        }
+        if (target_type == EXT4_FT_DIR && !ext4_dir_is_empty(fs, existing_ino)) {
+            ext4_release_inode(target);
+            return -39;
+        }
+        orphan = target_type == EXT4_FT_DIR || target->inode.i_links_count == 1;
+        if (orphan && ext4_orphan_add(fs, target, existing_ino) != 0) {
+            ext4_orphan_cancel(fs, target);
+            ext4_release_inode(target);
+            return -5;
+        }
+        result = ext4_dir_replace_entry(fs, new_parent_ino, new_name, ino, file_type);
+    } else {
+        result = ext4_dir_add_entry(fs, new_parent_ino, new_name, ino, file_type);
     }
-
-    if (ext4_dir_remove_entry(fs, old_parent_ino, old_name) != 0) {
-        ext4_dir_remove_entry(fs, new_parent_ino, new_name);
-        return -1;
+    if (!result && ext4_dir_remove_entry(fs, old_parent_ino, old_name)) {
+        if (target)
+            ext4_dir_replace_entry(fs, new_parent_ino, new_name, existing_ino, target_type);
+        else
+            ext4_dir_remove_entry(fs, new_parent_ino, new_name);
+        result = -5;
+    }
+    if (result) {
+        if (orphan) ext4_orphan_cancel(fs, target);
+        if (target) ext4_release_inode(target);
+        return result;
     }
     if (file_type == EXT4_FT_DIR && old_parent_ino != new_parent_ino)
         ext4_reparent_dir(fs, ino, old_parent_ino, new_parent_ino);
+    if (target) ext4_drop_link(fs, target, existing_ino, new_parent_ino);
     return 0;
 }

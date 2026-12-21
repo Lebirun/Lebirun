@@ -17,7 +17,7 @@ int tcp_connect(tcp_socket_t *sock, ipv4_addr_t dest, uint16_t port, uint64_t ti
 int tcp_connect_start(tcp_socket_t *sock, ipv4_addr_t dest, uint16_t port);
 int tcp_send(tcp_socket_t *sock, uint8_t *data, uint64_t len);
 int tcp_send_mode(tcp_socket_t *sock, uint8_t *data, uint64_t len,
-                  int nonblocking);
+                  int nonblocking, uint64_t timeout_ticks);
 int tcp_can_send(const tcp_socket_t *sock);
 int tcp_receive_closed(const tcp_socket_t *sock);
 int tcp_shutdown_write(tcp_socket_t *sock);

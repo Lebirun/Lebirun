@@ -51,6 +51,13 @@ void vfs_release(vfs_node_t *node)
     }
 }
 
+void vfs_close(vfs_node_t *node)
+{
+    if (!node) return;
+    assert(node->ref_count > 0);
+    if (--node->ref_count == 0) vfs_release(node);
+}
+
 int vfs_node_set_name(vfs_node_t *node, const char *name)
 {
     size_t length = strlen(name);
@@ -180,7 +187,7 @@ static void test_exfat_write_truncate_and_remount(void)
     assert(file->ops->truncate(file, BLKDEV_SECTOR_SIZE) == 0);
     assert(file->ops->truncate(file, 2 * BLKDEV_SECTOR_SIZE) == 0);
     vfs_release(file);
-    assert(root->ops->rename(root, name, root, renamed) == 0);
+    assert(root->ops->rename(root, name, root, renamed, 0) == 0);
     assert(!root->finddir(root, name));
     assert(disk[0][106] & 2);
     assert(exfat->unmount(root) == 0 && !(disk[0][106] & 2));

@@ -2,11 +2,8 @@
 #include <lebirun/debug.h>
 #include <lebirun/common.h>
 #include <lebirun/creds.h>
+#include <lebirun/pit.h>
 #include <stdarg.h>
-
-#define WNOHANG   1
-#define WUNTRACED 2
-#define WCONTINUED 8
 
 #define P_ALL  0
 #define P_PID  1
@@ -60,110 +57,49 @@ static int wait_status_from_exit_code(uint64_t exit_code) {
     return (int)((exit_code & 0xFF) << 8);
 }
 
-static int wait_child(int pid, uint64_t *exit_out, int options) {
-    extern int task_has_pending_signals(void);
-    pid_t pgid_filter;
-    task_t* t;
-    task_t *dead;
-    pid_t dead_pid;
-    uint64_t exit_code;
-    int r;
-    int wait_state;
+static int sys_wait4(int pid, const char *status_ptr, int options,
+                     uint64_t usage_ptr) {
+    task_wait_result_t event;
+    struct rusage usage;
+    uint64_t frequency;
+    pid_t pgid;
+    int status;
+    int result;
 
     if (!current_task) return -ESRCH;
-    current_task->wait_options = (uint8_t)(options & (WUNTRACED | WCONTINUED));
-
-    pgid_filter = 0;
-    if (pid == 0) {
-        pgid_filter = current_task->pgid ? current_task->pgid : current_task->pid;
-        pid = -(int)pgid_filter;
-    }
-
-    if (pid > 0) {
-        if (options & WNOHANG) {
-            t = task_find((pid_t)pid);
-            if (!t || t->ppid != current_task->pid || t->thread)
-                return -ECHILD;
-            if (t->state != TASK_DEAD && !task_stop_pending(t)) return 0;
-        }
-
-        exit_code = 0;
-        r = task_wait_child_pid((pid_t)pid, current_task->pid, &exit_code);
-        if (r == -EINTR) return -EINTR;
-        if (r != 0) return -ECHILD;
-
-        reap_dead_tasks();
-        *exit_out = exit_code;
-        return (int)pid;
-    }
-
+    options &= TASK_WNOHANG | TASK_WSTOPPED | TASK_WCONTINUED;
+    pgid = 0;
+    if (pid == 0) pgid = current_task->pgid ? current_task->pgid : current_task->pid;
     if (pid < -1) {
-        pgid_filter = (pid_t)(-pid);
+        if (pid == INT32_MIN) return -ESRCH;
+        pgid = -pid;
     }
-
-    if (pid != -1 && pid >= 0) {
-        return -EINVAL;
+    result = task_wait_child(pid, pgid, options | TASK_WEXITED | TASK_WTRACE,
+                             &event);
+    if (result <= 0) return result;
+    status = wait_status_from_exit_code(event.status);
+    if (status_ptr && copy_to_user((void *)status_ptr, &status, sizeof(status)) < 0)
+        return -EFAULT;
+    if (usage_ptr) {
+        memset(&usage, 0, sizeof(usage));
+        frequency = pit_freq ? pit_freq : 1000;
+        usage.ru_utime.tv_sec = event.utime / frequency;
+        usage.ru_utime.tv_usec = event.utime % frequency * 1000000 / frequency;
+        usage.ru_stime.tv_sec = event.stime / frequency;
+        usage.ru_stime.tv_usec = event.stime % frequency * 1000000 / frequency;
+        usage.ru_maxrss = event.maxrss;
+        usage.ru_minflt = event.minflt;
+        usage.ru_majflt = event.majflt;
+        usage.ru_nvcsw = event.nvcsw;
+        usage.ru_nivcsw = event.nivcsw;
+        if (copy_to_user((void *)(uintptr_t)usage_ptr, &usage, sizeof(usage)) < 0)
+            return -EFAULT;
     }
-
-    if (!task_has_child_of(current_task->pid, pgid_filter)) {
-        return -ECHILD;
-    }
-
-    for (;;) {
-        dead = task_find_dead_child_of(current_task->pid, pgid_filter);
-        if (dead) {
-            dead_pid = dead->pid;
-            exit_code = 0;
-            r = task_join(dead, &exit_code);
-            if (r != 0) return -ECHILD;
-
-            if (!(exit_code & (TASK_WAIT_STOPPED | TASK_WAIT_CONTINUED)))
-                dead->waited = 1;
-            reap_dead_tasks();
-            *exit_out = exit_code;
-            return (int)dead_pid;
-        }
-
-        if (options & WNOHANG) {
-            return 0;
-        }
-
-        wait_state = task_prepare_wait_any_child(current_task->pid, pgid_filter);
-        if (wait_state < 0) {
-            return -ECHILD;
-        }
-        if (wait_state > 0) {
-            continue;
-        }
-        schedule();
-        task_finish_wait_any_child();
-        if (task_has_pending_signals()) {
-            dead = task_find_dead_child_of(current_task->pid, pgid_filter);
-            if (dead) {
-                continue;
-            }
-            return -EINTR;
-        }
-    }
+    return result;
 }
 
 static int sys_waitpid(int pid, const char *status_ptr, int options) {
-    uint64_t exit_code;
-    int status;
-    int r;
-
-    exit_code = 0;
-    r = wait_child(pid, &exit_code, options);
-    if (r > 0 && status_ptr) {
-        status = wait_status_from_exit_code(exit_code);
-        if (copy_to_user((void *)(uintptr_t)status_ptr, &status,
-                         sizeof(int)) < 0) return -EFAULT;
-    }
-    return r;
-}
-
-static int sys_wait4(int pid, const char *status_ptr, int options) {
-    return sys_waitpid(pid, status_ptr, options);
+    return sys_wait4(pid, status_ptr, options, 0);
 }
 
 struct siginfo_k {
@@ -181,12 +117,18 @@ static int sys_waitid(int idtype, const char *id_ptr, uint64_t infop,
                       int options) {
     int id;
     int pid;
+    pid_t pgid;
     int r;
     uint64_t exit_code;
+    task_wait_result_t event;
     struct siginfo_k local_info;
 
     id = (int)(uintptr_t)id_ptr;
-    if (!(options & (2 | 4 | 8))) return -EINVAL;
+    if (!current_task) return -ESRCH;
+    if (!(options & (TASK_WEXITED | TASK_WSTOPPED | TASK_WCONTINUED)) ||
+        (options & ~(TASK_WEXITED | TASK_WSTOPPED | TASK_WCONTINUED |
+                     TASK_WNOHANG | TASK_WNOWAIT))) return -EINVAL;
+    pgid = 0;
     if (idtype == P_PID) {
         if (id <= 0) return -EINVAL;
         pid = id;
@@ -194,17 +136,19 @@ static int sys_waitid(int idtype, const char *id_ptr, uint64_t infop,
         pid = -1;
     } else if (idtype == P_PGID) {
         if (id < 0) return -EINVAL;
-        pid = id ? -id : 0;
+        pid = -1;
+        pgid = id ? id : (current_task->pgid ? current_task->pgid : current_task->pid);
     } else {
         return -EINVAL;
     }
-    exit_code = 0;
-    r = wait_child(pid, &exit_code, options & (WNOHANG | WUNTRACED | WCONTINUED));
+    r = task_wait_child(pid, pgid, options, &event);
     if (r < 0) return r;
     memset(&local_info, 0, sizeof(local_info));
     if (r > 0) {
         local_info.si_signo = 17;
         local_info.si_pid = r;
+        local_info.si_uid = (int)event.uid;
+        exit_code = event.status;
         if (exit_code & TASK_WAIT_CONTINUED) {
             local_info.si_code = 6;
             local_info.si_status = 18;

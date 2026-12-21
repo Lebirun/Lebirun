@@ -314,10 +314,17 @@ static uint64_t fat_vfs_write(vfs_node_t *node, uint64_t offset, uint64_t size,
 }
 
 static void fat_vfs_close(vfs_node_t *node) {
+    fat_node_t *entry;
+    vfs_node_t *parent;
+
     if (!node || node->ref_count != 0) return;
+    entry = node->private_data;
+    parent = entry->has_entry && VFS_GET_TYPE(node->flags) == VFS_DIRECTORY ?
+             node->parent : NULL;
     fat_flush_entry(node);
     vfs_node_release_name(node);
     kfree(node);
+    vfs_close(parent);
 }
 
 static int fat_vfs_readdir_next(vfs_node_t *node, uint64_t *cookie,
@@ -371,6 +378,10 @@ static vfs_node_t *fat_vfs_finddir(vfs_node_t *node, const char *name) {
     mutex_lock(&priv->fs->lock);
     if (!fat_dir_lookup(priv->fs, priv->dir_cluster, priv->is_root, name, &f))
         r = fat_make_node(priv->fs, name, &f);
+    if (r && VFS_GET_TYPE(r->flags) == VFS_DIRECTORY) {
+        r->parent = node;
+        __atomic_add_fetch(&node->ref_count, 1, __ATOMIC_ACQ_REL);
+    }
     mutex_unlock(&priv->fs->lock);
     return r;
 }
@@ -609,17 +620,19 @@ fail:
 }
 
 static int fat_vfs_rename(vfs_node_t *old_parent, const char *old_name,
-                          vfs_node_t *new_parent, const char *new_name) {
+                          vfs_node_t *new_parent, const char *new_name, unsigned int flags) {
     fat_node_t *o = (fat_node_t *)old_parent->private_data;
     fat_node_t *d;
     fat_fs_t *fs;
     fat_found_t e;
     fat_found_t t;
     fat_entry_t up;
+    fat_entry_t replacement;
     uint64_t lba;
     uint32_t off;
     int same_dir;
     int dir;
+    int replace;
     int r = -1;
 
     if (!o || !old_name || !new_parent || !new_name ||
@@ -633,24 +646,40 @@ static int fat_vfs_rename(vfs_node_t *old_parent, const char *old_name,
     if (fat_dir_lookup(fs, o->dir_cluster, o->is_root, old_name, &e) != 0 ||
         (r = fat_dir_lookup(fs, d->dir_cluster, d->is_root, new_name, &t)) < 0)
         goto out;
+    if (!r && (flags & VFS_RENAME_NOREPLACE)) {
+        r = -17;
+        goto out;
+    }
+    if (!r && same_dir && t.idx == e.idx && !strcmp(old_name, new_name))
+        goto out;
     dir = fat_is_dir(&e.e);
-    if (!r && (!same_dir || t.idx != e.idx)) {
+    replace = !r && (!same_dir || t.idx != e.idx);
+    if (replace) {
         if (fat_is_dir(&t.e) != dir) {
             r = dir ? -20 : -21;
             goto out;
         }
-        if ((r = fat_dir_empty(fs, &t)) <= 0) {
+        r = fat_dir_empty(fs, &t);
+        if (r <= 0) {
             r = r ? -1 : -39;
             goto out;
         }
-        if ((r = fat_dir_remove(fs, d->dir_cluster, d->is_root, &t)) != 0)
+        replacement = t.e;
+        memcpy(replacement.raw + 13, e.e.raw + 13, FAT_ENTRY_SIZE - 13);
+        replacement.raw[11] = e.e.raw[11];
+        r = fat_dir_emit(fs, t.lba, t.off, &replacement);
+        if (r) goto out;
+        r = fat_dir_remove(fs, o->dir_cluster, o->is_root, &e);
+        if (r) {
+            fat_dir_emit(fs, t.lba, t.off, &t.e);
             goto out;
+        }
         fat_free_chain(fs, fat_file_cluster(&t.e));
-    }
-    if ((r = fat_dir_create(fs, d->dir_cluster, d->is_root, new_name, e.e.raw,
-                            NULL, NULL)) != 0 ||
-        (r = fat_dir_remove(fs, o->dir_cluster, o->is_root, &e)) != 0)
+    } else if ((r = fat_dir_create(fs, d->dir_cluster, d->is_root, new_name,
+                                   e.e.raw, NULL, NULL)) != 0 ||
+               (r = fat_dir_remove(fs, o->dir_cluster, o->is_root, &e)) != 0) {
         goto out;
+    }
     if (dir && !same_dir &&
         !fat_dir_slot(fs, fat_file_cluster(&e.e), 0, 1, &lba, &off, NULL) &&
         !fat_read_entry(fs, lba, off, &up) && up.raw[0] == '.' &&
@@ -718,6 +747,7 @@ static int fat_do_unmount(vfs_node_t *mountpoint) {
     if (!mountpoint) return -1;
     priv = (fat_node_t *)mountpoint->private_data;
     if (!priv) return -1;
+    if (__atomic_load_n(&mountpoint->ref_count, __ATOMIC_ACQUIRE) != 1) return -16;
     fs = priv->fs;
     __atomic_sub_fetch(&mountpoint->ref_count, 1, __ATOMIC_ACQ_REL);
     vfs_release(mountpoint);

@@ -10,7 +10,7 @@
 #define AT_EACCESS          0x200
 #define AT_NO_AUTOMOUNT     0x800
 #define AT_EMPTY_PATH       0x1000
-#define RENAME_NOREPLACE    1
+#define RENAME_NOREPLACE    VFS_RENAME_NOREPLACE
 #define RENAME_EXCHANGE     2
 #define UTIME_NOW  1073741823L
 #define UTIME_OMIT 1073741822L
@@ -36,8 +36,9 @@ static char *resolve_at_path_alloc(int dirfd, const char *pathname) {
     if (input[0] == '/') return input;
     base_alloc = NULL;
     if (dirfd == AT_FDCWD) {
-        base = current_task && current_task->cwd && current_task->cwd[0] ?
-               current_task->cwd : "/";
+        result = task_cwd_path(current_task, input);
+        kfree(input);
+        return result;
     } else {
         if (!current_task || dirfd < 0 ||
             dirfd >= current_task->fds_capacity ||
@@ -128,9 +129,10 @@ static int sys_openat(int dirfd, const char *pathname, int flags, int mode) {
     if (!path) return -EFAULT;
     return syscall_vfs_open_resolved(path, flags, mode);
 }
-static int sys_mkdirat(int dirfd, const char *pathname, int mode) {
+int syscall_mkdirat(int dirfd, const char *pathname, int mode) {
     char *path;
     char *parent_path;
+    size_t length;
     char *dirname;
     vfs_node_t *parent;
     int result;
@@ -141,6 +143,8 @@ static int sys_mkdirat(int dirfd, const char *pathname, int mode) {
         kfree(path);
         return -ESRCH;
     }
+    length = strlen(path);
+    while (length > 1 && path[length - 1] == '/') path[--length] = '\0';
     result = split_at_path_alloc(path, &parent_path, &dirname);
     kfree(path);
     if (result != 0) return result;
@@ -276,6 +280,7 @@ static int sys_fchownat(int dirfd, const char *pathname, int owner,
 static int sys_unlinkat(int dirfd, const char *pathname, int flags) {
     char *path;
     char *parent_path;
+    size_t length;
     char *filename;
     int r;
     vfs_node_t *parent;
@@ -287,6 +292,12 @@ static int sys_unlinkat(int dirfd, const char *pathname, int flags) {
         kfree(path);
         return -ESRCH;
     }
+    length = strlen(path);
+    if (!(flags & AT_REMOVEDIR) && path[length - 1] == '/') {
+        kfree(path);
+        return -ENOTDIR;
+    }
+    while (length > 1 && path[length - 1] == '/') path[--length] = '\0';
     r = split_at_path_alloc(path, &parent_path, &filename);
     kfree(path);
     if (r != 0) return r;
@@ -317,119 +328,70 @@ static int sys_rmdir(const char *pathname, const char *unused1, int unused2) {
     return sys_unlinkat(AT_FDCWD, pathname, AT_REMOVEDIR);
 }
 
-int syscall_renameat(int olddirfd, const char *oldpath, int newdirfd,
-                     const char *newpath_arg) {
+static int renameat_flags(int olddirfd, const char *oldpath, int newdirfd,
+                          const char *newpath, unsigned int flags) {
     char *old_path;
     char *new_path;
     char *old_parent_path;
     char *new_parent_path;
     char *old_name;
     char *new_name;
-    vfs_node_t *old_node;
     vfs_node_t *old_parent;
     vfs_node_t *new_parent;
-    vfs_node_t *held;
-    int r;
-
-    if (!oldpath || !newpath_arg) return -EFAULT;
+    int result;
 
     old_path = resolve_at_path_alloc(olddirfd, oldpath);
     if (!old_path) return -EFAULT;
-
-    new_path = resolve_at_path_alloc(newdirfd, newpath_arg);
+    new_path = resolve_at_path_alloc(newdirfd, newpath);
     if (!new_path) {
         kfree(old_path);
         return -EFAULT;
     }
-    if (strcmp(old_path, new_path) == 0) {
-        kfree(old_path);
+    result = split_at_path_alloc(old_path, &old_parent_path, &old_name);
+    kfree(old_path);
+    if (result != 0) {
         kfree(new_path);
-        return 0;
+        return result;
     }
-    r = (int)strlen(old_path);
-    if (strncmp(new_path, old_path, (size_t)r) == 0 && new_path[r] == '/') {
-        kfree(old_path);
-        kfree(new_path);
-        return -EINVAL;
-    }
-
-    old_node = vfs_namei(old_path);
-    if (!old_node) {
-        kfree(old_path);
-        kfree(new_path);
-        return -ENOENT;
-    }
-    r = at_path_write_check(old_path);
-    if (r == 0) r = at_path_write_check(new_path);
-    if (r < 0) {
-        vfs_release(old_node);
-        kfree(old_path);
-        kfree(new_path);
-        return r;
-    }
-
-    r = split_at_path_alloc(old_path, &old_parent_path, &old_name);
-    if (r != 0) {
-        vfs_release(old_node);
-        kfree(old_path);
-        kfree(new_path);
-        return r;
-    }
-    old_parent = old_node->parent;
-    held = old_parent ? NULL : vfs_namei(old_parent_path);
-    if (held) old_parent = held;
-    kfree(old_parent_path);
-    if (!old_parent || !old_parent->ops || !old_parent->ops->rename) {
-        r = ramfs_err_to_errno(ramfs_rename(old_path, new_path));
-        vfs_release(held);
-        vfs_release(old_node);
+    result = split_at_path_alloc(new_path, &new_parent_path, &new_name);
+    kfree(new_path);
+    if (result != 0) {
+        kfree(old_parent_path);
         kfree(old_name);
-        kfree(old_path);
-        kfree(new_path);
-        return r;
-    }
-    r = split_at_path_alloc(new_path, &new_parent_path, &new_name);
-    if (r != 0) {
-        vfs_release(held);
-        vfs_release(old_node);
-        kfree(old_name);
-        kfree(old_path);
-        kfree(new_path);
-        return r;
+        return result;
     }
 
+    old_parent = vfs_namei(old_parent_path);
+    if (old_parent) vfs_open(old_parent, 0);
     new_parent = vfs_namei(new_parent_path);
+    if (new_parent) vfs_open(new_parent, 0);
+    kfree(old_parent_path);
     kfree(new_parent_path);
-    if (!new_parent) {
-        vfs_release(held);
-        vfs_release(old_node);
-        kfree(old_name);
-        kfree(new_name);
-        kfree(old_path);
-        kfree(new_path);
-        return -ENOENT;
+    if (!old_parent || !new_parent) {
+        result = -ENOENT;
+    } else if ((vfs_get_mount_flags_for_node(old_parent) |
+                vfs_get_mount_flags_for_node(new_parent)) & VFS_MS_RDONLY) {
+        result = -EROFS;
+    } else {
+        result = vfs_dir_write_check(old_parent, old_name);
+        if (!result) result = vfs_dir_write_check(new_parent, new_name);
+        if (!result) {
+            if (flags & RENAME_EXCHANGE)
+                result = vfs_exchange(old_parent, old_name, new_parent, new_name);
+            else
+                result = vfs_rename(old_parent, old_name, new_parent, new_name, flags);
+        }
     }
-    if ((vfs_get_mount_flags_for_node(old_parent) & VFS_MS_RDONLY) ||
-        (vfs_get_mount_flags_for_node(new_parent) & VFS_MS_RDONLY)) {
-        vfs_release(new_parent);
-        vfs_release(held);
-        vfs_release(old_node);
-        kfree(old_name);
-        kfree(new_name);
-        kfree(old_path);
-        kfree(new_path);
-        return -EROFS;
-    }
-
-    r = vfs_rename(old_parent, old_name, new_parent, new_name);
-    vfs_release(held);
-    vfs_release(old_node);
-    vfs_release(new_parent);
+    vfs_close(old_parent);
+    vfs_close(new_parent);
     kfree(old_name);
     kfree(new_name);
-    kfree(old_path);
-    kfree(new_path);
-    return r;
+    return result;
+}
+
+int syscall_renameat(int olddirfd, const char *oldpath, int newdirfd,
+                     const char *newpath) {
+    return renameat_flags(olddirfd, oldpath, newdirfd, newpath, 0);
 }
 
 int syscall_linkat(int olddirfd, const char *oldpath, int newdirfd,
@@ -864,102 +826,15 @@ out:
 
 static int sys_renameat2(int olddirfd, const char *oldpath, int newdirfd,
                          const char *newpath, int flags) {
-    char *old_parent_path;
-    char *new_parent_path;
-    char *old_name;
-    char *new_name;
-    char *old_path;
-    char *path;
-    vfs_node_t *target;
-    vfs_node_t *old_parent;
-    vfs_node_t *new_parent;
-    int result;
-
     if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE)) return -EINVAL;
     if ((flags & RENAME_NOREPLACE) && (flags & RENAME_EXCHANGE))
         return -EINVAL;
-    if (flags & RENAME_EXCHANGE) {
-        old_path = resolve_at_path_alloc(olddirfd, oldpath);
-        if (!old_path) return -EFAULT;
-        path = resolve_at_path_alloc(newdirfd, newpath);
-        if (!path) {
-            kfree(old_path);
-            return -EFAULT;
-        }
-        result = split_at_path_alloc(old_path, &old_parent_path, &old_name);
-        if (result != 0) {
-            kfree(old_path);
-            kfree(path);
-            return result;
-        }
-        result = split_at_path_alloc(path, &new_parent_path, &new_name);
-        if (result != 0) {
-            kfree(old_parent_path);
-            kfree(old_name);
-            kfree(old_path);
-            kfree(path);
-            return result;
-        }
-        target = vfs_namei(old_path);
-        if (!target) {
-            result = -ENOENT;
-            goto exchange_free_names;
-        }
-        vfs_release(target);
-        target = vfs_namei(path);
-        if (!target) {
-            result = -ENOENT;
-            goto exchange_free_names;
-        }
-        vfs_release(target);
-        old_parent = vfs_namei(old_parent_path);
-        new_parent = vfs_namei(new_parent_path);
-        if (!old_parent || !new_parent) {
-            if (old_parent) vfs_release(old_parent);
-            if (new_parent) vfs_release(new_parent);
-            result = -ENOENT;
-            goto exchange_free_names;
-        }
-        result = (vfs_get_mount_flags_for_node(old_parent) |
-                  vfs_get_mount_flags_for_node(new_parent)) & VFS_MS_RDONLY ?
-                 -EROFS : vfs_dir_write_check(old_parent, old_name);
-        if (result == 0) result = vfs_dir_write_check(new_parent, new_name);
-        if (result != 0) {
-            vfs_release(old_parent);
-            vfs_release(new_parent);
-            goto exchange_free_names;
-        }
-        result = vfs_exchange(old_parent, old_name, new_parent, new_name);
-        vfs_release(old_parent);
-        vfs_release(new_parent);
-        if (result == -1) result = -EXDEV;
-        else if (result != 0) result = -EINVAL;
-        else result = 0;
-exchange_free_names:
-        kfree(old_parent_path);
-        kfree(new_parent_path);
-        kfree(old_name);
-        kfree(new_name);
-        kfree(old_path);
-        kfree(path);
-        return result;
-    }
-    if (flags & RENAME_NOREPLACE) {
-        path = resolve_at_path_alloc(newdirfd, newpath);
-        if (!path) return -EFAULT;
-        target = vfs_namei(path);
-        kfree(path);
-        if (target) {
-            vfs_release(target);
-            return -EEXIST;
-        }
-    }
-    return syscall_renameat(olddirfd, oldpath, newdirfd, newpath);
+    return renameat_flags(olddirfd, oldpath, newdirfd, newpath, flags);
 }
 
 void syscalls_at_init(void) {
     syscall_table_set(SYSCALL_OPENAT, (void *)(sys_openat));
-    syscall_table_set(SYSCALL_MKDIRAT, (void *)(sys_mkdirat));
+    syscall_table_set(SYSCALL_MKDIRAT, (void *)(syscall_mkdirat));
     syscall_table_set(SYSCALL_MKNODAT, (void *)(sys_mknodat));
     syscall_table_set(SYSCALL_FCHOWNAT, (void *)(sys_fchownat));
     syscall_table_set(SYSCALL_UNLINKAT, (void *)(sys_unlinkat));

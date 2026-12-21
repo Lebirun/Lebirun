@@ -152,6 +152,10 @@ uint32_t ext4_jsb_csum(const uint8_t *jsb);
 int ext4_dir_lookup(ext4_fs_t *fs, uint32_t dir_ino, const char *name, uint32_t *result_ino);
 int ext4_dir_add_entry(ext4_fs_t *fs, uint32_t dir_ino, const char *name, uint32_t ino, uint8_t file_type);
 int ext4_dir_remove_entry(ext4_fs_t *fs, uint32_t dir_ino, const char *name);
+int ext4_dir_replace_entry(ext4_fs_t *fs, uint32_t dir_ino, const char *name,
+                           uint32_t ino, uint8_t type);
+int ext4_vfs_inode_held(ext4_fs_t *fs, uint32_t ino, int orphaned);
+int ext4_finish_orphan(ext4_fs_t *fs, uint32_t ino);
 int ext4_dir_iterate(ext4_fs_t *fs, uint32_t dir_ino, int (*callback)(ext4_dir_entry_t *, void *), void *ctx);
 int ext4_dir_is_empty(ext4_fs_t *fs, uint32_t dir_ino);
 int ext4_dir_get_entry(ext4_fs_t *fs, uint32_t dir_ino, uint32_t index, ext4_dir_entry_t *entry);

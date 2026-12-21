@@ -128,8 +128,12 @@ static vfs_node_t *core_create(task_t *task) {
     vfs_node_t *parent;
     vfs_node_t *node;
     char name[32];
+    char *cwd;
 
-    parent = vfs_namei(task->cwd ? task->cwd : "/");
+    cwd = task_cwd_path(task, NULL);
+    if (!cwd) return NULL;
+    parent = vfs_namei(cwd);
+    kfree(cwd);
     if (!parent) return NULL;
     if (vfs_check_perm(parent, VFS_PERM_WRITE | VFS_PERM_EXEC) < 0 ||
         (vfs_get_mount_flags_for_node(parent) & VFS_MS_RDONLY)) {

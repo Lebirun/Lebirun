@@ -294,7 +294,7 @@ static int overlay_vfs_mkdir(vfs_node_t *parent, const char *name, uint64_t perm
 static int overlay_vfs_symlink(vfs_node_t *parent, const char *name, const char *target);
 static int overlay_vfs_unlink(vfs_node_t *parent, const char *name);
 static int overlay_vfs_rename(vfs_node_t *old_parent, const char *old_name,
-                              vfs_node_t *new_parent, const char *new_name);
+                              vfs_node_t *new_parent, const char *new_name, unsigned int flags);
 static int overlay_vfs_truncate(vfs_node_t *node, uint64_t length);
 static int overlay_vfs_seek_sparse(vfs_node_t *node, uint64_t *offset, int whence);
 static int overlay_vfs_chmod(vfs_node_t *node, uint64_t mode);
@@ -898,17 +898,16 @@ static vfs_node_t *overlay_vfs_finddir(vfs_node_t *node, const char *name) {
     lower_result = NULL;
     mutex_unlock(&overlay_node_lock);
 
-    if (upper_dir && overlay_check_whiteout(upper_dir, name)) {
-        return NULL;
-    }
-
     if (upper_dir) {
         upper_result = vfs_finddir(upper_dir, name);
         if (upper_result)
             vfs_open(upper_result, 0);
     }
 
-    if (lower_dir) {
+    if (!upper_result && upper_dir && overlay_check_whiteout(upper_dir, name))
+        return NULL;
+
+    if (lower_dir && (!upper_dir || !overlay_check_whiteout(upper_dir, name))) {
         lower_result = vfs_finddir(lower_dir, name);
         if (lower_result)
             vfs_open(lower_result, 0);
@@ -1086,69 +1085,87 @@ static int overlay_vfs_symlink(vfs_node_t *parent, const char *name, const char 
     return overlay_ramfs_result(ret);
 }
 
+static int overlay_directory_empty(vfs_node_t *node) {
+    uint64_t i;
+    dirent_t *entry;
+    const char *name;
+
+    for (i = 0; (entry = vfs_readdir(node, i)); i++) {
+        name = vfs_dirent_name(entry);
+        if (strcmp(name, ".") && strcmp(name, "..")) return 0;
+    }
+    return 1;
+}
+
 static int overlay_vfs_unlink(vfs_node_t *parent, const char *name) {
     overlay_node_t *onode;
+    overlay_node_t *entry;
+    vfs_node_t *target;
     vfs_node_t *upper_dir;
-    vfs_node_t *lower_dir;
-    vfs_node_t *in_upper;
-    vfs_node_t *in_lower;
-    char *wh_path;
+    char *whiteout;
     char *parent_path;
-    int has_upper;
-    int has_lower;
+    int created;
     int ret;
 
-    if (!parent || !name) return -1;
-    
-    onode = (overlay_node_t *)parent->private_data;
-    if (!onode) return -1;
-    
-    upper_dir = onode->upper_node;
-    lower_dir = onode->lower_node;
-    
-    in_upper = upper_dir ? vfs_finddir(upper_dir, name) : NULL;
-    in_lower = lower_dir ? vfs_finddir(lower_dir, name) : NULL;
-    has_upper = in_upper != NULL;
-    has_lower = in_lower != NULL;
-    if (in_upper) vfs_release(in_upper);
-    if (in_lower) vfs_release(in_lower);
-
-    if (has_upper && upper_dir->ops && upper_dir->ops->unlink) {
-        ret = upper_dir->ops->unlink(upper_dir, name);
-        if (ret != 0) {
-            return overlay_ramfs_result(ret);
-        }
+    if (!parent || !name || !(onode = parent->private_data)) return -EINVAL;
+    target = overlay_vfs_finddir(parent, name);
+    if (!target) return -ENOENT;
+    vfs_open(target, 0);
+    entry = target->private_data;
+    parent_path = NULL;
+    whiteout = NULL;
+    created = 0;
+    ret = 0;
+    if (VFS_GET_TYPE(target->flags) == VFS_DIRECTORY &&
+        !overlay_directory_empty(target)) {
+        ret = -ENOTEMPTY;
+        goto out;
     }
-
-    if (has_lower) {
+    if (entry->lower_node) {
         parent_path = vfs_get_path_alloc(parent);
-        if (!parent_path) {
-            return -1;
+        whiteout = overlay_join_path(parent_path, OVERLAY_WHITEOUT_PREFIX, name);
+        if (!whiteout) {
+            ret = -ENOMEM;
+            goto out;
         }
-        wh_path = overlay_join_path(parent_path, OVERLAY_WHITEOUT_PREFIX,
-                                    name);
-        kfree(parent_path);
-        if (!wh_path) {
-            return -1;
+        overlay_ensure_upper_dirs(whiteout);
+        ret = ramfs_create_file(whiteout, 0644);
+        if (ret && ret != RAMFS_ERR_EXIST) {
+            ret = overlay_ramfs_result(ret);
+            goto out;
         }
-        ret = ramfs_create_file(wh_path, 0644);
-        kfree(wh_path);
-        if (ret != 0 && ret != RAMFS_ERR_EXIST) {
-            return overlay_ramfs_result(ret);
+        created = !ret;
+        ret = 0;
+        overlay_attach_upper_node(onode, parent_path);
+    }
+    if (entry->upper_node) {
+        upper_dir = onode->upper_node;
+        ret = upper_dir ?
+              ramfs_unlink_vfs_node(upper_dir, name, OVERLAY_WHITEOUT_PREFIX) :
+              -EIO;
+        if (ret) {
+            if (created) ramfs_unlink(whiteout);
+            goto out;
         }
     }
 
     ov_cache_invalidate(parent, name);
     overlay_reset_readdir(onode);
-    return 0;
+out:
+    kfree(parent_path);
+    kfree(whiteout);
+    vfs_close(target);
+    return ret;
 }
 
 static int overlay_vfs_rename(vfs_node_t *old_parent, const char *old_name,
-                              vfs_node_t *new_parent, const char *new_name) {
+                              vfs_node_t *new_parent, const char *new_name, unsigned int flags) {
     overlay_node_t *old_parent_node;
     overlay_node_t *new_parent_node;
     overlay_node_t *source_node;
     vfs_node_t *source;
+    vfs_node_t *target;
+    int directory;
     char *old_parent_path;
     char *new_parent_path;
     char *old_path;
@@ -1161,14 +1178,41 @@ static int overlay_vfs_rename(vfs_node_t *old_parent, const char *old_name,
     if (!old_parent || !old_name || !new_parent || !new_name) return -1;
     old_parent_node = (overlay_node_t *)old_parent->private_data;
     new_parent_node = (overlay_node_t *)new_parent->private_data;
-    if (!old_parent_node || !new_parent_node) return -1;
+    if (new_parent->ops != &overlay_dir_ops) return -EXDEV;
+    if (!old_parent_node || !new_parent_node) return -EINVAL;
 
     source = vfs_finddir(old_parent, old_name);
-    if (!source) return -2;
+    if (!source) return -ENOENT;
+    vfs_open(source, 0);
     source_node = (overlay_node_t *)source->private_data;
     if (!source_node) {
-        vfs_release(source);
+        vfs_close(source);
         return -1;
+    }
+
+    if (old_parent == new_parent && !strcmp(old_name, new_name)) {
+        vfs_close(source);
+        return flags & VFS_RENAME_NOREPLACE ? -EEXIST : 0;
+    }
+    directory = VFS_GET_TYPE(source->flags) == VFS_DIRECTORY;
+    if (directory && source_node->lower_node) {
+        vfs_close(source);
+        return -EXDEV;
+    }
+    target = overlay_vfs_finddir(new_parent, new_name);
+    if (target) {
+        vfs_open(target, 0);
+        ret = 0;
+        if (flags & VFS_RENAME_NOREPLACE) ret = -EEXIST;
+        else if ((VFS_GET_TYPE(target->flags) == VFS_DIRECTORY) != directory)
+            ret = directory ? -ENOTDIR : -EISDIR;
+        else if (directory && !overlay_directory_empty(target))
+            ret = -ENOTEMPTY;
+        vfs_close(target);
+        if (ret) {
+            vfs_close(source);
+            return ret;
+        }
     }
 
     old_parent_path = vfs_get_path_alloc(old_parent);
@@ -1202,13 +1246,14 @@ static int overlay_vfs_rename(vfs_node_t *old_parent, const char *old_name,
         whiteout_created = ret == 0;
     }
 
-    ret = ramfs_rename(old_path, new_path);
+    ret = ramfs_rename(old_path, new_path, flags);
     if (ret != 0) {
         if (whiteout_created) ramfs_unlink(whiteout_path);
         ret = overlay_ramfs_result(ret);
         goto rename_free_paths;
     }
 
+    overlay_attach_upper_node(new_parent_node, new_parent_path);
     ov_cache_invalidate(old_parent, old_name);
     ov_cache_invalidate(new_parent, new_name);
     overlay_reset_readdir(old_parent_node);
@@ -1222,7 +1267,7 @@ rename_free_paths:
     if (old_path) kfree(old_path);
     if (new_path) kfree(new_path);
     if (whiteout_path) kfree(whiteout_path);
-    vfs_release(source);
+    vfs_close(source);
     return ret;
 }
 

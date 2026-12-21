@@ -61,7 +61,7 @@ static int ramfs_vfs_create(vfs_node_t *parent, const char *name, uint64_t flags
 static int ramfs_vfs_unlink(vfs_node_t *parent, const char *name);
 static int ramfs_vfs_mkdir(vfs_node_t *parent, const char *name, uint64_t perms);
 static int ramfs_vfs_rename(vfs_node_t *old_parent, const char *old_name, 
-                            vfs_node_t *new_parent, const char *new_name);
+                            vfs_node_t *new_parent, const char *new_name, unsigned int flags);
 static void ramfs_setup_vfs_file_callbacks(vfs_node_t *vn);
 static void ramfs_setup_vfs_dir_callbacks(vfs_node_t *vn);
 static int ramfs_limits_fits(ramfs_limits_t *lim, uint64_t bytes,
@@ -1140,7 +1140,7 @@ int ramfs_truncate(const char *path, uint64_t length) {
 
 static int ramfs_rename_locked(ramfs_node_t *old_parent, const char *old_name,
                                ramfs_node_t *new_parent, const char *new_name,
-                               vfs_node_t *new_parent_vfs) {
+                               vfs_node_t *new_parent_vfs, unsigned int flags) {
     ramfs_node_t *node;
     ramfs_node_t *existing;
     ramfs_node_t *ancestor;
@@ -1158,6 +1158,7 @@ static int ramfs_rename_locked(ramfs_node_t *old_parent, const char *old_name,
     if (!node) return RAMFS_ERR_NOENT;
     new_len = strlen(new_name);
     existing = ramfs_find_child_length(new_parent, new_name, new_len);
+    if (existing && (flags & VFS_RENAME_NOREPLACE)) return RAMFS_ERR_EXIST;
     if (ramfs_inode(existing) == ramfs_inode(node)) return RAMFS_ERR_OK;
     if (node->type == RAMFS_NODE_DIR) {
         for (ancestor = new_parent; ancestor; ancestor = ancestor->parent) {
@@ -1205,7 +1206,7 @@ static int ramfs_rename_locked(ramfs_node_t *old_parent, const char *old_name,
     return RAMFS_ERR_OK;
 }
 
-int ramfs_rename(const char *old_path, const char *new_path) {
+int ramfs_rename(const char *old_path, const char *new_path, unsigned int flags) {
     char *old_storage;
     char *new_storage;
     char *old_name;
@@ -1220,7 +1221,7 @@ int ramfs_rename(const char *old_path, const char *new_path) {
     old_parent = ramfs_find_parent(old_path, &old_storage, &old_name);
     new_parent = ramfs_find_parent(new_path, &new_storage, &new_name);
     result = ramfs_rename_locked(old_parent, old_name, new_parent, new_name,
-                                 new_parent ? new_parent->vfs_node : NULL);
+                                 new_parent ? new_parent->vfs_node : NULL, flags);
     kfree(old_storage);
     kfree(new_storage);
     ramfs_unlock();
@@ -2525,9 +2526,12 @@ int ramfs_zero_range(vfs_node_t *node, uint64_t offset, uint64_t length) {
     return RAMFS_ERR_OK;
 }
 
-static int ramfs_vfs_unlink(vfs_node_t *parent, const char *name) {
+int ramfs_unlink_vfs_node(vfs_node_t *parent, const char *name,
+                          const char *hidden_prefix) {
     ramfs_node_t *prn;
     ramfs_node_t *node;
+    ramfs_node_t *child;
+    size_t prefix_len;
     ramfs_node_t **pp;
 
     if (!parent || !name || VFS_GET_TYPE(parent->flags) != VFS_DIRECTORY) return -22;
@@ -2546,11 +2550,19 @@ static int ramfs_vfs_unlink(vfs_node_t *parent, const char *name) {
 
     ramfs_node_lock(node);
 
-    if (node->type == 1 && node->children) {
-        ramfs_node_unlock(node);
-        ramfs_node_unlock(prn);
-        ramfs_unlock();
-        return -39;
+    prefix_len = hidden_prefix ? strlen(hidden_prefix) : 0;
+    for (child = node->children; child; child = child->next_sibling) {
+        if (!prefix_len || child->type != RAMFS_NODE_FILE ||
+            child->length || strncmp(child->name, hidden_prefix, prefix_len)) {
+            ramfs_node_unlock(node);
+            ramfs_node_unlock(prn);
+            ramfs_unlock();
+            return -39;
+        }
+    }
+    while ((child = node->children) != NULL) {
+        node->children = child->next_sibling;
+        ramfs_dispose_removed_node_locked(child);
     }
 
     pp = &prn->children;
@@ -2570,6 +2582,10 @@ static int ramfs_vfs_unlink(vfs_node_t *parent, const char *name) {
     ramfs_unlock();
 
     return 0;
+}
+
+static int ramfs_vfs_unlink(vfs_node_t *parent, const char *name) {
+    return ramfs_unlink_vfs_node(parent, name, NULL);
 }
 
 static int ramfs_vfs_mkdir(vfs_node_t *parent, const char *name, uint64_t perms) {
@@ -2631,7 +2647,7 @@ static int ramfs_vfs_mkdir(vfs_node_t *parent, const char *name, uint64_t perms)
 }
 
 static int ramfs_vfs_rename(vfs_node_t *old_parent, const char *old_name,
-                            vfs_node_t *new_parent, const char *new_name) {
+                            vfs_node_t *new_parent, const char *new_name, unsigned int flags) {
     int result;
 
     if (!old_parent || !old_name || !new_parent || !new_name)
@@ -2640,7 +2656,8 @@ static int ramfs_vfs_rename(vfs_node_t *old_parent, const char *old_name,
 
     ramfs_lock();
     result = ramfs_rename_locked(old_parent->private_data, old_name,
-                                 new_parent->private_data, new_name, new_parent);
+                                 new_parent->private_data, new_name,
+                                 new_parent, flags);
     ramfs_unlock();
     return ramfs_err_to_errno(result);
 }

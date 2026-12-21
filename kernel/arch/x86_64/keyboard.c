@@ -5,6 +5,7 @@
 #include <lebirun/mouse.h>
 #endif
 #include <lebirun/task.h>
+#include <lebirun/spinlock.h>
 #include <lebirun/console.h>
 #include <lebirun/cmdline.h>
 #include <lebirun/mem_map.h>
@@ -276,23 +277,42 @@ static int buffer_grow(kbd_console_t *console) {
     return 1;
 }
 
+static spinlock_t keyboard_input_lock;
+
+static uint64_t keyboard_lock_input(void) {
+    uint64_t flags;
+
+    __asm__ volatile ("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
+    spin_lock(&keyboard_input_lock);
+    return flags;
+}
+
+static void keyboard_unlock_input(uint64_t flags) {
+    spin_unlock(&keyboard_input_lock);
+    if (flags & (1ULL << 9)) __asm__ volatile ("sti" ::: "memory");
+}
+
 static void buffer_put(char c) {
     kbd_console_t *console;
     int cur;
     unsigned int next;
+    uint64_t flags;
 
     if (!kbd_consoles) return;
     cur = console_is_initialized() ? console_get_current() : 0;
     if (cur < 0 || cur >= kbd_num_consoles) return;
     console = &kbd_consoles[cur];
-    if (!console->buffer && !buffer_grow(console)) return;
+    flags = keyboard_lock_input();
+    if (!console->buffer && !buffer_grow(console)) goto out;
     next = (console->head + 1) % console->capacity;
     if (next == console->tail) {
-        if (!buffer_grow(console)) return;
+        if (!buffer_grow(console)) goto out;
         next = (console->head + 1) % console->capacity;
     }
     console->buffer[console->head] = c;
     console->head = next;
+out:
+    keyboard_unlock_input(flags);
 }
 
 static void buffer_put_seq(const char *seq, int len) {
@@ -313,30 +333,64 @@ int keyboard_getchar_nb(void) {
 }
 
 int keyboard_has_data_for(int console_id) {
+    uint64_t flags;
+    int ready;
+
     if (!kbd_consoles || console_id < 0 ||
         console_id >= kbd_num_consoles) return 0;
-    return kbd_consoles[console_id].head != kbd_consoles[console_id].tail;
+    flags = keyboard_lock_input();
+    ready = kbd_consoles[console_id].head != kbd_consoles[console_id].tail;
+    keyboard_unlock_input(flags);
+    return ready;
+}
+
+int keyboard_scan_for(int console_id, int (*match)(int, void *), void *context) {
+    kbd_console_t *console;
+    unsigned int index;
+    uint64_t flags;
+    int found;
+
+    if (!kbd_consoles || console_id < 0 ||
+        console_id >= kbd_num_consoles) return 0;
+    console = &kbd_consoles[console_id];
+    flags = keyboard_lock_input();
+    for (index = console->tail; index != console->head;
+         index = (index + 1) % console->capacity) {
+        if (match((unsigned char)console->buffer[index], context)) break;
+    }
+    found = index != console->head;
+    keyboard_unlock_input(flags);
+    return found;
 }
 
 int keyboard_getchar_nb_for(int console_id) {
+    kbd_console_t *console;
+    uint64_t flags;
     int c;
 
     if (!kbd_consoles || console_id < 0 ||
         console_id >= kbd_num_consoles) return -1;
-    if (kbd_consoles[console_id].head == kbd_consoles[console_id].tail) return -1;
-    c = (unsigned char)kbd_consoles[console_id].buffer[kbd_consoles[console_id].tail];
-    kbd_consoles[console_id].tail =
-        (kbd_consoles[console_id].tail + 1) %
-            kbd_consoles[console_id].capacity;
+    console = &kbd_consoles[console_id];
+    flags = keyboard_lock_input();
+    c = -1;
+    if (console->head != console->tail) {
+        c = (unsigned char)console->buffer[console->tail];
+        console->tail = (console->tail + 1) % console->capacity;
+    }
+    keyboard_unlock_input(flags);
     return c;
 }
 
 void keyboard_flush_for(int console_id) {
+    uint64_t flags;
+
     if (!kbd_consoles || console_id < 0 ||
         console_id >= kbd_num_consoles) return;
+    flags = keyboard_lock_input();
     kbd_consoles[console_id].head = 0;
     kbd_consoles[console_id].tail = 0;
     kbd_consoles[console_id].sigint_pending = 0;
+    keyboard_unlock_input(flags);
 }
 
 int getchar(void) {

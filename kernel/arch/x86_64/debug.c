@@ -218,20 +218,7 @@ int task_trace_resume(registers_t *frame) {
     return 0;
 }
 
-int task_trace_stop_pending(task_t *task) {
-    task_trace_t *trace;
-    int pending;
-
-    if (!__atomic_load_n(&task_traces, __ATOMIC_ACQUIRE)) return 0;
-    lock_scheduler();
-    trace = task_trace_find(task);
-    pending = trace && current_task && trace->tracer == current_task->pid &&
-              task->state == TASK_STOPPED && !trace->reported;
-    unlock_scheduler();
-    return pending;
-}
-
-int task_trace_take_stop(task_t *task) {
+int task_trace_wait_stop(task_t *task, int consume) {
     task_trace_t *trace;
     int signal;
 
@@ -242,7 +229,7 @@ int task_trace_take_stop(task_t *task) {
     if (trace && current_task && trace->tracer == current_task->pid &&
         task->state == TASK_STOPPED && !trace->reported) {
         signal = trace->stop_signal;
-        trace->reported = 1;
+        if (consume) trace->reported = 1;
     }
     unlock_scheduler();
     return signal;

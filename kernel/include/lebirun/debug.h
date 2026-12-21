@@ -20,8 +20,7 @@ int64_t task_ptrace(uint64_t request, uint64_t pid, uint64_t address,
                     uint64_t data, uint64_t unused1, uint64_t unused2);
 int task_trace_signal(registers_t *frame, int signal);
 int task_trace_resume(registers_t *frame);
-int task_trace_stop_pending(task_t *task);
-int task_trace_take_stop(task_t *task);
+int task_trace_wait_stop(task_t *task, int consume);
 int task_is_traced(task_t *task);
 int task_debug_busy(task_t *task);
 int task_debug_defer_kill(task_t *task, uint64_t exit_code);
@@ -40,13 +39,9 @@ static inline int task_trace_resume(registers_t *frame) {
     return 0;
 }
 
-static inline int task_trace_stop_pending(task_t *task) {
+static inline int task_trace_wait_stop(task_t *task, int consume) {
     (void)task;
-    return 0;
-}
-
-static inline int task_trace_take_stop(task_t *task) {
-    (void)task;
+    (void)consume;
     return 0;
 }
 

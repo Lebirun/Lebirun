@@ -37,6 +37,7 @@ int keyboard_has_data(void);
 int keyboard_getchar_nb(void);
 
 int keyboard_has_data_for(int console_id);
+int keyboard_scan_for(int console_id, int (*match)(int, void *), void *context);
 int keyboard_getchar_nb_for(int console_id);
 void keyboard_flush_for(int console_id);
 

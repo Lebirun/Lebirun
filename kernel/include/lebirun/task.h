@@ -190,7 +190,6 @@ typedef struct task {
     int waiting_for_any_child;
     uint8_t job_stop_signal;
     uint8_t job_event;
-    uint8_t wait_options;
     uint8_t thread;
 
     void *signal_data;
@@ -319,12 +318,27 @@ void task_release_ref(task_t *t);
 int task_find_from_irq(pid_t pid, task_t **result);
 task_t* task_find_by_pml4(uint64_t pml4_phys);
 
-int task_has_child_of(pid_t parent_pid, pid_t pgid_filter);
-task_t* task_find_dead_child_of(pid_t parent_pid, pid_t pgid_filter);
-int task_prepare_wait_any_child(pid_t parent_pid, pid_t pgid_filter);
-void task_finish_wait_any_child(void);
-int task_stop_pending(task_t *task);
-uint64_t task_take_stop(task_t *task);
+#define TASK_WNOHANG 1
+#define TASK_WSTOPPED 2
+#define TASK_WEXITED 4
+#define TASK_WCONTINUED 8
+#define TASK_WTRACE 16
+#define TASK_WNOWAIT 0x1000000
+
+typedef struct {
+    uint64_t status;
+    uint64_t uid;
+    uint64_t utime;
+    uint64_t stime;
+    uint64_t maxrss;
+    uint64_t minflt;
+    uint64_t majflt;
+    uint64_t nvcsw;
+    uint64_t nivcsw;
+} task_wait_result_t;
+
+int task_wait_child(pid_t pid, pid_t pgid, int options,
+                    task_wait_result_t *result);
 void task_job_stop(int sig);
 int task_job_continue(task_t *task);
 int task_pgrp_orphaned(pid_t pgid);
@@ -355,8 +369,6 @@ void task_deferred_work(void);
 void task_exit(uint64_t exit_code);
 void task_exit_deferred(uint64_t exit_code);
 void sleep_ms(uint64_t ms);
-int task_join(task_t* task, uint64_t* exit_code);
-int task_wait_child_pid(pid_t pid, pid_t parent_pid, uint64_t *exit_code);
 
 void waitq_init(wait_queue_t* q);
 void waitq_add(wait_queue_t* q, task_t* t);
@@ -519,6 +531,11 @@ int task_fd_position_is_eof(task_fd_t *fd);
 void task_fd_position_mark_eof(task_fd_t *fd);
 void task_fd_close_all(task_t *task);
 void task_fd_close_cloexec(task_t *task);
+struct task_cwd_move;
+char *task_cwd_path(const task_t *task, const char *suffix);
+int task_prepare_cwd_move(const char *from, const char *to,
+                          struct task_cwd_move **moves);
+void task_finish_cwd_move(struct task_cwd_move *moves, int moved);
 int task_set_cwd(task_t *task, const char *cwd);
 int task_copy_cwd(task_t *task, const task_t *source);
 int task_set_root(task_t *task, const char *root);

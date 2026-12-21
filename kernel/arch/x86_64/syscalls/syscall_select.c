@@ -46,14 +46,14 @@ static int check_fd_readable(int fd) {
         if (fd == 0) {
             con_id = (current_task->console_id >= 0) ? current_task->console_id : console_get_current();
             if (con_id < 0 || con_id >= console_get_count()) con_id = 0;
-            return keyboard_has_data_for(con_id) ? 1 : 0;
+            return syscall_console_readable(con_id);
         }
         return 0;
     }
     if (current_task->fds[fd].type == FD_TYPE_STDIN) {
         con_id = (current_task->console_id >= 0) ? current_task->console_id : console_get_current();
         if (con_id < 0 || con_id >= console_get_count()) con_id = 0;
-        return keyboard_has_data_for(con_id) ? 1 : 0;
+        return syscall_console_readable(con_id);
     }
     if (current_task->fds[fd].type == FD_TYPE_PIPE_R ||
         current_task->fds[fd].type == FD_TYPE_PIPE_RW) {

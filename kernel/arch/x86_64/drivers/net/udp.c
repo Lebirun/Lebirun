@@ -10,6 +10,7 @@
 #include <lebirun/task.h>
 #include <lebirun/spinlock.h>
 #include <string.h>
+#include <errno.h>
 
 static udp_socket_t *udp_sockets = NULL;
 static spinlock_t udp_lock = {0};
@@ -335,7 +336,7 @@ int udp_socket_recv(udp_socket_t *sock, uint8_t *buffer, uint64_t len, ipv4_addr
     uint64_t flags;
     udp_datagram_t *packet;
 
-    if (!sock || (!buffer && len)) return -1;
+    if (!sock || (!buffer && len)) return -EINVAL;
     timeout_ticks = pit_ms_to_ticks(timeout_ms);
     start = pit_get_ticks();
 
@@ -345,7 +346,8 @@ int udp_socket_recv(udp_socket_t *sock, uint8_t *buffer, uint64_t len, ipv4_addr
         if (packet) break;
         udp_lock_irqrestore(flags);
         if (timeout_ms == 0 || (timeout_ms != UINT64_MAX &&
-            pit_get_ticks() - start > timeout_ticks)) return -1;
+            pit_get_ticks() - start >= timeout_ticks)) return -EAGAIN;
+        if (task_has_pending_signals()) return -EINTR;
         __asm__ volatile("sti");
         netif_poll_all();
         schedule();

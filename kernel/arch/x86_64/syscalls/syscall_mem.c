@@ -288,6 +288,7 @@ static int64_t sys_mmap2(void *addr, size_t length, int prot, int flags, int fd,
     uint64_t fb_phys_base;
     uint64_t fb_total;
     uint64_t fb_num_pages;
+    uint64_t fb_offset;
     uint64_t pi;
     task_fd_t *tfd;
     uint64_t pte_flags;
@@ -340,6 +341,21 @@ static int64_t sys_mmap2(void *addr, size_t length, int prot, int flags, int fd,
     if (size == 0 || size < length) return -EINVAL;
     if (!task_memory_allows(current_task, size)) return -ENOMEM;
 
+    fb_dev = NULL;
+    fb_offset = 0;
+    fb_total = 0;
+    if (tfd && devfs_is_fb(tfd->node)) {
+        if ((prot & PROT_WRITE) && (tfd->flags & 3) == VFS_O_RDONLY)
+            return -EACCES;
+        fb_dev = fb_get();
+        if (!fb_dev || !fb_dev->phys_addr) return -ENODEV;
+        fb_offset = (uint64_t)pgoffset * PAGE_SIZE;
+        fb_total = (uint64_t)fb_dev->pitch * fb_dev->height;
+        if (fb_offset >= fb_total ||
+            size > align_up_u64(fb_total - fb_offset, PAGE_SIZE))
+            return -EINVAL;
+    }
+
     if (flags & (0x10 | MAP_FIXED_NOREPLACE)) {
         if ((uint64_t)addr & 0xFFFu) return -EINVAL;
         base = (uint64_t)addr;
@@ -369,37 +385,27 @@ static int64_t sys_mmap2(void *addr, size_t length, int prot, int flags, int fd,
     if (prot == PROT_NONE && ((flags & 0x1) || !(flags & 0x20)))
         current_task->vm->protnone = 1;
 
-    if (fd >= 0) {
-        if (tfd && tfd->in_use && tfd->node) {
-            fnode = (vfs_node_t *)tfd->node;
-            if (devfs_is_fb(fnode)) {
-                if ((prot & PROT_WRITE) &&
-                    (tfd->flags & 0x3) == VFS_O_RDONLY) return -EACCES;
-                fb_dev = fb_get();
-                if (!fb_dev || !fb_dev->phys_addr) return -ENODEV;
-                fb_phys_base = fb_dev->phys_addr;
-                fb_total = fb_dev->pitch * fb_dev->height;
-                fb_num_pages = (fb_total + 0xFFF) / 0x1000;
-                if (size / 0x1000 < fb_num_pages) {
-                    fb_num_pages = size / 0x1000;
-                }
-                for (pi = 0; pi < fb_num_pages; pi++) {
-                    vmm_map_page_in_pml4(current_task->pml4_phys,
-                        base + pi * 0x1000,
-                        fb_phys_base + pi * 0x1000,
-                        pte_flags | VMM_PTE_NOFREE);
-                }
-                if (task_add_vm_area(current_task, fnode, base, size,
-                                     fb_total, 0,
-                                     pte_flags | VMM_PTE_NOFREE,
-                                     TASK_VMA_SHARED | TASK_VMA_DEVICE |
-                                     (vma_map_flags & TASK_VMA_MAYWRITE)) != 0) {
-                    task_release_user_range(current_task, base, base + size);
-                    return -ENOMEM;
-                }
-                return (int64_t)base;
+    if (fb_dev) {
+        fnode = tfd->node;
+        fb_phys_base = fb_dev->phys_addr + fb_offset;
+        fb_num_pages = size / PAGE_SIZE;
+        for (pi = 0; pi < fb_num_pages; pi++) {
+            if (vmm_map_page_in_pml4(current_task->pml4_phys,
+                base + pi * PAGE_SIZE, fb_phys_base + pi * PAGE_SIZE,
+                pte_flags | VMM_PTE_NOFREE) != 0) {
+                task_release_user_range(current_task, base, base + pi * PAGE_SIZE);
+                return -ENOMEM;
             }
         }
+        if (task_add_vm_area(current_task, fnode, base, size,
+                             fb_total - fb_offset, fb_offset,
+                             pte_flags | VMM_PTE_NOFREE,
+                             TASK_VMA_SHARED | TASK_VMA_DEVICE |
+                             (vma_map_flags & TASK_VMA_MAYWRITE)) != 0) {
+            task_release_user_range(current_task, base, base + size);
+            return -ENOMEM;
+        }
+        return (int64_t)base;
     }
 
     if (fd >= 0 && tfd && tfd->in_use && tfd->node) {

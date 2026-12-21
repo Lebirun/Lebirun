@@ -1162,6 +1162,7 @@ static void pty_reclaim_storage(void) {
 
 int pty_close_master(int fd) {
     pty_t *pty;
+    pid_t pgrp;
 
     mutex_lock(&pty_lock);
     pty = get_pty_by_master(fd);
@@ -1174,9 +1175,18 @@ int pty_close_master(int fd) {
         return -1;
     }
     pty->master_refs--;
+    pgrp = !pty->master_refs && pty->session ? pty->pgrp : 0;
+    if (!pty->master_refs) {
+        pty->session = 0;
+        pty->pgrp = 0;
+    }
     pty_release(pty);
     pty_reclaim_storage();
     mutex_unlock(&pty_lock);
+    if (pgrp > 0) {
+        deliver_signal_to_pgrp(pgrp, 1);
+        deliver_signal_to_pgrp(pgrp, 18);
+    }
     descriptor_ready_notify();
     return 0;
 }

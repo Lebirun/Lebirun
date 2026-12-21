@@ -43,78 +43,6 @@ static void task_finish_death_locked(task_t *task) {
     waitq_wake_all(&task->join_waiters);
 }
 
-int task_has_child_of(pid_t parent_pid, pid_t pgid_filter) {
-    int found;
-    task_t *t;
-    found = 0;
-
-    lock_scheduler();
-
-    t = all_tasks_head;
-    while (t) {
-        if (!task_ptr_valid(t)) break;
-        if (t->ppid == parent_pid && !t->thread &&
-            !(t->state == TASK_DEAD && t->waited)) {
-            if (pgid_filter <= 0 || t->pgid == pgid_filter) {
-                found = 1;
-                break;
-            }
-        }
-        t = t->all_next;
-    }
-
-    unlock_scheduler();
-    return found;
-}
-
-task_t* task_find_dead_child_of(pid_t parent_pid, pid_t pgid_filter) {
-    task_t *d;
-    
-    lock_scheduler();
-    d = dead_queue_head;
-    while (d && task_ptr_valid(d)) {
-        if (d->ppid == parent_pid && !d->waited) {
-            if (pgid_filter <= 0 || d->pgid == pgid_filter) {
-                unlock_scheduler();
-                return d;
-            }
-        }
-        d = d->wait_next;
-    }
-    d = all_tasks_head;
-    while (d && task_ptr_valid(d)) {
-        if (d->ppid == parent_pid && !d->thread &&
-            (pgid_filter <= 0 || d->pgid == pgid_filter) &&
-            task_stop_pending(d)) {
-            unlock_scheduler();
-            return d;
-        }
-        d = d->all_next;
-    }
-    unlock_scheduler();
-    return NULL;
-}
-
-int task_stop_pending(task_t *task) {
-    if (!task) return 0;
-    if (task_trace_stop_pending(task)) return 1;
-    if (!current_task || task->ppid != current_task->pid) return 0;
-    return (task->job_event == 1 && task->state == TASK_STOPPED &&
-            (current_task->wait_options & 2)) ||
-           (task->job_event == 2 && (current_task->wait_options & 8));
-}
-
-uint64_t task_take_stop(task_t *task) {
-    int event;
-
-    if (task_trace_stop_pending(task))
-        return TASK_WAIT_STOPPED | task_trace_take_stop(task);
-    event = task->job_event;
-    task->job_event = 0;
-    if (event == 2) return TASK_WAIT_CONTINUED;
-    return TASK_WAIT_STOPPED | task->job_stop_signal;
-}
-
 void task_job_stop(int sig) {
     if (!current_task) return;
     lock_scheduler();
@@ -167,53 +95,81 @@ int task_pgrp_orphaned(pid_t pgid) {
     return orphaned;
 }
 
-int task_prepare_wait_any_child(pid_t parent_pid, pid_t pgid_filter) {
-    task_t *t;
-    int found;
+int task_wait_child(pid_t pid, pid_t pgid, int options,
+                    task_wait_result_t *result) {
+    task_t *child;
+    task_t *wait_target;
+    pid_t found;
+    uint64_t status;
+    int consume;
+    int signal;
 
-    if (!current_task) return -1;
-    lock_scheduler();
-
-    if (task_find_dead_child_of(parent_pid, pgid_filter)) {
-        unlock_scheduler();
-        return 1;
-    }
-    found = 0;
-    t = all_tasks_head;
-    while (t) {
-        if (!task_ptr_valid(t)) break;
-        if (t->ppid == parent_pid && !t->thread &&
-            !(t->state == TASK_DEAD && t->waited)) {
-            if (pgid_filter <= 0 || t->pgid == pgid_filter) {
-                found = 1;
-                break;
+    if (!current_task) return -KERR_ECHILD;
+    consume = !(options & TASK_WNOWAIT);
+    for (;;) {
+        lock_scheduler();
+        found = 0;
+        wait_target = NULL;
+        for (child = all_tasks_head; child && task_ptr_valid(child);
+             child = child->all_next) {
+            if (child->ppid != current_task->pid || child->thread ||
+                (pid > 0 && child->pid != pid) ||
+                (pgid > 0 && child->pgid != pgid) ||
+                (child->state == TASK_DEAD && child->waited))
+                continue;
+            found = child->pid;
+            if (child->state != TASK_DEAD) wait_target = child;
+            signal = options & (TASK_WSTOPPED | TASK_WTRACE) ?
+                     task_trace_wait_stop(child, consume) : 0;
+            if (signal) {
+                status = TASK_WAIT_STOPPED | (uint64_t)signal;
+            } else if (child->state == TASK_DEAD && (options & TASK_WEXITED)) {
+                status = child->exit_code;
+                if (consume) child->waited = 1;
+            } else if (child->job_event == 1 && child->state == TASK_STOPPED &&
+                       (options & TASK_WSTOPPED)) {
+                status = TASK_WAIT_STOPPED | child->job_stop_signal;
+                if (consume) child->job_event = 0;
+            } else if (child->job_event == 2 && (options & TASK_WCONTINUED)) {
+                status = TASK_WAIT_CONTINUED;
+                if (consume) child->job_event = 0;
+            } else {
+                continue;
             }
+            result->status = status;
+            result->uid = child->uid;
+            result->utime = child->utime + child->child_utime;
+            result->stime = child->stime + child->child_stime;
+            result->maxrss = child->maxrss_kb > child->child_maxrss_kb ?
+                             child->maxrss_kb : child->child_maxrss_kb;
+            result->minflt = child->minor_faults;
+            result->majflt = child->major_faults;
+            result->nvcsw = child->voluntary_context_switches;
+            result->nivcsw = child->involuntary_context_switches;
+            unlock_scheduler();
+            if (consume) reap_dead_tasks();
+            return found;
         }
-        t = t->all_next;
-    }
-
-    if (!found) {
-        current_task->join_target = NULL;
+        if (!found || (options & TASK_WNOHANG) || task_has_pending_signals()) {
+            unlock_scheduler();
+            if (!found) return -KERR_ECHILD;
+            return options & TASK_WNOHANG ? 0 : -KERR_EINTR;
+        }
+        current_task->join_target = wait_target;
+        if (wait_target) wait_target->join_refs++;
+        current_task->waiting_for_any_child = 1;
+        current_task->state = TASK_BLOCKED;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (task_has_pending_signals()) current_task->state = TASK_RUNNING;
         unlock_scheduler();
-        return -1;
-    }
-
-    current_task->join_target = t;
-    current_task->waiting_for_any_child = 1;
-    current_task->state = TASK_BLOCKED;
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (task_has_pending_signals()) current_task->state = TASK_RUNNING;
-    unlock_scheduler();
-    return 0;
-}
-
-void task_finish_wait_any_child(void) {
-    lock_scheduler();
-    if (current_task) {
-        current_task->waiting_for_any_child = 0;
+        schedule();
+        lock_scheduler();
+        if (wait_target && current_task->join_target == wait_target)
+            wait_target->join_refs--;
         current_task->join_target = NULL;
+        current_task->waiting_for_any_child = 0;
+        unlock_scheduler();
     }
-    unlock_scheduler();
 }
 
 void task_exit(uint64_t exit_code) {
@@ -254,7 +210,7 @@ void task_exit_deferred(uint64_t exit_code) {
     task->exit_code = exit_code;
     sleepq_remove(task);
     task_remove_wait_locked(task);
-    if (task->join_target && !task->waiting_for_any_child) {
+    if (task->join_target) {
         if (task->join_target->join_refs) task->join_target->join_refs--;
         waitq_remove(&task->join_target->join_waiters, task);
     }
@@ -568,7 +524,7 @@ void task_kill(task_t* task, uint64_t exit_code) {
     task->exit_code = exit_code;
     sleepq_remove(task);
     task_remove_wait_locked(task);
-    if (task->join_target && !task->waiting_for_any_child) {
+    if (task->join_target) {
         if (task->join_target->join_refs) task->join_target->join_refs--;
         waitq_remove(&task->join_target->join_waiters, task);
     }
@@ -586,164 +542,4 @@ void task_kill(task_t* task, uint64_t exit_code) {
         task_release_ref(parent);
     }
     reap_request();
-}
-
-int task_join(task_t* task, uint64_t* exit_code) {
-    extern int task_has_pending_signals(void);
-
-    if (!task || task == current_task) return -1;
-
-    lock_scheduler();
-    if (task_stop_pending(task)) {
-        if (exit_code) *exit_code = task_take_stop(task);
-        unlock_scheduler();
-        return 0;
-    }
-    if (task->state == TASK_DEAD) {
-        if (exit_code) *exit_code = task->exit_code;
-        unlock_scheduler();
-        return 0;
-    }
-
-    if (current_task->in_wait_queue || current_task->waiting_queue) {
-        unlock_scheduler();
-        return -1;
-    }
-    task->join_refs++;
-    current_task->join_target = task;
-    waitq_add(&task->join_waiters, current_task);
-    current_task->state = TASK_BLOCKED;
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (task_has_pending_signals()) current_task->state = TASK_RUNNING;
-    unlock_scheduler();
-
-    for (;;) {
-        schedule();
-
-        lock_scheduler();
-        if (task->state == TASK_DEAD || task_stop_pending(task)) {
-            break;
-        }
-        if (task_has_pending_signals()) {
-            waitq_remove(&task->join_waiters, current_task);
-            if (task->join_refs) task->join_refs--;
-            current_task->join_target = NULL;
-            unlock_scheduler();
-            return -KERR_EINTR;
-        }
-        if (!current_task->waiting_queue) {
-            if (task->join_refs) task->join_refs--;
-            current_task->join_target = NULL;
-            unlock_scheduler();
-            return -KERR_EINTR;
-        }
-        current_task->state = TASK_BLOCKED;
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        if (task_has_pending_signals()) current_task->state = TASK_RUNNING;
-        unlock_scheduler();
-    }
-    if (exit_code) {
-        if (task_stop_pending(task))
-            *exit_code = task_take_stop(task);
-        else
-            *exit_code = task->exit_code;
-    }
-    if (current_task->waiting_queue) {
-        waitq_remove(current_task->waiting_queue, current_task);
-    }
-    if (task->join_refs) task->join_refs--;
-    current_task->join_target = NULL;
-    unlock_scheduler();
-    return 0;
-}
-
-int task_wait_child_pid(pid_t pid, pid_t parent_pid, uint64_t *exit_code) {
-    extern int task_has_pending_signals(void);
-    task_t *task;
-    task_t *wait_target;
-    int interrupted;
-
-    if (!current_task || pid <= 0 || parent_pid <= 0) return -KERR_ECHILD;
-
-    for (;;) {
-        lock_scheduler();
-        task = all_tasks_head;
-        while (task && task_ptr_valid(task)) {
-            if (task->pid == pid) break;
-            task = task->all_next;
-        }
-        if (!task || !task_ptr_valid(task) || task->ppid != parent_pid ||
-            task->thread || (task->state == TASK_DEAD && task->waited)) {
-            unlock_scheduler();
-            return -KERR_ECHILD;
-        }
-        if (task_stop_pending(task)) {
-            if (exit_code) *exit_code = task_take_stop(task);
-            unlock_scheduler();
-            return 0;
-        }
-        if (task->state == TASK_DEAD) {
-            if (exit_code) *exit_code = task->exit_code;
-            task->waited = 1;
-            unlock_scheduler();
-            return 0;
-        }
-        if (task_has_pending_signals()) {
-            unlock_scheduler();
-            return -KERR_EINTR;
-        }
-        if (current_task->in_wait_queue || current_task->waiting_queue) {
-            unlock_scheduler();
-            return -KERR_EINTR;
-        }
-        task->join_refs++;
-        current_task->join_target = task;
-        waitq_add(&task->join_waiters, current_task);
-        if (current_task->waiting_queue != &task->join_waiters) {
-            if (task->join_refs) task->join_refs--;
-            current_task->join_target = NULL;
-            unlock_scheduler();
-            return -KERR_EINTR;
-        }
-        current_task->state = TASK_BLOCKED;
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        if (task_has_pending_signals()) current_task->state = TASK_RUNNING;
-        unlock_scheduler();
-
-        schedule();
-
-        lock_scheduler();
-        wait_target = current_task->join_target;
-        if (current_task->waiting_queue)
-            waitq_remove(current_task->waiting_queue, current_task);
-        if (wait_target && wait_target->join_refs)
-            wait_target->join_refs--;
-        current_task->join_target = NULL;
-        interrupted = task_has_pending_signals();
-        unlock_scheduler();
-
-        if (interrupted) {
-            lock_scheduler();
-            task = all_tasks_head;
-            while (task && task_ptr_valid(task)) {
-                if (task->pid == pid) break;
-                task = task->all_next;
-            }
-            if (task && task_ptr_valid(task) && task->ppid == parent_pid &&
-                task_stop_pending(task)) {
-                if (exit_code) *exit_code = task_take_stop(task);
-                unlock_scheduler();
-                return 0;
-            }
-            if (task && task_ptr_valid(task) && task->ppid == parent_pid &&
-                task->state == TASK_DEAD) {
-                if (exit_code) *exit_code = task->exit_code;
-                task->waited = 1;
-                unlock_scheduler();
-                return 0;
-            }
-            unlock_scheduler();
-            return -KERR_EINTR;
-        }
-    }
 }

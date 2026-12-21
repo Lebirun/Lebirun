@@ -8,6 +8,10 @@
 #define INOTIFY_MASK_ADD 0x20000000
 #define INOTIFY_MASK_CREATE 0x10000000
 #define INOTIFY_IGNORED 0x00008000
+#define INOTIFY_MOVED_FROM 0x00000040U
+#define INOTIFY_MOVED_TO 0x00000080U
+#define INOTIFY_MOVE_SELF 0x00000800U
+#define INOTIFY_ISDIR 0x40000000U
 typedef struct {
     vfs_node_t *node;
     int wd;
@@ -112,7 +116,7 @@ static inotify_instance_t *inotify_get(int fd) {
 }
 
 static int inotify_queue(inotify_instance_t *instance, int wd, uint32_t mask,
-                          const char *name) {
+                          const char *name, uint32_t cookie) {
     inotify_queued_event_t *event;
     size_t length;
     size_t padded_length;
@@ -123,11 +127,12 @@ static int inotify_queue(inotify_instance_t *instance, int wd, uint32_t mask,
     if (length > UINT32_MAX - 4) return 0;
     padded_length = name ? (length + 1 + 3) & ~(size_t)3 : 0;
     event = instance->tail;
-    if (event && event->wd == wd && event->mask == mask &&
+    if (event && event->wd == wd && event->mask == mask && event->cookie == cookie &&
         event->name_length == padded_length &&
         (!name || strcmp(event->name, name) == 0)) return 0;
     if (instance->queue_count >= inotify_max_queued) {
         mask = INOTIFY_Q_OVERFLOW;
+        cookie = 0;
         wd = -1;
         name = NULL;
         length = 0;
@@ -138,7 +143,7 @@ static int inotify_queue(inotify_instance_t *instance, int wd, uint32_t mask,
     event = (inotify_queued_event_t *)kmalloc(allocation_size);
     if (!event) return 0;
     event->next = NULL;
-    event->cookie = 0;
+    event->cookie = cookie;
     event->name_length = (uint32_t)padded_length;
     event->wd = wd;
     event->mask = mask;
@@ -291,7 +296,7 @@ static int sys_inotify_rm_watch(int fd, const char *wd_ptr, int unused) {
     for (i = 0; i < instance->watch_count; i++) {
         if (instance->watches[i].wd != wd) continue;
         node = instance->watches[i].node;
-        queued = inotify_queue(instance, wd, INOTIFY_IGNORED, NULL);
+        queued = inotify_queue(instance, wd, INOTIFY_IGNORED, NULL, 0);
         if (i + 1 < instance->watch_count) {
             memmove(&instance->watches[i], &instance->watches[i + 1],
                     (instance->watch_count - i - 1) * sizeof(inotify_watch_t));
@@ -503,27 +508,61 @@ void inotify_close_task(pid_t pid) {
     inotify_close_matching(pid, 0, INT32_MAX, INOTIFY_CLOSE_EXIT);
 }
 
-void inotify_notify(vfs_node_t *node, uint32_t mask, const char *name) {
+static int inotify_notify_locked(vfs_node_t *node, uint32_t mask,
+                                 const char *name, uint32_t cookie) {
     inotify_instance_t *instance;
     inotify_watch_t *watch;
     int i;
     int j;
     int queued;
+    vfs_mount_t *mount;
+    vfs_node_t *watched;
 
-    if (!node || !__atomic_load_n(&inotify_instance_count, __ATOMIC_ACQUIRE)) return;
     queued = 0;
-    mutex_lock(&inotify_lock);
+    mount = node->inode && (node->flags & VFS_DYNAMIC) ?
+            vfs_get_mount_for_node(node) : NULL;
     for (i = 0; i < inotify_capacity; i++) {
         instance = &inotify_instances[i];
         if (!instance->in_use) continue;
         for (j = 0; j < instance->watch_count; j++) {
             watch = &instance->watches[j];
-            if (watch->node != node) continue;
-            if (watch->mask & mask)
-                queued |= inotify_queue(instance, watch->wd, mask, name);
+            watched = watch->node;
+            if (watched != node && (!mount || !(watched->flags & VFS_DYNAMIC) ||
+                watched->ops != node->ops || watched->inode != node->inode ||
+                vfs_get_mount_for_node(watched) != mount)) continue;
+            if (watch->mask & (mask & ~INOTIFY_ISDIR))
+                queued |= inotify_queue(instance, watch->wd, mask, name, cookie);
             break;
         }
     }
+    return queued;
+}
+
+void inotify_notify(vfs_node_t *node, uint32_t mask, const char *name) {
+    int queued;
+
+    if (!node || !__atomic_load_n(&inotify_instance_count, __ATOMIC_ACQUIRE)) return;
+    mutex_lock(&inotify_lock);
+    queued = inotify_notify_locked(node, mask, name, 0);
+    mutex_unlock(&inotify_lock);
+    if (queued) descriptor_ready_notify();
+}
+
+void inotify_rename(vfs_node_t *node, vfs_node_t *old_parent, const char *old_name,
+                    vfs_node_t *new_parent, const char *new_name) {
+    static uint32_t next_cookie;
+    uint32_t cookie;
+    uint32_t type;
+    int queued;
+
+    if (!__atomic_load_n(&inotify_instance_count, __ATOMIC_ACQUIRE)) return;
+    type = VFS_GET_TYPE(node->flags) == VFS_DIRECTORY ? INOTIFY_ISDIR : 0;
+    mutex_lock(&inotify_lock);
+    cookie = ++next_cookie;
+    if (!cookie) cookie = ++next_cookie;
+    queued = inotify_notify_locked(old_parent, type | INOTIFY_MOVED_FROM, old_name, cookie);
+    queued |= inotify_notify_locked(new_parent, type | INOTIFY_MOVED_TO, new_name, cookie);
+    queued |= inotify_notify_locked(node, INOTIFY_MOVE_SELF, NULL, 0);
     mutex_unlock(&inotify_lock);
     if (queued) descriptor_ready_notify();
 }
@@ -543,7 +582,7 @@ void inotify_invalidate_node(vfs_node_t *node) {
             if (instance->watches[j].node != node) continue;
             watched = instance->watches[j].node;
             inotify_queue(instance, instance->watches[j].wd,
-                          INOTIFY_IGNORED, NULL);
+                          INOTIFY_IGNORED, NULL, 0);
             if (j + 1 < instance->watch_count) {
                 memmove(&instance->watches[j], &instance->watches[j + 1],
                         (instance->watch_count - j - 1) *
@@ -585,7 +624,7 @@ void inotify_invalidate_mount(void *mount) {
             watched = instance->watches[j].node;
             if (!watched || vfs_get_mount_for_node(watched) != m) continue;
             inotify_queue(instance, instance->watches[j].wd,
-                          INOTIFY_IGNORED, NULL);
+                          INOTIFY_IGNORED, NULL, 0);
             if (j + 1 < instance->watch_count) {
                 memmove(&instance->watches[j], &instance->watches[j + 1],
                         (instance->watch_count - j - 1) *

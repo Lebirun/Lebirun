@@ -4,6 +4,7 @@
 #include <lebirun/idt.h>
 #include <lebirun/mem_map.h>
 #include <lebirun/tty.h>
+#include <lebirun/timekeeping.h>
 #include <string.h>
 #include <errno.h>
 
@@ -14,7 +15,7 @@ extern int ext4_unlink_file(ext4_fs_t *fs, uint32_t parent_ino, const char *name
 extern int ext4_link_file(ext4_fs_t *fs, uint32_t ino, uint32_t parent_ino,
                           const char *name);
 extern int ext4_rename_file(ext4_fs_t *fs, uint32_t old_parent_ino, const char *old_name,
-                            uint32_t new_parent_ino, const char *new_name);
+                            uint32_t new_parent_ino, const char *new_name, unsigned int flags);
 
 static ext4_fs_t *mounted_fs = NULL;
 static ext4_fs_t *ext4_mounts_head = NULL;
@@ -43,10 +44,11 @@ static int ext4_recover_orphans(ext4_fs_t *fs) {
         next = inode.i_dtime;
         if (next == ino || next > fs->total_inodes) return -1;
         if (inode.i_links_count == 0) {
-            result = ext4_file_truncate(fs, ino, 0);
-            if (result != 0) return result;
-            result = ext4_free_inode(fs, ino);
-            if (result != 0) return result;
+            result = ext4_finish_orphan(fs, ino);
+            if (result != 0 || fs->sb.s_last_orphan != next) return -1;
+            ino = next;
+            remaining--;
+            continue;
         } else {
             inode.i_dtime = 0;
             if (ext4_write_inode(fs, ino, &inode) != 0) return -1;
@@ -115,6 +117,7 @@ typedef struct {
     uint32_t ino;
     int parent_pinned;
     uint32_t child_refs;
+    uint32_t orphaned;
 } ext4_vfs_private_t;
 
 static dirent_t ext4_dirent;
@@ -233,6 +236,7 @@ static ext4_vfs_private_t *ext4_reset_private(vfs_node_t *node, ext4_fs_t *fs) {
     priv->ino = node == fs->root_node ? EXT4_ROOT_INO : (uint32_t)node->inode;
     priv->parent_pinned = 0;
     priv->child_refs = 0;
+    priv->orphaned = 0;
     return priv;
 }
 
@@ -282,6 +286,23 @@ static void ext4_vfs_cache_release_empty(void) {
     kfree(ext4_vfs_cache);
     ext4_vfs_cache = NULL;
     ext4_vfs_cache_capacity = 0;
+}
+
+int ext4_vfs_inode_held(ext4_fs_t *fs, uint32_t ino, int orphaned) {
+    vfs_node_t *node;
+    ext4_vfs_private_t *priv;
+    int held;
+
+    held = 0;
+    for (node = fs->vfs_nodes; node; node = (vfs_node_t *)(uintptr_t)node->impl) {
+        priv = node->private_data;
+        if (!priv || priv->ino != ino) continue;
+        if (orphaned) priv->orphaned = 1;
+        if (__atomic_load_n(&node->ref_count, __ATOMIC_ACQUIRE) ||
+            vfs_lookup_hazard_contains(node))
+            held = 1;
+    }
+    return held;
 }
 
 static void ext4_vfs_node_link(ext4_fs_t *fs, vfs_node_t *node) {
@@ -526,7 +547,50 @@ static int ext4_vfs_seek_sparse(vfs_node_t *node, uint64_t *offset, int whence);
 static int ext4_vfs_sync(vfs_node_t *node, int data_only);
 static uint64_t ext4_vfs_mount_flags(vfs_node_t *root);
 static int ext4_vfs_rename(vfs_node_t *old_parent, const char *old_name,
-                           vfs_node_t *new_parent, const char *new_name);
+                           vfs_node_t *new_parent, const char *new_name, unsigned int flags);
+
+static int ext4_vfs_set_ids_mode(vfs_node_t *node, uint64_t mode,
+                                  uint64_t uid, uint64_t gid) {
+    ext4_vfs_private_t *priv;
+    ext4_inode_cache_t *ic;
+
+    priv = node->private_data;
+    if (priv->fs->read_only) return -EROFS;
+    mutex_lock(&priv->fs->lock);
+    ic = ext4_get_inode(priv->fs, priv->ino);
+    if (!ic) {
+        mutex_unlock(&priv->fs->lock);
+        return -EIO;
+    }
+    if (mode != UINT64_MAX) {
+        ic->inode.i_mode = (ic->inode.i_mode & 0xF000) | (mode & 07777);
+        node->mask = mode & 07777;
+    }
+    if (uid != UINT64_MAX) {
+        ic->inode.i_uid = (uint16_t)uid;
+        ic->inode.i_uid_high = (uint16_t)(uid >> 16);
+        node->uid = uid;
+    }
+    if (gid != UINT64_MAX) {
+        ic->inode.i_gid = (uint16_t)gid;
+        ic->inode.i_gid_high = (uint16_t)(gid >> 16);
+        node->gid = gid;
+    }
+    node->ctime = EXT4_INODE_SET_TIME(priv->fs, &ic->inode, i_ctime,
+                                      timekeeping_realtime_ns() / 1000000000ULL);
+    ext4_mark_inode_dirty(ic);
+    ext4_release_inode(ic);
+    mutex_unlock(&priv->fs->lock);
+    return 0;
+}
+
+static int ext4_vfs_chmod(vfs_node_t *node, uint64_t mode) {
+    return ext4_vfs_set_ids_mode(node, mode, UINT64_MAX, UINT64_MAX);
+}
+
+static int ext4_vfs_chown(vfs_node_t *node, uint64_t uid, uint64_t gid) {
+    return ext4_vfs_set_ids_mode(node, UINT64_MAX, uid, gid);
+}
 
 static const vfs_node_ops_t ext4_node_ops = {
     .create = ext4_vfs_create,
@@ -535,6 +599,8 @@ static const vfs_node_ops_t ext4_node_ops = {
     .truncate = ext4_vfs_truncate,
     .seek_sparse = ext4_vfs_seek_sparse,
     .rename = ext4_vfs_rename,
+    .chmod = ext4_vfs_chmod,
+    .chown = ext4_vfs_chown,
     .readdir_next = ext4_vfs_readdir_next
 };
 
@@ -576,11 +642,12 @@ static vfs_node_t *ext4_create_vfs_node(ext4_fs_t *fs, uint32_t ino, const char 
     priv->ino = ino;
     priv->parent_pinned = 0;
     priv->child_refs = 0;
+    priv->orphaned = 0;
 
     node->inode = ino;
     node->length = ext4_inode_get_size(&ic->inode);
-    node->uid = ic->inode.i_uid;
-    node->gid = ic->inode.i_gid;
+    node->uid = ic->inode.i_uid | (uint32_t)ic->inode.i_uid_high << 16;
+    node->gid = ic->inode.i_gid | (uint32_t)ic->inode.i_gid_high << 16;
     node->atime = EXT4_INODE_GET_TIME(fs, &ic->inode, i_atime);
     node->mtime = EXT4_INODE_GET_TIME(fs, &ic->inode, i_mtime);
     node->ctime = EXT4_INODE_GET_TIME(fs, &ic->inode, i_ctime);
@@ -734,6 +801,7 @@ static void ext4_vfs_close(vfs_node_t *node) {
     fs = priv->fs;
     ext4_release_parent_pin(node);
     mutex_lock(&fs->lock);
+    if (priv->orphaned) ext4_finish_orphan(fs, priv->ino);
     ext4_reclaim_clean_blocks(fs, 0);
     ext4_detach_vfs_node(fs, node);
     mutex_unlock(&fs->lock);
@@ -1114,9 +1182,11 @@ static int ext4_vfs_truncate(vfs_node_t *node, uint64_t length) {
 }
 
 static int ext4_vfs_rename(vfs_node_t *old_parent, const char *old_name,
-                           vfs_node_t *new_parent, const char *new_name) {
+                           vfs_node_t *new_parent, const char *new_name, unsigned int flags) {
     ext4_vfs_private_t *old_priv;
     ext4_vfs_private_t *new_priv;
+    vfs_node_t *source;
+    uint32_t ino;
     int ret;
 
     if (!old_parent || !old_parent->private_data || !old_name) {
@@ -1136,12 +1206,18 @@ static int ext4_vfs_rename(vfs_node_t *old_parent, const char *old_name,
     new_priv = (ext4_vfs_private_t *)new_parent->private_data;
 
     if (old_priv->fs != new_priv->fs || old_priv->fs->read_only) {
-        return -1;
+        return old_priv->fs != new_priv->fs ? -EXDEV : -EROFS;
     }
 
     mutex_lock(&old_priv->fs->lock);
     ret = ext4_rename_file(old_priv->fs, old_priv->ino, old_name,
-                            new_priv->ino, new_name);
+                            new_priv->ino, new_name, flags);
+    if (!ret && !ext4_dir_lookup(old_priv->fs, new_priv->ino, new_name, &ino)) {
+        source = ext4_vfs_cache_lookup(old_priv->fs, ino);
+        if (source && VFS_GET_TYPE(source->flags) == VFS_DIRECTORY &&
+            !vfs_node_set_name(source, new_name))
+            ext4_set_parent(source, new_parent);
+    }
     mutex_unlock(&old_priv->fs->lock);
     return ret;
 }
@@ -1727,24 +1803,24 @@ int ext4_exchange_nodes(vfs_node_t *old_parent, const char *old_name,
     }
     stage = 0;
     result = ext4_rename_file(old_priv->fs, old_priv->ino, old_name,
-                              old_priv->ino, temporary);
+                              old_priv->ino, temporary, 0);
     if (result == 0) {
         stage = 1;
         result = ext4_rename_file(old_priv->fs, new_priv->ino, new_name,
-                                  old_priv->ino, old_name);
+                                  old_priv->ino, old_name, 0);
     }
     if (result == 0) {
         stage = 2;
         result = ext4_rename_file(old_priv->fs, old_priv->ino, temporary,
-                                  new_priv->ino, new_name);
+                                  new_priv->ino, new_name, 0);
     }
     if (result != 0) {
         if (stage >= 2)
             ext4_rename_file(old_priv->fs, old_priv->ino, old_name,
-                             new_priv->ino, new_name);
+                             new_priv->ino, new_name, 0);
         if (stage >= 1)
             ext4_rename_file(old_priv->fs, old_priv->ino, temporary,
-                             old_priv->ino, old_name);
+                             old_priv->ino, old_name, 0);
     }
     mutex_unlock(&old_priv->fs->lock);
     return result;
