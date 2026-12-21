@@ -355,6 +355,7 @@ void unlock_scheduler(void);
 void add_task_to_runqueue(task_t* new_task);
 
 void yield(void);
+void task_yield_cpu(void);
 void block_current(void);
 void wake_task(task_t* task);
 void task_kill(task_t* task, uint64_t exit_code);
@@ -480,6 +481,7 @@ int task_futex_requeue(uint64_t old_key, uint64_t new_key, int wake_count,
 void set_syscall_frame(registers_t *frame);
 void task_cpu_tick_stop(void);
 int task_cpu_has_work(int cpu_id);
+bool task_schedule_from_idle(void);
 uint64_t task_next_wake_ns(void);
 void clear_syscall_frame(void);
 

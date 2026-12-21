@@ -22,8 +22,10 @@ if [ "$profile" = installed-root ]; then
     iso=../installed.iso
 fi
 mkdir "$profile"
-cp --sparse=always "$disk" "$profile/scratch.img"
-cp --sparse=always nvme.img usb.img "$profile/"
+if [ "$profile" != bench ]; then
+    cp --sparse=always "$disk" "$profile/scratch.img"
+    cp --sparse=always nvme.img usb.img "$profile/"
+fi
 cd -- "$profile"
 
 printf 'Booting %s with %s, %s CPU(s), and %s MiB RAM\n' "$profile" "$accel" "$cpus" "$memory"
@@ -32,8 +34,12 @@ trace_reader=
 
 show_failure_log() {
     if [ "$1" -ne 0 ] && [ -s "$serial_log" ]; then
-        printf '%s failed with stress seed %s and %s rounds. Serial log in %s\n' \
-            "$profile" "$seed" "$rounds" "$serial_log" >&2
+        if [ "$profile" = bench ]; then
+            printf 'Benchmark failed. Serial log in %s\n' "$serial_log" >&2
+        else
+            printf '%s failed with stress seed %s and %s rounds. Serial log in %s\n' \
+                "$profile" "$seed" "$rounds" "$serial_log" >&2
+        fi
     fi
 }
 
@@ -63,31 +69,53 @@ if [ -s ../symbols ]; then
     set -- -d exec,nochain -dfilter 0xffffffff80000000..0xffffffff8fffffff -D /dev/fd/4
 fi
 
+if [ "$profile" != bench ]; then
+    set -- "$@" \
+        -drive file=scratch.img,if=none,id=disk0,format=raw \
+        -device ide-hd,drive=disk0,bus=ahci0.0 \
+        -drive file=nvme.img,if=none,id=nvme0,format=raw \
+        -device nvme,drive=nvme0,serial=lebirun-test \
+        -device qemu-xhci,id=xhci \
+        -drive file=usb.img,if=none,id=usb0,format=raw \
+        -device usb-storage,drive=usb0,bus=xhci.0 \
+        -netdev user,id=net0,restrict=on -device virtio-net,netdev=net0
+fi
 mkfifo serial.pipe
 timeout -k 5 "${QEMU_TIMEOUT:-180}" "$qemu" -accel "$accel" -cpu "$cpu" -m "${memory}M" -smp "$cpus" \
     -display none -monitor none -serial stdio -no-reboot -boot d \
     -device ahci,id=ahci0 \
-    -drive file=scratch.img,if=none,id=disk0,format=raw \
-    -device ide-hd,drive=disk0,bus=ahci0.0 \
     -drive "file=$iso,if=none,id=cd0,media=cdrom,readonly=on" \
     -device ide-cd,drive=cd0,bus=ahci0.1 \
-    -drive file=nvme.img,if=none,id=nvme0,format=raw \
-    -device nvme,drive=nvme0,serial=lebirun-test \
-    -device qemu-xhci,id=xhci \
-    -drive file=usb.img,if=none,id=usb0,format=raw \
-    -device usb-storage,drive=usb0,bus=xhci.0 \
-    -netdev user,id=net0,restrict=on -device virtio-net,netdev=net0 \
     "$@" </dev/null >serial.pipe 2>&1 4>"$trace_output" &
 vm=$!
 panic=0
+repeated_fault=0
+previous_fault=
+progress=
 last_check=
 cr=$(printf '\r')
+
+clear_progress() {
+    if [ -n "$progress" ]; then
+        printf '\r\033[K'
+        progress=
+    fi
+}
+
 while IFS= read -r line || [ -n "$line" ]; do
     printf '%s\n' "$line" >&3
     line=${line%"$cr"}
     case "$line" in
-        'LEBIRUN-TEST RUN '*) last_check=${line#LEBIRUN-TEST RUN } ;;
+        'LEBIRUN-TEST RUN '*)
+            last_check=${line#LEBIRUN-TEST RUN }
+            if [ -t 1 ]; then
+                clear_progress
+                printf '  RUN %s' "$last_check"
+                progress=1
+            fi ;;
+        'LEBIRUN-BENCH RUN '*) last_check=${line#LEBIRUN-BENCH RUN } ;;
         *'!!! KERNEL PANIC !!!'*)
+            clear_progress
             panic=1
             printf 'Guest kernel panic. Last guest check: %s\n' "${last_check:-none}" >&2 ;;
         'Reason: '*)
@@ -95,14 +123,31 @@ while IFS= read -r line || [ -n "$line" ]; do
         *'*** SYSTEM HALTED ***'*) if [ "$panic" -eq 1 ]; then kill -TERM "$vm" 2>/dev/null || :; fi ;;
     esac
     case "$line" in
+        *'] SEGV addr='*)
+            fault=${line#*] }
+            if [ "$fault" = "$previous_fault" ]; then
+                clear_progress
+                repeated_fault=1
+                printf 'Repeated kernel fault during %s\n  %s\n' "${last_check:-boot}" "$line" >&2
+                kill -TERM "$vm" 2>/dev/null || :
+                break
+            fi
+            previous_fault=$fault ;;
+        *) previous_fault= ;;
+    esac
+    case "$line" in
         'LEBIRUN-TEST CHECK '*|'LEBIRUN-TEST FAIL '*)
+            clear_progress
             printf '  %s\n' "${line#LEBIRUN-TEST }" >&2 ;;
         'LEBIRUN-TEST START') printf '  Guest tests started\n' ;;
+        'LEBIRUN-BENCH START') printf '  Running guest benchmarks\n' ;;
         'LEBIRUN-TEST PASS '*|'LEBIRUN-TEST STEP '*|'LEBIRUN-TEST STRESS '*|'LEBIRUN-TEST CPUS '*)
+            clear_progress
             printf '  %s\n' "${line#LEBIRUN-TEST }" ;;
         *'BOOT: '*) printf '  %s\n' "$line" ;;
     esac
 done <serial.pipe 3>"$serial_log"
+clear_progress
 qemu_status=0
 wait "$vm" || qemu_status=$?
 vm=
@@ -112,8 +157,21 @@ if [ -n "$trace_reader" ]; then
 fi
 tr -d '\r' < "$serial_log" > serial.txt
 
-if [ "$qemu_status" -eq 0 ] &&
-    awk -v cpus="$cpus" -v installed="$installed" -f "$repo/tests/qemu/checks/results.awk" \
+if [ "$repeated_fault" -ne 0 ]; then exit 1; fi
+if [ "$qemu_status" -ne 0 ]; then
+    printf 'QEMU exited with status %s. Last guest check: %s\n' \
+        "$qemu_status" "${last_check:-none}" >&2
+    exit 1
+fi
+if [ "$profile" = bench ]; then
+    LC_ALL=C awk -v accel="$accel" -v cpus="$cpus" -v memory="$memory" -v report=benchmark.tsv \
+        -f "$repo/tests/qemu/checks/bench.awk" "$repo/tests/qemu/bench.c" serial.txt
+    mv -- benchmark.tsv "$TEST_LOG_DIR/benchmark.tsv"
+    printf 'Benchmark report saved at %s\n' "$TEST_LOG_DIR/benchmark.tsv"
+    exit 0
+fi
+
+if awk -v cpus="$cpus" -v installed="$installed" -f "$repo/tests/qemu/checks/results.awk" \
         "$repo/tests/qemu/guest.c" serial.txt; then
     if [ -s ../symbols ]; then
         if [ ! -s trace-hits ]; then
@@ -152,9 +210,5 @@ if [ "$qemu_status" -eq 0 ] &&
         exit 1
     fi
 else
-    if [ "$qemu_status" -ne 0 ]; then
-        printf 'QEMU exited with status %s. Last guest check: %s\n' \
-            "$qemu_status" "${last_check:-none}" >&2
-    fi
     exit 1
 fi

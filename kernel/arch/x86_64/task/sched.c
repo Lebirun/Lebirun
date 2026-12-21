@@ -1017,7 +1017,7 @@ out_restore_cr3:
     return result;
 }
 
-static int task_cpu_has_work_locked(int cpu_id) {
+static int task_cpu_has_work_locked(int cpu_id, bool require_frame) {
     task_t *start;
     task_t *t;
     int i;
@@ -1028,18 +1028,49 @@ static int task_cpu_has_work_locked(int cpu_id) {
             if (t->state == TASK_READY && !t->resources_released &&
                 (t->id != 0 || t->is_user) &&
                 ((t->running_cpu == -1 && task_cpu_allowed(t, cpu_id)) ||
-                 t->running_cpu == -(cpu_id + 2)))
+                 t->running_cpu == -(cpu_id + 2)) &&
+                (!require_frame || (!task_is_current_on_any_cpu(t) &&
+                                    task_irq_return_frame(t, NULL))))
                 return 1;
     }
     return 0;
+}
+
+void task_yield_cpu(void) {
+    cpu_info_t *cpu;
+    task_t *task;
+    int need_schedule;
+
+    lock_scheduler();
+    cpu = smp_this_cpu();
+    task = cpu->running_task;
+    descriptor_ready_drain_irq_locked();
+    need_schedule = !task || !task->is_user || task->state != TASK_RUNNING ||
+                    task->sched_policy != TASK_SCHED_OTHER ||
+                    cpu->schedule_force ||
+                    __atomic_load_n(&task_deferred_pending, __ATOMIC_ACQUIRE) ||
+                    (cpu->bsp && klog_console_pending()) ||
+                    task_cpu_has_work_locked((int)(cpu - cpus), false);
+    unlock_scheduler();
+    if (need_schedule) schedule();
 }
 
 int task_cpu_has_work(int cpu_id) {
     int work;
 
     if (!spin_trylock(&sched_lock)) return 1;
-    work = task_cpu_has_work_locked(cpu_id);
+    work = task_cpu_has_work_locked(cpu_id, false);
     spin_unlock(&sched_lock);
+    return work;
+}
+
+bool task_schedule_from_idle(void) {
+    bool work;
+
+    if (!spin_trylock(&sched_lock)) return false;
+    work = task_cpu_has_work_locked((int)(smp_this_cpu() - cpus), true);
+    spin_unlock(&sched_lock);
+    if (work) schedule();
     return work;
 }
 
@@ -1057,7 +1088,7 @@ void task_cpu_tick_stop(void) {
     cpu->tick_stop_tick = tick_count;
     __atomic_store_n(&cpu->tick_stopped, 1, __ATOMIC_SEQ_CST);
     sched_lock_acquire();
-    work = task_cpu_has_work_locked(cpu_id);
+    work = task_cpu_has_work_locked(cpu_id, false);
     spin_unlock(&sched_lock);
     if (work) {
         __atomic_store_n(&cpu->tick_stopped, 0, __ATOMIC_RELEASE);

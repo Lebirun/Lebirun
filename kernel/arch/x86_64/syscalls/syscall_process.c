@@ -32,7 +32,7 @@ static int sys_getpid(int unused, const char *unused2, int unused3) {
 
 static int sys_yield(int unused, const char *unused2, int unused3) {
     (void)unused; (void)unused2; (void)unused3;
-    schedule();
+    task_yield_cpu();
     return 0;
 }
 

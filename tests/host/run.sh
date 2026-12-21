@@ -3,23 +3,82 @@ set -eu
 
 mode=$1
 test_dir=$2
+if [ "$#" -eq 2 ]; then exec 3>/dev/null; fi
+
+jobs=${HOST_JOBS:-4}
+case "$jobs" in
+    *[!0-9]*) jobs=0 ;;
+esac
+if ! [ "$jobs" -gt 0 ] 2>/dev/null; then
+    printf 'HOST_JOBS must be a positive integer.\n' >&3
+    exit 2
+fi
+
+pending=
+running=0
+passed=0
+failed=0
 
 compiler=${HOSTCC:-cc}
 if [ "$mode" = coverage ]; then
     compiler=${HOSTCC:-gcc}
 fi
 
-run_test() {
+run_group() {
     name=$1
     shift
     printf 'Running %s\n' "$name"
     if [ "$mode" = coverage ]; then
         set -- --coverage "$@"
     fi
+    child=
+    trap 'if [ -n "$child" ]; then kill -TERM "$child" 2>/dev/null || :; wait "$child" || :; fi; exit 1' HUP INT TERM
     "$compiler" -std=gnu11 -Wall -Wextra \
         -ffunction-sections -fdata-sections -Wl,--gc-sections \
-        -Ikernel/include -Itests/host/support "$@" -o "$test_dir/$name"
-    "$test_dir/$name"
+        -Ikernel/include -Itests/host/support "$@" -o "$test_dir/$name" &
+    child=$!
+    wait "$child"
+    exec "$test_dir/$name"
+}
+
+report_group() {
+    cat "$2"
+    if [ "$3" -eq 0 ]; then
+        checks=$(awk '/^  PASS / { count++ } END { print count + 0 }' "$2")
+        printf '  PASS %-20s %d checks\n' "$1" "$checks" >&3
+        passed=$((passed + checks))
+    else
+        printf '  FAIL %s\n' "$1" >&3
+        tail -n 12 "$2" >&3
+        failed=1
+    fi
+}
+
+collect_test() {
+    set -- $pending
+    job=$1
+    shift
+    group=${job#*:}
+    status=0
+    wait "${job%%:*}" || status=$?
+    pending=$*
+    running=$((running - 1))
+    report_group "$group" "$test_dir/$group.log" "$status"
+}
+
+stop() {
+    for job in $pending; do kill -TERM "${job%%:*}" 2>/dev/null || :; done
+    wait || :
+    exit 1
+}
+
+trap stop HUP INT TERM
+
+run_test() {
+    run_group "$@" >"$test_dir/$1.log" 2>&1 &
+    pending="$pending $!:$1"
+    running=$((running + 1))
+    if [ "$running" -ge "$jobs" ]; then collect_test; fi
 }
 
 run_test fsname tests/host/fs/test_fsname.c kernel/lib/fsname.c
@@ -34,10 +93,21 @@ run_test pmm tests/host/memory/test_pmm.c kernel/arch/x86_64/mem/pmm.c kernel/ar
 run_test fd -pthread -Ikernel/arch/x86_64/task tests/host/core/test_fd.c tests/host/support/host_alloc.c kernel/arch/x86_64/task/fd.c
 run_test seccomp tests/host/core/test_seccomp.c tests/host/support/host_alloc.c kernel/arch/x86_64/seccomp.c
 run_test timekeeping tests/host/core/test_timekeeping.c kernel/arch/x86_64/timekeeping.c
+run_test rtc -include tests/host/support/rtc_io.h tests/host/core/test_rtc.c kernel/arch/x86_64/rtc.c
 run_test psf -Wno-format tests/host/core/test_psf.c tests/host/support/host_alloc.c kernel/arch/x86_64/psf.c
-run_test ext4 tests/host/fs/test_ext4.c kernel/arch/x86_64/fs/ext4/ext4_csum.c
+run_test ext4 tests/host/fs/test_ext4.c kernel/arch/x86_64/fs/ext4/ext4_csum.c \
+    kernel/arch/x86_64/fs/ext4/ext4_super.c
 run_test ext4_extent tests/host/fs/test_ext4_extent.c \
+    kernel/arch/x86_64/fs/ext4/ext4_extent.c kernel/arch/x86_64/fs/ext4/ext4_inode.c \
+    kernel/arch/x86_64/fs/ext4/ext4_csum.c
+run_test ext4_io -Wno-format tests/host/fs/test_ext4_io.c tests/host/support/host_alloc.c \
+    kernel/arch/x86_64/fs/ext4/ext4.c kernel/arch/x86_64/fs/ext4/ext4_block.c \
+    kernel/arch/x86_64/fs/ext4/ext4_super.c kernel/arch/x86_64/fs/ext4/ext4_inode.c \
+    kernel/arch/x86_64/fs/ext4/ext4_dir.c kernel/arch/x86_64/fs/ext4/ext4_file.c \
     kernel/arch/x86_64/fs/ext4/ext4_extent.c kernel/arch/x86_64/fs/ext4/ext4_csum.c
+run_test vfs_sysfs -Wno-format -Wl,--wrap=vfs_register_fs \
+    tests/host/fs/test_sysfs.c tests/host/support/host_alloc.c \
+    kernel/arch/x86_64/fs/misc/sysfs.c kernel/arch/x86_64/vfs.c
 run_test fat -Uunix -Ikernel/arch/x86_64/fs/fat tests/host/fs/test_fat.c tests/host/support/host_alloc.c \
     kernel/arch/x86_64/fs/fat/fat.c kernel/lib/fsname.c
 run_test exfat tests/host/fs/test_exfat.c tests/host/support/host_alloc.c \
@@ -45,6 +115,12 @@ run_test exfat tests/host/fs/test_exfat.c tests/host/support/host_alloc.c \
 run_test iso9660 tests/host/fs/test_iso9660.c tests/host/support/host_alloc.c kernel/arch/x86_64/fs/iso9660.c
 run_test ipv4 tests/host/net/test_ipv4.c kernel/arch/x86_64/drivers/net/ipv4.c
 run_test ipv6 tests/host/net/test_ipv6.c kernel/arch/x86_64/drivers/net/ipv6.c
+run_test udp -Wl,--wrap=ipv4_send_frame -Wl,--wrap=ipv6_send \
+    tests/host/net/test_udp.c tests/host/support/host_alloc.c \
+    kernel/arch/x86_64/drivers/net/udp.c kernel/arch/x86_64/drivers/net/ipv4.c \
+    kernel/arch/x86_64/drivers/net/ipv6.c
+run_test network_link tests/host/net/test_link.c tests/host/support/host_alloc.c \
+    kernel/arch/x86_64/drivers/net/netif.c kernel/arch/x86_64/drivers/net/ethernet.c
 run_test vfl -mno-red-zone -Ikernel/arch/x86_64/vfl \
     tests/host/core/test_vfl_decode.c kernel/arch/x86_64/vfl/vfl_decode.c
 run_test string -ffreestanding \
@@ -53,12 +129,20 @@ run_test string -ffreestanding \
     -Dstrcpy=kernel_strcpy -Dstrncpy=kernel_strncpy -Dstrchr=kernel_strchr -Dstrrchr=kernel_strrchr \
     -Dprintf=kernel_printf -Dsprintf=kernel_sprintf -Dsnprintf=kernel_snprintf -Dvsnprintf=kernel_vsnprintf \
     tests/host/core/test_string.c kernel/lib/string.c
+while [ "$running" -gt 0 ]; do collect_test; done
 printf 'Running guest runner checks\n'
-sh tests/qemu/checks/test_runner.sh "$test_dir"
+runner_status=0
+sh tests/qemu/checks/test_runner.sh "$test_dir" >"$test_dir/runner.log" 2>&1 || runner_status=$?
+report_group 'guest runner checks' "$test_dir/runner.log" "$runner_status"
+if [ "$failed" -ne 0 ]; then exit 1; fi
 printf 'Host tests passed.\n'
 if [ "$mode" = coverage ]; then
+    printf 'Collecting kernel coverage\n' >&3
     "${GCOV:-gcov}" --stdout "$test_dir"/*.gcno > "$test_dir/coverage.gcov"
     find kernel -type f -name '*.c' > "$test_dir/kernel-files"
     LC_ALL=C sort -o "$test_dir/kernel-files" "$test_dir/kernel-files"
-    awk -f tests/host/coverage.awk "$test_dir/kernel-files" "$test_dir/coverage.gcov"
+    awk -f tests/host/coverage.awk "$test_dir/kernel-files" "$test_dir/coverage.gcov" > "$test_dir/coverage-summary"
+    cat "$test_dir/coverage-summary"
+    awk '/^[0-9]+\/[0-9]+ (kernel C files|lines) exercised/' "$test_dir/coverage-summary" >&3
 fi
+printf 'Host tests passed (%d checks)\n' "$passed" >&3

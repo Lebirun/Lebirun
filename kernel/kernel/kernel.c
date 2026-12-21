@@ -744,7 +744,7 @@ static void kernel_idle_loop(void) {
         task_deferred_work();
         console_process_pending();
         asm volatile ("cli");
-        if (klog_console_pending()) {
+        if (klog_console_pending() || task_schedule_from_idle()) {
             asm volatile ("sti");
             continue;
         }

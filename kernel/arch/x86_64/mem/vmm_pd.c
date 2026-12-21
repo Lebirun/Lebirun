@@ -50,6 +50,30 @@ static uint64_t vmm_table_read(uint64_t table_phys, uint64_t index) {
     return entry;
 }
 
+static uint64_t vmm_table_next_present(uint64_t table_phys, uint64_t *index,
+                                       uint64_t end) {
+    uint64_t temp_virt;
+    const uint64_t *table;
+    uint64_t saved_flags;
+    uint64_t i;
+    uint64_t entry;
+
+    i = *index;
+    if (i >= end) return 0;
+    __asm__ volatile ("pushfq; popq %0; cli" : "=r"(saved_flags) :: "memory");
+    temp_virt = TEMP_SLOT(0);
+    temp_map_raw(temp_virt, table_phys);
+    table = (const uint64_t *)temp_virt;
+    for (; i < end; i++) {
+        entry = table[i];
+        if (entry & VMM_PTE_PRESENT) break;
+    }
+    temp_unmap_raw(temp_virt);
+    if (saved_flags & (1ULL << 9)) __asm__ volatile ("sti" ::: "memory");
+    *index = i;
+    return i < end ? entry : 0;
+}
+
 static void vmm_table_write(uint64_t table_phys, uint64_t index,
                             uint64_t entry) {
     uint64_t temp_virt;
@@ -137,35 +161,30 @@ static void vmm_free_pml4_entries(uint64_t pml4_phys, uint64_t pml4_entries, int
 
     if (!pml4_phys) return;
 
-    for (i = 0; i < pml4_entries; i++) {
-        pml4e = vmm_table_read(pml4_phys, i);
-        if (!(pml4e & 1)) continue;
+    for (i = 0; (pml4e = vmm_table_next_present(pml4_phys, &i, pml4_entries)); i++) {
         pdpt_phys = pml4e & VMM_PHYS_MASK;
 
-        for (j = 0; j < 512; j++) {
-            pdpte = vmm_table_read(pdpt_phys, j);
-            if (!(pdpte & 1)) continue;
+        for (j = 0; (pdpte = vmm_table_next_present(pdpt_phys, &j, 512)); j++) {
             pd_phys_val = pdpte & VMM_PHYS_MASK;
 
-            for (k = 0; k < 512; k++) {
-                pde = vmm_table_read(pd_phys_val, k);
-                if (!(pde & 1)) continue;
+            for (k = 0; (pde = vmm_table_next_present(pd_phys_val, &k, 512)); k++) {
                 pt_phys_val = pde & VMM_PHYS_MASK;
 
-                __asm__ volatile ("pushfq; popq %0; cli"
-                                  : "=r"(saved_flags) :: "memory");
-                temporary = TEMP_SLOT(4);
-                temp_map_raw(temporary, pt_phys_val);
-                leaf = (uint64_t *)temporary;
-                for (l = 0; l < 512; l++) {
-                    pte = leaf[l];
-                    if ((pte & 1) && release_leaf_refs && !(pte & VMM_PTE_NOFREE)) {
-                        pfa_cow_release64(pte & VMM_PHYS_MASK);
+                if (release_leaf_refs) {
+                    __asm__ volatile ("pushfq; popq %0; cli"
+                                      : "=r"(saved_flags) :: "memory");
+                    temporary = TEMP_SLOT(4);
+                    temp_map_raw(temporary, pt_phys_val);
+                    leaf = (uint64_t *)temporary;
+                    for (l = 0; l < 512; l++) {
+                        pte = leaf[l];
+                        if ((pte & 1) && !(pte & VMM_PTE_NOFREE))
+                            pfa_cow_release64(pte & VMM_PHYS_MASK);
                     }
+                    temp_unmap_raw(temporary);
+                    if (saved_flags & (1ULL << 9))
+                        __asm__ volatile ("sti" ::: "memory");
                 }
-                temp_unmap_raw(temporary);
-                if (saved_flags & (1ULL << 9))
-                    __asm__ volatile ("sti" ::: "memory");
                 pfa_free(pt_phys_val);
             }
             pfa_free(pd_phys_val);
@@ -245,9 +264,7 @@ static uint64_t vmm_clone_pml4_impl(uint64_t src_pml4_phys, uint64_t *out_user_p
     vmm_table_write(new_pml4_phys, 511,
                     (pdpt_high_phys & VMM_PHYS_MASK) | 3);
 
-    for (i = 0; i < 511; i++) {
-        pml4e = vmm_table_read(src_pml4_phys, i);
-        if (!(pml4e & 1)) continue;
+    for (i = 0; (pml4e = vmm_table_next_present(src_pml4_phys, &i, 511)); i++) {
         src_pdpt_phys = pml4e & VMM_PHYS_MASK;
 
         failure = "PDPT frame";
@@ -260,9 +277,7 @@ static uint64_t vmm_clone_pml4_impl(uint64_t src_pml4_phys, uint64_t *out_user_p
                         (new_pdpt_phys & VMM_PHYS_MASK) |
                         (pml4e & 0x8000000000000FFFULL));
 
-        for (j = 0; j < 512; j++) {
-            pdpte = vmm_table_read(src_pdpt_phys, j);
-            if (!(pdpte & 1)) continue;
+        for (j = 0; (pdpte = vmm_table_next_present(src_pdpt_phys, &j, 512)); j++) {
             src_pd_phys = pdpte & VMM_PHYS_MASK;
 
             failure = "page-directory frame";
@@ -275,9 +290,7 @@ static uint64_t vmm_clone_pml4_impl(uint64_t src_pml4_phys, uint64_t *out_user_p
                             (new_pd_phys & VMM_PHYS_MASK) |
                             (pdpte & 0x8000000000000FFFULL));
 
-            for (k = 0; k < 512; k++) {
-                pde = vmm_table_read(src_pd_phys, k);
-                if (!(pde & 1)) continue;
+            for (k = 0; (pde = vmm_table_next_present(src_pd_phys, &k, 512)); k++) {
                 src_pt_phys = pde & VMM_PHYS_MASK;
                 pde_flags = pde & 0x8000000000000FFFULL;
 

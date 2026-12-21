@@ -51,3 +51,58 @@ Trace 3: 0x7abcd [00000000/ffffffff8010000a/00000000/00000000] inside a function
 TRACE
 test "$(awk -f tests/qemu/checks/trace.awk "$work/mock-symbols" "$work/trace")" = ffffffff80100000
 printf '  PASS test_guest_trace_filters_and_deduplicates\n'
+
+cat > "$work/bench-manifest" <<'CASES'
+    RUN_BENCH(getpid_syscall, 100000, "Get process ID");
+    RUN_BENCH(pipe_write_read_1b, 10000, "Pipe write / read (1 B)");
+    RUN_BENCH(fork_exit_wait, 2000, "Fork, exit, and wait");
+CASES
+cat > "$work/bench.log" <<'LOG'
+LEBIRUN-BENCH START
+LEBIRUN-BENCH RUN getpid_syscall
+LEBIRUN-BENCH RESULT getpid_syscall 100000 92629000
+LEBIRUN-BENCH RUN pipe_write_read_1b
+LEBIRUN-BENCH RESULT pipe_write_read_1b 10000 25535528
+LEBIRUN-BENCH RUN fork_exit_wait
+LEBIRUN-BENCH RESULT fork_exit_wait 2000 3001000000
+LEBIRUN-BENCH COMPLETE
+LOG
+validate_bench() {
+    LC_ALL=C awk -v accel=kvm -v cpus=1 -v memory=512 -v report="$work/bench-report" \
+        -f tests/qemu/checks/bench.awk \
+        "$work/bench-manifest" "$1"
+}
+
+validate_bench "$work/bench.log" > "$work/bench-table"
+printf '%b\n' \
+    'workload\titerations\telapsed_ns\tns_per_iteration\taccelerator\tvcpus\tmemory_mib' \
+    'getpid_syscall\t100000\t92629000\t926.29\tkvm\t1\t512' \
+    'pipe_write_read_1b\t10000\t25535528\t2553.55\tkvm\t1\t512' \
+    'fork_exit_wait\t2000\t3001000000\t1500500.00\tkvm\t1\t512' > "$work/bench-expected"
+cmp "$work/bench-expected" "$work/bench-report"
+printf '\n  %-23s  %12s  %12s  %14s\n' \
+    'Workload' 'Iterations' 'Total time' 'Per iteration' > "$work/bench-expected"
+printf '  %-23s  %12s  %12s  %14s\n' \
+    'Get process ID' '100,000' '92.63 ms' '926.29 ns' \
+    'Pipe write / read (1 B)' '10,000' '25.54 ms' '2.55 us' \
+    'Fork, exit, and wait' '2,000' '3.00 s' '1.50 ms' >> "$work/bench-expected"
+printf '\n' >> "$work/bench-expected"
+cmp "$work/bench-expected" "$work/bench-table"
+rm -- "$work/bench-report"
+
+sed '/fork_exit_wait/d' "$work/bench.log" > "$work/bench-missing.log"
+sed 's/100000 92629000/10 92629000/' "$work/bench.log" > "$work/bench-wrong-count.log"
+sed 's/100000 92629000/100000 0/' "$work/bench.log" > "$work/bench-zero-time.log"
+sed '/COMPLETE/d' "$work/bench.log" > "$work/bench-incomplete.log"
+sed '/RESULT getpid_syscall/p' "$work/bench.log" > "$work/bench-duplicate.log"
+cp "$work/bench.log" "$work/bench-panic.log"
+printf '!!! KERNEL PANIC !!!\n' >> "$work/bench-panic.log"
+for scenario in missing wrong-count zero-time incomplete duplicate panic; do
+    if validate_bench "$work/bench-$scenario.log" >"$work/bench-table" 2>"$work/runner-error"; then
+        printf 'Guest benchmark parser incorrectly accepted %s\n' "$scenario" >&2
+        exit 1
+    fi
+    test ! -s "$work/bench-table"
+    test ! -e "$work/bench-report"
+done
+printf '  PASS test_guest_benchmark_result_validation\n'

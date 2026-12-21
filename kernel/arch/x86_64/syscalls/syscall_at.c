@@ -106,22 +106,6 @@ int vfs_dir_write_check(vfs_node_t *dir, const char *name) {
     return r;
 }
 
-static int at_path_write_check(const char *path) {
-    char *parent_path;
-    char *name;
-    vfs_node_t *parent;
-    int r;
-
-    r = split_at_path_alloc(path, &parent_path, &name);
-    if (r != 0) return r;
-    parent = vfs_namei(parent_path);
-    kfree(parent_path);
-    r = parent ? vfs_dir_write_check(parent, name) : -ENOENT;
-    if (parent) vfs_release(parent);
-    kfree(name);
-    return r;
-}
-
 static int sys_openat(int dirfd, const char *pathname, int flags, int mode) {
     char *path;
 

@@ -6,45 +6,9 @@
 #include <lebirun/tty.h>
 #include <lebirun/vfs.h>
 
-#include "syscall-numbers.h"
-
-__asm__(".global _start\n"
-        "_start:\n"
-        "movq %rsp, %rdi\n"
-        "andq $-16, %rsp\n"
-        "call guest_main\n"
-        "ud2\n");
-
-static long kernel_call(long number, long a, long b, long c, long d, long e, long f)
-{
-    register long sixth __asm__("rbp") = f;
-    long result;
-
-    __asm__ volatile ("int $0x80" : "=a"(result)
-                      : "a"(number | LEBIRUN_SYSCALL_FLAG),
-                        "b"(a), "c"(b), "d"(c), "S"(d), "D"(e), "r"(sixth)
-                      : "cc", "memory");
-    return result;
-}
-
-#define CALL6(name, a, b, c, d, e, f) \
-    kernel_call(SYSCALL_##name, (long)(a), (long)(b), (long)(c), \
-                (long)(d), (long)(e), (long)(f))
-#define CALL3(name, a, b, c) CALL6(name, a, b, c, 0, 0, 0)
-#define CALL2(name, a, b) CALL3(name, a, b, 0)
-#define CALL1(name, a) CALL2(name, a, 0)
-#define CALL0(name) CALL1(name, 0)
-#define SAY(s) CALL3(WRITE, 1, s, sizeof(s) - 1)
-
-#define CHECK(expr) do { \
-    if (!(expr)) { \
-        SAY("LEBIRUN-TEST CHECK " #expr "\n"); \
-        return 1; \
-    } \
-} while (0)
+#include "guest-syscall.h"
 
 enum {
-    ERR_INTERRUPTED = -4,
     PAGE_BYTES = 4096,
     PROT_RW = 3,
     MAP_SHARED = 1,
@@ -83,16 +47,6 @@ static int string_equal(const char *a, const char *b)
         b++;
     }
     return *a == *b;
-}
-
-static long wait_for_child(long child, int *status)
-{
-    long result;
-
-    do {
-        result = CALL3(WAITPID, child, status, 0);
-    } while (result == ERR_INTERRUPTED);
-    return result;
 }
 
 static int test_pid_and_credentials(void)
@@ -555,6 +509,38 @@ static int test_directory_iteration_and_links(void)
     return 0;
 }
 
+static int test_directory_relative_paths(void)
+{
+    enum { AT_REMOVEDIR = 0x200 };
+    char data[3] = {0, 0, '!'};
+    long tmp;
+    long dir;
+    long fd;
+
+    tmp = CALL3(VFS_OPEN, "/tmp", VFS_O_DIRECTORY, 0);
+    CHECK(tmp >= 0);
+    CHECK(CALL3(MKDIRAT, tmp, "relative-paths", 0700) == 0);
+    dir = CALL6(OPENAT, tmp, "relative-paths", VFS_O_DIRECTORY, 0, 0, 0);
+    CHECK(dir >= 0);
+    fd = CALL6(OPENAT, dir, "source", VFS_O_CREAT | VFS_O_EXCL | VFS_O_WRONLY, 0600, 0, 0);
+    CHECK(fd >= 0);
+    CHECK(CALL3(WRITE, fd, "x", 1) == 1 && CALL1(VFS_CLOSE, fd) == 0);
+    CHECK(CALL6(RENAMEAT, dir, "source", dir, "target", 0, 0) == 0);
+    CHECK(CALL6(OPENAT, dir, "source", VFS_O_RDONLY, 0, 0, 0) == -2);
+    CHECK(CALL3(SYMLINKAT, "target", dir, "link") == 0);
+    CHECK(CALL6(READLINKAT, dir, "link", data, 2, 0, 0) == 2);
+    CHECK(data[0] == 't' && data[1] == 'a' && data[2] == '!');
+    fd = CALL6(OPENAT, dir, "link", VFS_O_RDONLY, 0, 0, 0);
+    CHECK(fd >= 0);
+    CHECK(CALL3(UNLINKAT, dir, "link", 0) == 0);
+    CHECK(CALL3(UNLINKAT, dir, "target", 0) == 0);
+    CHECK(CALL3(READ, fd, data, 1) == 1 && data[0] == 'x');
+    CHECK(CALL1(VFS_CLOSE, fd) == 0 && CALL1(VFS_CLOSE, dir) == 0);
+    CHECK(CALL3(UNLINKAT, tmp, "relative-paths", AT_REMOVEDIR) == 0);
+    CHECK(CALL1(VFS_CLOSE, tmp) == 0);
+    return 0;
+}
+
 static int test_file_permissions_after_setuid(void)
 {
     const char path[] = "/tmp/test-private";
@@ -777,6 +763,32 @@ static int test_pipe_readiness_and_dup(void)
     CHECK(CALL3(READ, ends[0], &byte, 1) == 1 && byte == 'p');
     CHECK(CALL1(VFS_CLOSE, duplicate) == 0);
     CHECK(CALL3(READ, ends[0], &byte, 1) == 0);
+    CHECK(CALL1(VFS_CLOSE, ends[0]) == 0);
+    return 0;
+}
+
+static int test_poll_pipe_hangup_and_invalid_fd(void)
+{
+    enum { POLLNVAL = 32 };
+    struct poll_fd watched[] = {{-1, POLLIN, POLLIN}, {0, POLLIN, 0}, {0, POLLIN, 0}};
+    int ends[2];
+    char byte;
+
+    CHECK(CALL2(PIPE2, ends, VFS_O_NONBLOCK | VFS_O_CLOEXEC) == 0);
+    CHECK(CALL3(FCNTL, ends[0], 1, 0) == 1 && CALL3(FCNTL, ends[1], 1, 0) == 1);
+    CHECK(CALL3(READ, ends[0], &byte, 1) == -11);
+    CHECK(CALL3(WRITE, ends[1], "p", 1) == 1);
+    CHECK(CALL1(VFS_CLOSE, ends[1]) == 0);
+    watched[1].fd = ends[0];
+    watched[2].fd = ends[1];
+    CHECK(CALL3(POLL, watched, 3, 0) == 2);
+    CHECK(watched[0].returned == 0);
+    CHECK(watched[1].returned == (POLLIN | POLLHUP));
+    CHECK(watched[2].returned == POLLNVAL);
+    CHECK(CALL3(READ, ends[0], &byte, 1) == 1 && byte == 'p');
+    CHECK(CALL3(READ, ends[0], &byte, 1) == 0);
+    watched[1].events = 0;
+    CHECK(CALL3(POLL, &watched[1], 1, 0) == 1 && watched[1].returned == POLLHUP);
     CHECK(CALL1(VFS_CLOSE, ends[0]) == 0);
     return 0;
 }
@@ -2083,6 +2095,29 @@ static int test_ipv4_tcp_request_reply(void)
     return 0;
 }
 
+static int test_positioned_io_and_shared_offset(void)
+{
+    char data[2];
+    long fd;
+    long copy;
+
+    fd = CALL2(MEMFD_CREATE, "positioned-io", 0);
+    CHECK(fd >= 0);
+    CHECK(CALL3(WRITE, fd, "abcd", 4) == 4);
+    copy = CALL1(DUP, fd);
+    CHECK(copy >= 0);
+    CHECK(CALL3(LSEEK, copy, 1, VFS_SEEK_SET) == 1);
+    CHECK(CALL6(PWRITE64, fd, "X", 1, 2, 0, 0) == 1);
+    CHECK(CALL6(PREAD64, copy, data, sizeof(data), 2, 0, 0) == sizeof(data));
+    CHECK(data[0] == 'X' && data[1] == 'd');
+    CHECK(CALL3(LSEEK, fd, 0, VFS_SEEK_CUR) == 1);
+    CHECK(CALL3(READ, fd, data, sizeof(data)) == sizeof(data));
+    CHECK(data[0] == 'b' && data[1] == 'X');
+    CHECK(CALL3(LSEEK, copy, 0, VFS_SEEK_CUR) == 3);
+    CHECK(CALL1(VFS_CLOSE, copy) == 0 && CALL1(VFS_CLOSE, fd) == 0);
+    return 0;
+}
+
 static int test_file_transfer_offsets_and_eof(void)
 {
     const char expected[] = "0cdefg";
@@ -2218,6 +2253,7 @@ __attribute__((noreturn, used)) void guest_main(const long *stack)
     RUN_INSTALLED(test_ext4_sparse_seek);
     RUN(test_punch_hole_updates_shared_mapping);
     RUN(test_directory_iteration_and_links);
+    RUN(test_directory_relative_paths);
     RUN(test_file_permissions_after_setuid);
     RUN(test_inotify_create_and_delete);
     RUN(test_devfs);
@@ -2225,6 +2261,7 @@ __attribute__((noreturn, used)) void guest_main(const long *stack)
     RUN(test_flock_survives_duplicate_close);
     RUN(test_random_device_and_syscall);
     RUN(test_pipe_readiness_and_dup);
+    RUN(test_poll_pipe_hangup_and_invalid_fd);
     RUN(test_concurrent_pipe_writers);
     RUN(test_concurrent_file_append);
     RUN(test_clock_and_sleep);
@@ -2240,6 +2277,7 @@ __attribute__((noreturn, used)) void guest_main(const long *stack)
     RUN(test_parallel_memory_pressure_and_reclaim);
     RUN(test_mapping_resize_and_protection);
     RUN(test_memfd_seals_and_mapping_lifetime);
+    RUN(test_positioned_io_and_shared_offset);
     RUN(test_file_transfer_offsets_and_eof);
     RUN(test_exec_and_wait);
     RUN(test_signal_and_reaping);

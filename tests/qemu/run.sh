@@ -7,7 +7,11 @@ mode=${3:-qemu}
 guest_cc=${GUESTCC:-cc}
 qemu=${QEMU:-qemu-system-x86_64}
 
-printf 'Preparing guest and disk images\n'
+if [ "$mode" = bench ]; then
+    printf 'Preparing benchmark guest image\n'
+else
+    printf 'Preparing guest and disk images\n'
+fi
 setup_log=$TEST_LOG_DIR/setup.log
 exec 3>&1 4>&2
 exec >"$setup_log" 2>&1
@@ -17,13 +21,16 @@ trap 'result=$?; if [ "$result" -ne 0 ]; then
 fi' EXIT
 
 if [ ! -f "$kernel" ]; then
-    printf 'QEMU tests require an existing Multiboot2 kernel at %s.\n' "$kernel" >&2
+    printf 'QEMU requires an existing Multiboot2 kernel at %s.\n' "$kernel" >&2
     exit 1
 fi
-for tool in "$guest_cc" "$qemu" grub-file grub-mkrescue xorriso mksquashfs \
-    mke2fs sfdisk e2fsck debugfs mformat mcopy timeout; do
+set -- "$guest_cc" "$qemu" grub-file grub-mkrescue xorriso mksquashfs timeout
+if [ "$mode" != bench ]; then
+    set -- "$@" mke2fs sfdisk e2fsck debugfs mformat mcopy
+fi
+for tool do
     if ! command -v "$tool" >/dev/null 2>&1; then
-        printf 'QEMU tests require %s.\n' "$tool" >&2
+        printf 'Guest setup requires %s.\n' "$tool" >&2
         exit 1
     fi
 done
@@ -40,7 +47,7 @@ repo=$PWD
 
 seed=${QEMU_SEED:-1}
 rounds=${QEMU_STRESS_ROUNDS:-12}
-if ! awk -v seed="$seed" -v rounds="$rounds" 'BEGIN {
+if [ "$mode" != bench ] && ! awk -v seed="$seed" -v rounds="$rounds" 'BEGIN {
     exit !(seed ~ /^[1-9][0-9]*$/ && seed <= 4294967295 &&
            rounds ~ /^[1-9][0-9]*$/ && rounds <= 134217727)
 }'; then
@@ -69,34 +76,42 @@ make_ext4_disk() {
 }
 
 mkdir -p "$work/iso/boot/grub" "$work/root/dev" "$work/root/proc" \
-    "$work/root/sys" "$work/root/tmp" "$work/root/mnt/ext4" "$work/root/mnt/iso" "$work/root/mnt/fat" \
-    "$work/disk-root"
+    "$work/root/sys" "$work/root/tmp"
+guest_source=guest.c
+set --
+if [ "$mode" = bench ]; then
+    guest_source=bench.c
+else
+    set -- "-DTEST_SEED=${seed}u" "-DTEST_STRESS_ROUNDS=$rounds"
+fi
 awk '$1 == "#define" && ($2 ~ /^SYSCALL_[A-Z0-9_]+$/ || $2 == "LEBIRUN_SYSCALL_FLAG") &&
      $3 ~ /^(0x[0-9a-fA-F]+u?|[0-9]+)$/ { print }' \
     kernel/arch/x86_64/syscalls/syscall_defs.h > "$work/syscall-numbers.h"
 "$guest_cc" -std=gnu11 -O2 -Wall -Wextra -Werror -Wdeclaration-after-statement \
-    "-DTEST_SEED=${seed}u" "-DTEST_STRESS_ROUNDS=$rounds" \
+    "$@" \
     -ffreestanding -fomit-frame-pointer -fno-stack-protector -fno-pic -fno-pie \
     -nostdlib -static -Wl,-no-pie -Wl,-Ttext-segment=0x400000 \
     -Wl,-z,noexecstack -Wl,--build-id=none -I"$work" -Ikernel/include \
-    tests/qemu/guest.c -o "$work/root/init"
+    "tests/qemu/$guest_source" -o "$work/root/init"
 
-printf 'leb\n' > "$work/root/fixture"
-printf 'original\n' > "$work/root/overlay-fixture"
-printf 'optical\n' > "$work/iso/probe.txt"
-printf 'disk fixture\n' > "$work/disk-root/fixture"
+if [ "$mode" != bench ]; then
+    mkdir -p "$work/root/mnt/ext4" "$work/root/mnt/iso" "$work/root/mnt/fat" "$work/disk-root"
+    printf 'leb\n' > "$work/root/fixture"
+    printf 'original\n' > "$work/root/overlay-fixture"
+    printf 'optical\n' > "$work/iso/probe.txt"
+    printf 'disk fixture\n' > "$work/disk-root/fixture"
+    make_ext4_disk "$work/disk-root" "$work/scratch.img"
+
+    truncate -s 2M "$work/nvme.img"
+    printf 'nvme-input\n' | dd of="$work/nvme.img" bs=512 seek=2 conv=notrunc status=none
+    truncate -s 1440K "$work/usb.img"
+    mformat -i "$work/usb.img" -f 1440 ::
+    printf 'usb-input\n' > "$work/usb-input"
+    mcopy -i "$work/usb.img" "$work/usb-input" ::INPUT.TXT
+fi
 chmod 1777 "$work/root/tmp"
 mksquashfs "$work/root" "$work/iso/boot/rootfs.squashfs" -all-root -comp xz \
     -b 131072 -no-xattrs -no-exports -noappend -no-progress -quiet
-
-make_ext4_disk "$work/disk-root" "$work/scratch.img"
-
-truncate -s 2M "$work/nvme.img"
-printf 'nvme-input\n' | dd of="$work/nvme.img" bs=512 seek=2 conv=notrunc status=none
-truncate -s 1440K "$work/usb.img"
-mformat -i "$work/usb.img" -f 1440 ::
-printf 'usb-input\n' > "$work/usb-input"
-mcopy -i "$work/usb.img" "$work/usb-input" ::INPUT.TXT
 
 cp -- "$kernel" "$work/iso/boot/lebirun.kernel"
 cat > "$work/iso/boot/grub/grub.cfg" <<'GRUB'
@@ -111,7 +126,7 @@ menuentry "Lebirun kernel tests" {
 GRUB
 grub-mkrescue -d "${GRUB_DIRECTORY:-/usr/lib/grub/i386-pc}" -o "$work/test.iso" "$work/iso"
 
-if [ "$mode" != qemu ]; then
+if [ "$mode" = all ] || [ "$mode" = guest-coverage ]; then
     cp -R -- "$work/root" "$work/installed-tree"
     printf 'installed root\n' > "$work/installed-tree/installed-fixture"
     make_ext4_disk "$work/installed-tree" "$work/installed.img"
@@ -166,6 +181,10 @@ run_profile() {
     profile_runner=
 }
 
+if [ "$mode" = bench ]; then
+    run_profile bench 1 512
+    exit "$failed"
+fi
 printf 'Guest stress seed %s, %s copy-on-write rounds\n' "$seed" "$rounds"
 run_profile standard 4 4096
 if [ "$mode" != qemu ]; then
