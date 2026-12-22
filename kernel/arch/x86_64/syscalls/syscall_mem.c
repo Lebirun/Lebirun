@@ -5,7 +5,6 @@
 #include <stdint.h>
 #include <stddef.h>
 
-extern void pfa_cow_release(uint64_t phys_addr);
 extern void shm_prune_task(task_t *task);
 
 #define PROT_NONE  0x0

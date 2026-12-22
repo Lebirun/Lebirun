@@ -206,7 +206,7 @@ int task_free_exec_old_pml4_if_unowned(task_t *owner, uint64_t pd) {
     return 1;
 }
 
-void exec_cleanup_enqueue(uint64_t pd, uint64_t count) {
+static void exec_cleanup_enqueue(uint64_t pd, uint64_t count) {
     exec_cleanup_entry_t *entry;
 
     entry = (exec_cleanup_entry_t *)kmalloc(sizeof(exec_cleanup_entry_t));
@@ -256,7 +256,7 @@ void exec_cleanup_drain(void) {
     }
 }
 
-static void task_discard_exec_old(task_t *t) {
+void exec_cleanup_defer(task_t *t) {
     uint64_t pd;
     uint64_t count;
 
@@ -774,7 +774,7 @@ static int task_exec_with_args_common(
     current_task->regs.return_cr3 = new_pd;
     current_task->regs.saved_entry_cr3 = new_pd;
 
-    task_discard_exec_old(current_task);
+    exec_cleanup_defer(current_task);
     if (old_vm != &task_vm_none &&
         __atomic_sub_fetch(&old_vm->refs, 1, __ATOMIC_ACQ_REL) == 0) {
         task_release_file_mappings(old_vm->file_maps, old_vm->file_map_count);

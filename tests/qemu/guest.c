@@ -1577,6 +1577,68 @@ static int test_scheduler_cpu_affinity(void)
     return 0;
 }
 
+static int exchange_wakeups(int fd, unsigned round, int parent)
+{
+    enum { EXCHANGES = 64, MSG_NOSIGNAL = 0x4000 };
+    unsigned char sent;
+    unsigned char received;
+    unsigned char token;
+    unsigned i;
+
+    for (i = 0; i < EXCHANGES; i++) {
+        token = (unsigned char)(TEST_SEED + round + i);
+        sent = parent ? token : (unsigned char)~token;
+        if (parent) CHECK(CALL6(SENDTO, fd, &sent, 1, MSG_NOSIGNAL, 0, 0) == 1);
+        CHECK(CALL6(RECVFROM, fd, &received, 1, 0, 0, 0) == 1);
+        CHECK(received == (unsigned char)(sent ^ 0xff));
+        if (!parent) CHECK(CALL6(SENDTO, fd, &sent, 1, MSG_NOSIGNAL, 0, 0) == 1);
+    }
+    return 0;
+}
+
+static int scheduler_handoff_round(unsigned cpu, unsigned round)
+{
+    int ends[2];
+    int failed;
+    int status;
+    long child;
+    char trailing;
+
+    CHECK(CALL6(SOCKETPAIR, AF_UNIX, SOCK_STREAM, 0, ends, 0, 0) == 0);
+    child = CALL0(FORK);
+    if (child == 0) {
+        failed = CALL1(VFS_CLOSE, ends[0]) != 0 ||
+                 pin_to_cpu(cpu) || exchange_wakeups(ends[1], round, 0);
+        if (!failed) failed = CALL6(RECVFROM, ends[1], &trailing, 1, 0, 0, 0) != 0;
+        CALL1(EXIT, failed);
+        __builtin_trap();
+    }
+    failed = CALL1(VFS_CLOSE, ends[1]) != 0 ||
+             child <= 1 || exchange_wakeups(ends[0], round, 1);
+    if (CALL1(VFS_CLOSE, ends[0]) != 0) failed = 1;
+    CHECK(child > 1 && wait_for_child(child, &status) == child && status == 0);
+    return failed;
+}
+
+static int test_scheduler_wakeups_across_cpus(void)
+{
+    uint64_t original;
+    unsigned round;
+    unsigned cpu;
+    int failed;
+
+    CHECK(CALL3(SCHED_GETAFFINITY, 0, sizeof(original), &original) == sizeof(original));
+    CHECK(original == 1 || original == 15);
+    failed = pin_to_cpu(0);
+    for (round = 0; !failed && round < TEST_STRESS_ROUNDS; round++) {
+        if (round % 16 == 0) report_stress_round(round + 1);
+        cpu = original == 1 ? 0 : 1 + (TEST_SEED % 3 + round) % 3;
+        failed = scheduler_handoff_round(cpu, round);
+    }
+    CHECK(CALL3(SCHED_SETAFFINITY, 0, sizeof(original), &original) == 0);
+    return failed;
+}
+
 static int test_anonymous_page_discard(void)
 {
     volatile unsigned char *region;
@@ -2266,6 +2328,7 @@ __attribute__((noreturn, used)) void guest_main(const long *stack)
     RUN(test_concurrent_file_append);
     RUN(test_clock_and_sleep);
     RUN(test_scheduler_cpu_affinity);
+    RUN(test_scheduler_wakeups_across_cpus);
     RUN(test_fpu_state_across_context_switches);
     RUN(test_timerfd_epoll_readiness);
     RUN(test_signalfd_epoll_oneshot);

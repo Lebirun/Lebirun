@@ -27,9 +27,9 @@ static uint64_t last_alloc_hint = 0;
 static volatile uint64_t pfa_cached_free = 0;
 static uint64_t kernel_reclaimed_pages = 0;
 
-
 #define REFHT_MIN_BITS 6
 #define REFHT_MAX_REF ((1ULL << 24) - 1)
+#define FILE_PAGE_MIN_CAPACITY 16
 
 typedef struct refht_node {
     struct refht_node *next;
@@ -484,13 +484,16 @@ uint64_t pfa_alloc(void) {
     return result;
 }
 
-static uint64_t refht_release(uint64_t phys_addr, int cow, int *free_page);
+static void refht_lock_acquire(uint64_t *eflags_out);
+static void refht_lock_release(uint64_t eflags);
+static int refht_release_locked(uint64_t phys_addr);
 
 void pfa_free(uint64_t phys_addr) {
     uint64_t idx;
     uint64_t eflags;
+    uint64_t ref_flags;
 
-    if (phys_addr % PAGE_SIZE != 0) {
+    if (!phys_addr || phys_addr % PAGE_SIZE != 0) {
         return;
     }
 
@@ -504,15 +507,18 @@ void pfa_free(uint64_t phys_addr) {
         return;
     }
     if (!frame_is_usable(idx) || frame_is_reserved(idx)) return;
-    if (refht_release(phys_addr, 0, NULL) > 0) return;
 
-    pfa_lock_acquire(&eflags);
-    if (test_bit(idx)) {
-        clear_bit(idx);
-        if (idx < last_alloc_hint) last_alloc_hint = idx;
-        __sync_fetch_and_add(&pfa_cached_free, 1);
+    refht_lock_acquire(&ref_flags);
+    if (refht_release_locked(phys_addr)) {
+        pfa_lock_acquire(&eflags);
+        if (test_bit(idx)) {
+            clear_bit(idx);
+            __sync_fetch_and_add(&pfa_cached_free, 1);
+            if (idx < last_alloc_hint) last_alloc_hint = idx;
+        }
+        pfa_lock_release(eflags);
     }
-    pfa_lock_release(eflags);
+    refht_lock_release(ref_flags);
 }
 
 uint64_t KERNEL_INIT pfa_release_multiboot_range(uint64_t phys_start,
@@ -1122,11 +1128,12 @@ static void file_page_resize(int grow) {
     refht_lock_acquire(&flags);
     old_capacity = file_page_capacity;
     capacity = old_capacity;
-    if (grow && (!capacity || file_page_count / 2 >= capacity))
-        capacity = capacity ? capacity * 2 : 16;
+    if (grow && capacity && file_page_count / 2 >= capacity)
+        capacity *= 2;
     else if (!grow && !file_page_count)
         capacity = 0;
-    else if (!grow && capacity > 16 && file_page_count <= capacity / 4)
+    else if (!grow && capacity > FILE_PAGE_MIN_CAPACITY &&
+             file_page_count <= capacity / 4)
         capacity /= 2;
     refht_lock_release(flags);
     if (capacity == old_capacity || (grow && capacity < old_capacity)) return;
@@ -1158,6 +1165,7 @@ static void file_page_resize(int grow) {
 
 static uint64_t pfa_file_page_get(uint64_t inode, uint64_t offset,
                                   uint64_t new_phys, vfs_node_t *node) {
+    file_page_bucket_t *buckets;
     file_page_t *fresh;
     file_page_t **link;
     refht_node_t *ref;
@@ -1165,6 +1173,7 @@ static uint64_t pfa_file_page_get(uint64_t inode, uint64_t offset,
     uint64_t flags;
     uint64_t result;
 
+    buckets = NULL;
     fresh = NULL;
     ref = NULL;
     if (new_phys) {
@@ -1184,6 +1193,16 @@ static uint64_t pfa_file_page_get(uint64_t inode, uint64_t offset,
     }
     result = 0;
     refht_lock_acquire(&flags);
+    if (!file_page_capacity && fresh && ref) {
+        refht_lock_release(flags);
+        buckets = kcalloc(FILE_PAGE_MIN_CAPACITY, sizeof(*buckets));
+        refht_lock_acquire(&flags);
+        if (!file_page_capacity && buckets) {
+            file_page_table = buckets;
+            file_page_capacity = FILE_PAGE_MIN_CAPACITY;
+            buckets = NULL;
+        }
+    }
     if (file_page_capacity) {
         link = file_page_link(inode, offset);
         if (*link) {
@@ -1215,6 +1234,7 @@ static uint64_t pfa_file_page_get(uint64_t inode, uint64_t offset,
         }
     }
     refht_lock_release(flags);
+    if (buckets) kfree(buckets);
     if (new_phys && node) vfs_close(node);
     if (fresh) kfree(fresh);
     if (ref) kfree(ref);
@@ -1403,33 +1423,47 @@ uint64_t pfa_ref_free_nodes(void) {
     return result;
 }
 
-static int refht_add(uint64_t phys_addr, uint64_t initial) {
+int pfa_ref_share(uint64_t phys_addr, const char **failure) {
     uint64_t idx;
     uint64_t eflags;
+    uint64_t bitmap_flags;
     refht_node_t **link;
     refht_node_t *fresh;
-    int result;
+    const char *reason;
 
     idx = phys_addr / PAGE_SIZE;
-    if (idx >= total_pages_managed) return -1;
+    if (!phys_addr || idx >= total_pages_managed) {
+        if (failure) *failure = "frame outside managed memory";
+        return -1;
+    }
     refht_resize(1);
     fresh = refht_alloc_node();
-    result = -1;
     refht_lock_acquire(&eflags);
     link = refht_link(idx);
-    if (link && *link) {
+    if (!link) {
+        reason = "reference table unavailable";
+    } else if (*link) {
+        reason = "reference count saturated";
         if ((*link)->refcount < REFHT_MAX_REF) {
             (*link)->refcount++;
-            result = 0;
+            reason = NULL;
         }
-    } else if (link && fresh) {
-        fresh->page_idx = idx;
-        fresh->refcount = initial;
-        fresh->next = NULL;
-        *link = fresh;
-        refht_active_node_count++;
-        fresh = NULL;
-        result = 0;
+    } else {
+        pfa_lock_acquire(&bitmap_flags);
+        if (!bitmap_test_raw(idx)) {
+            reason = "mapped frame marked free";
+        } else if (!fresh) {
+            reason = "reference node allocation failed";
+        } else {
+            fresh->page_idx = idx;
+            fresh->refcount = 2;
+            fresh->next = NULL;
+            *link = fresh;
+            refht_active_node_count++;
+            fresh = NULL;
+            reason = NULL;
+        }
+        pfa_lock_release(bitmap_flags);
     }
     if (fresh) {
         fresh->next = refht_deferred_free;
@@ -1437,36 +1471,20 @@ static int refht_add(uint64_t phys_addr, uint64_t initial) {
         refht_deferred_free_count++;
     }
     refht_lock_release(eflags);
-    return result;
+    if (failure) *failure = reason;
+    return reason ? -1 : 0;
 }
 
-static uint64_t refht_release(uint64_t phys_addr, int cow, int *free_page) {
-    uint64_t idx;
-    uint64_t eflags;
+static int refht_release_locked(uint64_t phys_addr) {
     refht_node_t **link;
     refht_node_t *n;
     file_page_t **cached;
     file_page_t *page;
-    uint64_t result;
-    int remove;
 
-    if (free_page) *free_page = 0;
-    if (!__atomic_load_n(&refht_active_node_count, __ATOMIC_ACQUIRE)) {
-        if (free_page && cow) *free_page = 1;
-        return 0;
-    }
-    idx = phys_addr / PAGE_SIZE;
-    if (idx >= total_pages_managed) return 0;
-    result = 0;
-    refht_lock_acquire(&eflags);
-    link = refht_link(idx);
-    if (!link || !*link) {
-        refht_lock_release(eflags);
-        if (free_page && cow) *free_page = 1;
-        return 0;
-    }
+    if (!refht_active_node_count) return 1;
+    link = refht_link(phys_addr / PAGE_SIZE);
+    if (!link || !*link) return 1;
     n = *link;
-    remove = 0;
     cached = n->refcount == 2 && file_page_capacity ?
              file_page_phys_link(phys_addr) : NULL;
     if (cached && *cached) {
@@ -1478,42 +1496,17 @@ static uint64_t refht_release(uint64_t phys_addr, int cow, int *free_page) {
         file_page_count--;
         if (page->offset & 1)
             __atomic_sub_fetch(&mapped_file_pages, 1, __ATOMIC_RELAXED);
-        if (free_page) *free_page = 1;
-        remove = 1;
-    } else if (cow) {
-        if (n->refcount > 2) {
-            n->refcount--;
-            result = n->refcount;
-        } else {
-            if (free_page) *free_page = n->refcount == 1;
-            remove = 1;
-        }
-    } else {
-        if (n->refcount > 0) n->refcount--;
-        result = n->refcount;
-        remove = n->refcount == 0;
+    } else if (n->refcount > 1) {
+        n->refcount--;
+        return 0;
     }
-    if (remove) {
-        *link = n->next;
-        if (refht_active_node_count > 0) refht_active_node_count--;
-        n->next = refht_deferred_free;
-        refht_deferred_free = n;
-        refht_deferred_free_count++;
-    }
-    refht_lock_release(eflags);
-    return result;
-}
 
-void pfa_ref_inc(uint64_t phys_addr) {
-    refht_add(phys_addr, 1);
-}
-
-int pfa_ref_share(uint64_t phys_addr) {
-    return refht_add(phys_addr, 2);
-}
-
-uint64_t pfa_ref_dec(uint64_t phys_addr) {
-    return refht_release(phys_addr, 0, NULL);
+    *link = n->next;
+    refht_active_node_count--;
+    n->next = refht_deferred_free;
+    refht_deferred_free = n;
+    refht_deferred_free_count++;
+    return 1;
 }
 
 uint64_t pfa_ref_get(uint64_t phys_addr) {
@@ -1549,15 +1542,6 @@ uint64_t pfa_page_mapping_count(uint64_t phys_addr, int *dirty) {
     return count ? count : 1;
 }
 
-void pfa_cow_release(uint64_t phys_addr) {
-    int free_page;
-
-    if (!phys_addr) return;
-    free_page = 0;
-    refht_release(phys_addr, 1, &free_page);
-    if (free_page) pfa_free(phys_addr);
-}
-
 void pfa_cow_release64(uint64_t phys_addr) {
-    pfa_cow_release((uint64_t)phys_addr);
+    pfa_free(phys_addr);
 }

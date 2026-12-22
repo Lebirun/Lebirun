@@ -14,8 +14,6 @@ extern void temp_map_raw(uint64_t temp_virt, uint64_t phys_addr);
 extern void temp_unmap_raw(uint64_t temp_virt);
 extern uint64_t pfa_alloc(void);
 extern void pfa_free(uint64_t phys_addr);
-extern void pfa_ref_inc(uint64_t phys_addr);
-extern uint64_t pfa_ref_dec(uint64_t phys_addr);
 extern uint64_t pfa_ref_get(uint64_t phys_addr);
 extern void pfa_cow_release64(uint64_t phys_addr);
 
@@ -178,8 +176,11 @@ static void vmm_free_pml4_entries(uint64_t pml4_phys, uint64_t pml4_entries, int
                     leaf = (uint64_t *)temporary;
                     for (l = 0; l < 512; l++) {
                         pte = leaf[l];
-                        if ((pte & 1) && !(pte & VMM_PTE_NOFREE))
+                        if ((pte & VMM_PTE_PRESENT) &&
+                            !(pte & VMM_PTE_NOFREE)) {
+                            leaf[l] = 0;
                             pfa_cow_release64(pte & VMM_PHYS_MASK);
+                        }
                     }
                     temp_unmap_raw(temporary);
                     if (saved_flags & (1ULL << 9))
@@ -234,6 +235,7 @@ static uint64_t vmm_clone_pml4_impl(uint64_t src_pml4_phys, uint64_t *out_user_p
     uint64_t undo;
     uint64_t saved_flags;
     const char *failure;
+    const char *share_failure;
     int shared_ref_failed;
     int error;
 
@@ -308,6 +310,7 @@ static uint64_t vmm_clone_pml4_impl(uint64_t src_pml4_phys, uint64_t *out_user_p
                 vmm_table_copy_from(src_pt_phys, src_pt_copy);
                 memset(new_pt_copy, 0, PAGE_SIZE);
                 shared_ref_failed = 0;
+                share_failure = NULL;
 
                 for (l = 0; l < 512; l++) {
                     src_pte = src_pt_copy[l];
@@ -330,7 +333,7 @@ static uint64_t vmm_clone_pml4_impl(uint64_t src_pml4_phys, uint64_t *out_user_p
                             shared_cap = new_cap;
                         }
                         failure = "shared page reference";
-                        if (pfa_ref_share(src_page_phys) != 0) {
+                        if (pfa_ref_share(src_page_phys, &share_failure) != 0) {
                             shared_ref_failed = 1;
                             break;
                         }
@@ -352,8 +355,14 @@ static uint64_t vmm_clone_pml4_impl(uint64_t src_pml4_phys, uint64_t *out_user_p
                     vmm_table_copy_to(src_pt_phys, src_pt_copy);
                 spin_unlock(&vmm_user_lock);
                 if (saved_flags & (1ULL << 9)) __asm__ volatile ("sti" ::: "memory");
-                if (shared_ref_failed)
+                if (shared_ref_failed) {
+                    if (share_failure)
+                        printf("vmm_clone_pml4: %s parent=0x%lX vaddr=0x%lX pte=0x%lX\n",
+                               share_failure, src_pml4_phys,
+                               (i << 39) | (j << 30) | (k << 21) | (l << 12),
+                               src_pte);
                     goto cleanup_fail;
+                }
                 vmm_table_copy_to(new_pt_phys, new_pt_copy);
             }
         }
@@ -452,7 +461,6 @@ int cow_handle_fault(uint64_t fault_addr, uint64_t pml4_phys) {
         if (ref <= 1) {
             vmm_table_write(pt_phys, pt_idx, old_page_phys |
                             ((pte_flags | 0x2) & ~VMM_PTE_COW));
-            if (ref > 0) pfa_ref_dec(old_page_phys);
             spin_unlock(&vmm_user_lock);
             if (saved_flags & (1 << 9)) __asm__ volatile ("sti" ::: "memory");
             if (new_page_phys) pfa_free(new_page_phys);

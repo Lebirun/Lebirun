@@ -7,12 +7,14 @@ usage() {
         '  coverage               Run the host tests and report GCC coverage.' \
         '  guest-coverage kernel  Trace kernel function entries in QEMU using an unstripped kernel (TCG).' \
         '  qemu [path-to-kernel]   Run integration tests in QEMU using an existing Multiboot2 kernel.' \
+        '  smp [path-to-kernel]    Repeat the 4-CPU low-memory and installed-root profiles.' \
         '  bench [path-to-kernel]  Benchmark kernel operations in QEMU and save a TSV report.' \
         '  all [path-to-kernel]    Run host coverage and all four QEMU integration profiles.' \
         '                         Default kernel is sysroot/boot/lebirun.kernel.' \
         '                         Full logs are saved in the directory printed at startup.' \
         '                         HOST_JOBS controls parallel host tests (default 4).' \
-        '                         QEMU_SEED and QEMU_STRESS_ROUNDS control guest stress.' \
+        '                         QEMU_STRESS_ROUNDS controls guest stress rounds.' \
+        '                         smp uses seeds 1 through 3 with 48 rounds per seed by default.' \
         '  help                   Show this help.'
 }
 
@@ -22,12 +24,13 @@ case "${1-help}" in
     coverage|--coverage) mode=coverage ;;
     guest-coverage) mode=guest-coverage ;;
     qemu|--qemu) mode=qemu ;;
+    smp) mode=smp ;;
     bench|benchmark) mode=bench ;;
     all) mode=all ;;
     *) usage >&2; exit 2 ;;
 esac
 if [ "$#" -gt 2 ] || { [ "$#" -eq 2 ] && [ "$mode" != qemu ] &&
-    [ "$mode" != all ] && [ "$mode" != guest-coverage ] && [ "$mode" != bench ]; } ||
+    [ "$mode" != all ] && [ "$mode" != guest-coverage ] && [ "$mode" != bench ] && [ "$mode" != smp ]; } ||
     { [ "$mode" = guest-coverage ] && [ -z "${2:-}" ]; }; then
     usage >&2
     exit 2
@@ -37,15 +40,11 @@ if [ "$mode" = help ]; then
     exit 0
 fi
 
-if [ "$mode" = qemu ] || [ "$mode" = all ] || [ "$mode" = guest-coverage ] || [ "$mode" = bench ]; then
-    kernel=${2:-}
-    if [ -n "$kernel" ]; then
-        case "$kernel" in
-            /*) ;;
-            *) kernel=$PWD/$kernel ;;
-        esac
-    fi
-fi
+kernel=${2:-}
+case "$kernel" in
+    ''|/*) ;;
+    *) kernel=$PWD/$kernel ;;
+esac
 CDPATH= cd -P -- "$(dirname -- "$0")"
 test_dir=$(mktemp -d -- "${TMPDIR:-/tmp}/lebirun-tests.XXXXXX")
 trap 'rm -rf -- "$test_dir"' EXIT
@@ -68,6 +67,26 @@ run_host() {
         printf 'Host tests failed. Full output in %s\n' "$host_log" >&2
     fi
     return "$host_status"
+}
+
+run_guest() {
+    TEST_LOG_DIR=$2 \
+        sh tests/qemu/run.sh "${kernel:-$PWD/sysroot/boot/lebirun.kernel}" "$1" "$mode" "$3" &
+    qemu_runner=$!
+    wait "$qemu_runner" || failed=1
+    qemu_runner=
+}
+
+run_smp() {
+    export QEMU_STRESS_ROUNDS=${QEMU_STRESS_ROUNDS:-48}
+    for seed in 1 2 3; do
+        logs=$TEST_LOG_DIR/smp-seed-$seed
+        work=$test_dir/smp-seed-$seed
+        mkdir "$logs" "$work"
+        printf 'SMP run %s/3 with seed %s\n' "$seed" "$seed"
+        run_guest "$work" "$logs" "$seed"
+        rm -rf -- "$work"
+    done
 }
 
 stop() {
@@ -95,10 +114,8 @@ case "$mode" in
         ;;
     host|coverage) run_host "$mode" ;;
 esac
-if [ "$mode" = qemu ] || [ "$mode" = all ] || [ "$mode" = guest-coverage ] || [ "$mode" = bench ]; then
-    sh tests/qemu/run.sh "${kernel:-$PWD/sysroot/boot/lebirun.kernel}" "$test_dir" "$mode" &
-    qemu_runner=$!
-    wait "$qemu_runner" || failed=1
-    qemu_runner=
-fi
+case "$mode" in
+    smp) run_smp ;;
+    qemu|all|guest-coverage|bench) run_guest "$test_dir" "$TEST_LOG_DIR" 1 ;;
+esac
 exit "$failed"

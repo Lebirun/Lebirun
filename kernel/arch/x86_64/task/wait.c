@@ -1,4 +1,5 @@
 #include "task_priv.h"
+#include <lebirun/panic.h>
 
 static task_t* sleep_queue_head = NULL;
 static uint64_t sleep_queue_deadline_ns = UINT64_MAX;
@@ -132,6 +133,11 @@ static task_t* waitq_pop_locked(wait_queue_t* q) {
     if (!q || !q->head) return NULL;
     t = q->head;
     while (t) {
+        if (!task_ptr_valid(t)) {
+            kernel_panic_custom("WAIT QUEUE CORRUPTION",
+                                "queue=%p head=%p caller=%p", q, t,
+                                __builtin_return_address(0));
+        }
         if (t->state != TASK_DEAD) break;
         q->head = t->wait_next;
         t->wait_next = NULL;

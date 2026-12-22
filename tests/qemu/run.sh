@@ -4,6 +4,7 @@ set -eu
 kernel=$1
 work=$2
 mode=${3:-qemu}
+seed=${4:-1}
 guest_cc=${GUESTCC:-cc}
 qemu=${QEMU:-qemu-system-x86_64}
 
@@ -45,13 +46,12 @@ case "$qemu" in
 esac
 repo=$PWD
 
-seed=${QEMU_SEED:-1}
 rounds=${QEMU_STRESS_ROUNDS:-12}
 if [ "$mode" != bench ] && ! awk -v seed="$seed" -v rounds="$rounds" 'BEGIN {
     exit !(seed ~ /^[1-9][0-9]*$/ && seed <= 4294967295 &&
            rounds ~ /^[1-9][0-9]*$/ && rounds <= 134217727)
 }'; then
-    printf 'QEMU_SEED must be a nonzero uint32 and QEMU_STRESS_ROUNDS a positive integer below 134217728.\n' >&2
+    printf 'The guest seed must be a nonzero uint32 and QEMU_STRESS_ROUNDS a positive integer below 134217728.\n' >&2
     exit 2
 fi
 
@@ -126,7 +126,7 @@ menuentry "Lebirun kernel tests" {
 GRUB
 grub-mkrescue -d "${GRUB_DIRECTORY:-/usr/lib/grub/i386-pc}" -o "$work/test.iso" "$work/iso"
 
-if [ "$mode" = all ] || [ "$mode" = guest-coverage ]; then
+if [ "$mode" = all ] || [ "$mode" = guest-coverage ] || [ "$mode" = smp ]; then
     cp -R -- "$work/root" "$work/installed-tree"
     printf 'installed root\n' > "$work/installed-tree/installed-fixture"
     make_ext4_disk "$work/installed-tree" "$work/installed.img"
@@ -186,9 +186,13 @@ if [ "$mode" = bench ]; then
     exit "$failed"
 fi
 printf 'Guest stress seed %s, %s copy-on-write rounds\n' "$seed" "$rounds"
-run_profile standard 4 4096
+if [ "$mode" != smp ]; then
+    run_profile standard 4 4096
+fi
 if [ "$mode" != qemu ]; then
-    run_profile single-cpu 1 512
+    if [ "$mode" != smp ]; then
+        run_profile single-cpu 1 512
+    fi
     run_profile low-memory 4 256
     run_profile installed-root 4 512
 fi

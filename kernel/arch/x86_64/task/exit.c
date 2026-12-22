@@ -425,60 +425,7 @@ void exec_drain_request(void) {
                       __ATOMIC_RELEASE);
 }
 
-static void task_reclaim_stale_exec_now(void) {
-    task_t *t;
-    task_t *owner;
-    task_t *scan;
-    uint64_t pd;
-    int found;
-    int freed;
-
-    do {
-        owner = NULL;
-        pd = 0;
-        found = 0;
-
-        lock_scheduler();
-        t = all_tasks_head;
-        while (t && task_ptr_valid(t)) {
-            if (t->is_user && !t->resources_released && !t->exec_completed &&
-                t->exec_old_pml4 && t->pml4_phys != t->exec_old_pml4 &&
-                !task_is_current_on_any_cpu(t)) {
-                owner = t;
-                pd = t->exec_old_pml4;
-                found = 1;
-                break;
-            }
-            t = t->all_next;
-        }
-        unlock_scheduler();
-
-        if (found) {
-            freed = task_free_exec_old_pml4_if_unowned(owner, pd);
-            if (freed) {
-                lock_scheduler();
-                scan = all_tasks_head;
-                while (scan) {
-                    if (!task_ptr_valid(scan)) break;
-                    if (scan == owner) {
-                        if (scan->exec_old_pml4 == pd) {
-                            scan->exec_old_pml4 = 0;
-                            scan->exec_old_pages_count = 0;
-                        }
-                        break;
-                    }
-                    scan = scan->all_next;
-                }
-                unlock_scheduler();
-            } else {
-                found = 0;
-            }
-        }
-    } while (found);
-}
-
 static void task_reclaim_exited(int reclaim_heap) {
-    task_reclaim_stale_exec_now();
     exec_cleanup_drain();
     reap_dead_tasks();
     pfa_ref_gc();

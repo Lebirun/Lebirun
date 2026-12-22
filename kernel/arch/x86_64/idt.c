@@ -675,11 +675,7 @@ registers_t* interrupt_handler(registers_t* regs, uint64_t fault_addr)
                 regs->entry_cr3 = new_cr3;
                 regs->return_cr3 = new_cr3;
                 
-                exec_cleanup_enqueue(current_task->exec_old_pml4,
-                                     current_task->exec_old_pages_count);
-                
-                current_task->exec_old_pages_count = 0;
-                current_task->exec_old_pml4 = 0;
+                exec_cleanup_defer(current_task);
                 current_task->exec_completed = 0;
                 exec_cleanup_drain();
             }

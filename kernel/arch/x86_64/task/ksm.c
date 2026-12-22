@@ -44,7 +44,7 @@ static int ksm_merge(ksm_item_t *target, ksm_item_t *source) {
             return 0;
         target->flags = flags;
     }
-    if (pfa_ref_share(target->phys)) return 0;
+    if (pfa_ref_share(target->phys, NULL)) return 0;
     flags = (source->flags & ~VMM_PTE_WRITE) | VMM_PTE_COW;
     if (vmm_map_page_in_pml4(source->task->pml4_phys, source->address,
                              target->phys, flags) != 0 ||
