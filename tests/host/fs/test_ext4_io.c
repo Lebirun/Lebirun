@@ -365,6 +365,64 @@ static void test_inline_symlink_partial_read(void)
     teardown(&fs);
 }
 
+static void check_journal_replay(int committed)
+{
+    enum {
+        JOURNAL_INO = 8, JOURNAL_BLOCK = 20, HOME_BLOCK = 30,
+        JOURNAL_BLOCKS = 4, FIRST_SEQUENCE = 17
+    };
+    const uint8_t superblock[] = {
+        0xc0, 0x3b, 0x39, 0x98, 0, 0, 0, 4,
+        0, 0, 0, 0, 0, 0, BLOCK_BYTES >> 8, 0,
+        0, 0, 0, JOURNAL_BLOCKS, 0, 0, 0, 1,
+        0, 0, 0, FIRST_SEQUENCE, 0, 0, 0, 1
+    };
+    const uint8_t descriptor[] = {
+        0xc0, 0x3b, 0x39, 0x98, 0, 0, 0, 1, 0, 0, 0, FIRST_SEQUENCE,
+        0, 0, 0, HOME_BLOCK, 0, 0, 0, 10
+    };
+    const uint8_t commit[] = {
+        0xc0, 0x3b, 0x39, 0x98, 0, 0, 0, 2, 0, 0, 0, FIRST_SEQUENCE
+    };
+    const ext4_inode_t journal = {
+        .i_mode = EXT4_S_IFREG | 0600, .i_size_lo = JOURNAL_BLOCKS * BLOCK_BYTES,
+        .i_links_count = 1, .i_blocks_lo = JOURNAL_BLOCKS * BLOCK_BYTES / BLKDEV_SECTOR_SIZE,
+        .i_block = {JOURNAL_BLOCK, JOURNAL_BLOCK + 1, JOURNAL_BLOCK + 2, JOURNAL_BLOCK + 3}
+    };
+    uint8_t *journal_super = disk_bytes + JOURNAL_BLOCK * BLOCK_BYTES;
+    uint8_t *home = disk_bytes + HOME_BLOCK * BLOCK_BYTES;
+    ext4_fs_t fs;
+    size_t i;
+
+    setup(&fs);
+    fs.sb.s_journal_inum = JOURNAL_INO;
+    fs.sb.s_feature_incompat |= EXT4_FEATURE_INCOMPAT_RECOVER;
+    memcpy(disk_bytes + INODE_TABLE * BLOCK_BYTES + (JOURNAL_INO - 1) * INODE_BYTES,
+           &journal, sizeof(journal));
+    memcpy(journal_super, superblock, sizeof(superblock));
+    memcpy(journal_super + BLOCK_BYTES, descriptor, sizeof(descriptor));
+    memset(journal_super + 2 * BLOCK_BYTES, 0x5a, BLOCK_BYTES);
+    if (committed) memcpy(journal_super + 3 * BLOCK_BYTES, commit, sizeof(commit));
+    memset(home, 0x19, BLOCK_BYTES);
+
+    assert(ext4_journal_replay(&fs) == 0);
+    assert(!(fs.sb.s_feature_incompat & EXT4_FEATURE_INCOMPAT_RECOVER) && fs.super_dirty);
+    assert(ext4_sync_blocks(&fs) == 0);
+    for (i = 0; i < BLOCK_BYTES; i++) assert(home[i] == (committed ? 0x5a : 0x19));
+    assert(journal_super[31] == 0 && journal_super[27] == FIRST_SEQUENCE + committed);
+    teardown(&fs);
+}
+
+static void test_journal_replays_committed_transaction(void)
+{
+    check_journal_replay(1);
+}
+
+static void test_journal_ignores_uncommitted_transaction(void)
+{
+    check_journal_replay(0);
+}
+
 int main(void)
 {
     RUN(test_block_cache_retries_failed_reads_and_keeps_pins);
@@ -375,5 +433,7 @@ int main(void)
     RUN(test_directory_links_rename_and_last_unlink);
     RUN(test_directory_grows_past_first_block);
     RUN(test_inline_symlink_partial_read);
+    RUN(test_journal_replays_committed_transaction);
+    RUN(test_journal_ignores_uncommitted_transaction);
     return 0;
 }

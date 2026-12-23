@@ -1469,6 +1469,7 @@ static int test_fpu_state_across_context_switches(void)
 static int test_mapping_resize_and_protection(void)
 {
     volatile unsigned char *page;
+    volatile unsigned char stack_value;
     long address;
     long child;
     int status;
@@ -1494,6 +1495,18 @@ static int test_mapping_resize_and_protection(void)
     CHECK(wait_for_child(child, &status) == child && (status & 0x7f) == 11);
     CHECK(page[PAGE_BYTES] == 18);
     CHECK(CALL2(MUNMAP, page, 2 * PAGE_BYTES) == 0);
+
+    stack_value = 61;
+    child = CALL0(FORK);
+    if (child == 0) {
+        if (stack_value != 61) CALL1(EXIT, 1);
+        stack_value = 73;
+        CALL1(EXIT, stack_value == 73 ? 0 : 1);
+        __builtin_trap();
+    }
+    CHECK(child > 1);
+    CHECK(wait_for_child(child, &status) == child && status == 0);
+    CHECK(stack_value == 61);
     return 0;
 }
 
@@ -2124,9 +2137,13 @@ static int test_ipv4_udp_loopback(void)
 
 static int test_ipv4_tcp_request_reply(void)
 {
+    enum { POLLOUT = 4, SOL_SOCKET = 1, SO_ERROR = 4, CONNECT_IN_PROGRESS = -115 };
     struct ipv4_socket_address local = {AF_INET, 0, {127, 0, 0, 1}, {0}};
     struct poll_fd ready;
     uint32_t length = sizeof(local);
+    uint32_t error_length = sizeof(int);
+    int socket_error;
+    long connected;
     long listener;
     long client;
     long server;
@@ -2137,13 +2154,23 @@ static int test_ipv4_tcp_request_reply(void)
     CHECK(CALL3(BIND, listener, &local, sizeof(local)) == 0);
     CHECK(CALL2(LISTEN, listener, 2) == 0);
     CHECK(CALL3(GETSOCKNAME, listener, &local, &length) == 0 && local.port != 0);
-    client = CALL3(SOCKET, AF_INET, SOCK_STREAM, 0);
-    CHECK(client >= 0 && CALL3(CONNECT, client, &local, length) == 0);
+    client = CALL3(SOCKET, AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    CHECK(client >= 0);
+    SAY("LEBIRUN-TEST STEP TCP loopback: start connection\n");
+    connected = CALL3(CONNECT, client, &local, length);
+    CHECK(connected == 0 || connected == CONNECT_IN_PROGRESS);
+    SAY("LEBIRUN-TEST STEP TCP loopback: wait for connection\n");
+    ready.fd = (int)client;
+    ready.events = POLLOUT;
+    CHECK(CALL3(POLL, &ready, 1, 2000) == 1 && (ready.returned & POLLOUT));
+    CHECK(CALL6(GETSOCKOPT, client, SOL_SOCKET, SO_ERROR, &socket_error, &error_length, 0) == 0);
+    CHECK(socket_error == 0);
     ready.fd = (int)listener;
     ready.events = POLLIN;
     CHECK(CALL3(POLL, &ready, 1, 2000) == 1 && (ready.returned & POLLIN));
-    server = CALL3(ACCEPT, listener, 0, 0);
+    server = CALL6(ACCEPT4, listener, 0, 0, SOCK_NONBLOCK, 0, 0);
     CHECK(server >= 0);
+    SAY("LEBIRUN-TEST STEP TCP loopback: exchange data\n");
     CHECK(CALL6(SENDTO, client, "q", 1, 0, 0, 0) == 1);
     ready.fd = (int)server;
     CHECK(CALL3(POLL, &ready, 1, 2000) == 1 && (ready.returned & POLLIN));
@@ -2152,6 +2179,7 @@ static int test_ipv4_tcp_request_reply(void)
     ready.fd = (int)client;
     CHECK(CALL3(POLL, &ready, 1, 2000) == 1 && (ready.returned & POLLIN));
     CHECK(CALL6(RECVFROM, client, &byte, 1, 0, 0, 0) == 1 && byte == 'r');
+    SAY("LEBIRUN-TEST STEP TCP loopback: close sockets\n");
     CHECK(CALL1(VFS_CLOSE, client) == 0);
     CHECK(CALL1(VFS_CLOSE, server) == 0 && CALL1(VFS_CLOSE, listener) == 0);
     return 0;
@@ -2260,6 +2288,671 @@ static int test_eventfd_semaphore_backpressure(void)
     return 0;
 }
 
+static int test_select_pipe_readiness_across_words(void)
+{
+    enum { HIGH_FD = 70, WORD_BITS = 64 };
+    const unsigned long high_bit = 1UL << (HIGH_FD % WORD_BITS);
+    struct {
+        long seconds;
+        long microseconds;
+    } timeout = {0, 0};
+    unsigned long reads[2] = {0, high_bit};
+    unsigned long writes[2] = {0, 0};
+    int pipefd[2];
+    char byte;
+
+    CHECK(CALL1(PIPE, pipefd) == 0);
+    CHECK(pipefd[1] >= 0 && pipefd[1] < WORD_BITS);
+    CHECK(CALL2(DUP2, pipefd[0], HIGH_FD) == HIGH_FD);
+    CHECK(CALL1(VFS_CLOSE, pipefd[0]) == 0);
+    writes[0] = 1UL << pipefd[1];
+    CHECK(CALL6(SELECT, HIGH_FD + 1, reads, writes, 0, &timeout, 0) == 1);
+    CHECK(reads[0] == 0 && reads[1] == 0 && writes[0] == (1UL << pipefd[1]) && writes[1] == 0);
+
+    CHECK(CALL3(WRITE, pipefd[1], "s", 1) == 1);
+    reads[1] = high_bit;
+    CHECK(CALL6(SELECT, HIGH_FD + 1, reads, writes, 0, &timeout, 0) == 2);
+    CHECK(reads[0] == 0 && reads[1] == high_bit && writes[0] == (1UL << pipefd[1]));
+    CHECK(CALL3(READ, HIGH_FD, &byte, 1) == 1 && byte == 's');
+
+    CHECK(CALL1(VFS_CLOSE, pipefd[1]) == 0);
+    CHECK(CALL6(SELECT, HIGH_FD + 1, reads, 0, 0, &timeout, 0) == 1);
+    CHECK(reads[0] == 0 && reads[1] == high_bit);
+    CHECK(CALL3(READ, HIGH_FD, &byte, 1) == 0);
+    CHECK(CALL1(VFS_CLOSE, HIGH_FD) == 0);
+    CHECK(CALL6(SELECT, HIGH_FD + 1, reads, 0, 0, &timeout, 0) == -9);
+    return 0;
+}
+
+static int test_pselect_restores_signal_mask(void)
+{
+    enum { SIG_BLOCK = 0, SIG_SETMASK = 2 };
+    struct {
+        long seconds;
+        long nanoseconds;
+    } timeout = {0, 0};
+    uint64_t blocked = 1ULL << (10 - 1);
+    uint64_t temporary = 1ULL << (12 - 1);
+    uint64_t original;
+    uint64_t after;
+    struct {
+        const uint64_t *mask;
+        size_t size;
+    } request = {&temporary, sizeof(temporary)};
+    long result;
+
+    CHECK(CALL6(RT_SIGPROCMASK, SIG_BLOCK, &blocked, &original, sizeof(blocked), 0, 0) == 0);
+    result = CALL6(PSELECT6, 0, 0, 0, 0, &timeout, &request);
+    CHECK(CALL6(RT_SIGPROCMASK, SIG_SETMASK, &original, &after, sizeof(original), 0, 0) == 0);
+    CHECK(result == 0 && after == (original | blocked));
+    return 0;
+}
+
+static int test_regex_capture_and_pathname_pattern(void)
+{
+    enum { REG_EXTENDED = 1, REG_NOMATCH = 1, FNM_PATHNAME = 1 };
+    struct {
+        size_t groups;
+        uintptr_t handle;
+        uintptr_t reserved[4];
+        size_t groups_copy;
+        char tail;
+    } regex = {0};
+    struct {
+        long start;
+        long end;
+    } matches[3];
+
+    CHECK(CALL3(REGCOMP, &regex, "^([a-z]+)-([0-9]+)$", REG_EXTENDED) == 0);
+    CHECK(regex.groups == 2 && regex.handle != 0);
+    CHECK(CALL6(REGEXEC, &regex, "leb-42", 3, matches, 0, 0) == 0);
+    CHECK(matches[0].start == 0 && matches[0].end == 6);
+    CHECK(matches[1].start == 0 && matches[1].end == 3);
+    CHECK(matches[2].start == 4 && matches[2].end == 6);
+    CHECK(CALL6(REGEXEC, &regex, "leb-x", 3, matches, 0, 0) == REG_NOMATCH);
+    CHECK(CALL1(REGFREE, &regex) == 0 && regex.handle == 0);
+    CHECK(CALL3(FNMATCH, "dir/*.txt", "dir/file.txt", FNM_PATHNAME) == 0);
+    CHECK(CALL3(FNMATCH, "dir/*.txt", "dir/sub/file.txt", FNM_PATHNAME) == 1);
+    return 0;
+}
+
+static int test_pthread_mutex_lifetime(void)
+{
+    int first;
+    int second;
+
+    CHECK(CALL0(PTHREAD_SELF) == CALL0(GETPID));
+    CHECK(CALL2(PTHREAD_MUTEX_INIT, &first, 0) == 0);
+    CHECK(CALL2(PTHREAD_MUTEX_INIT, &second, 0) == 0 && first != second);
+    CHECK(CALL1(PTHREAD_MUTEX_LOCK, &first) == 0);
+    CHECK(CALL1(PTHREAD_MUTEX_TRYLOCK, &first) == 0);
+    CHECK(CALL1(PTHREAD_MUTEX_DESTROY, &second) == 0);
+    CHECK(CALL1(PTHREAD_MUTEX_DESTROY, &first) == -16);
+    CHECK(CALL1(PTHREAD_MUTEX_UNLOCK, &first) == 0);
+    CHECK(CALL1(PTHREAD_MUTEX_DESTROY, &first) == -16);
+    CHECK(CALL1(PTHREAD_MUTEX_UNLOCK, &first) == 0);
+    CHECK(CALL1(PTHREAD_MUTEX_UNLOCK, &first) == -1);
+    CHECK(CALL1(PTHREAD_MUTEX_DESTROY, &first) == 0);
+    CHECK(CALL1(PTHREAD_MUTEX_TRYLOCK, &first) == -22);
+    return 0;
+}
+
+static int test_console_and_framebuffer_queries(void)
+{
+    uint32_t basic[8];
+    uint32_t detailed[4];
+    uint32_t caps[16];
+    long console;
+
+    console = CALL0(CONSOLE_GETCUR);
+    CHECK(console >= 0);
+    CHECK(CALL1(CONSOLE_SWITCH, -1) == -22);
+    CHECK(CALL0(CONSOLE_GETCUR) == console);
+    CHECK(CALL2(FB_GET_CAPS, caps, 15) == -22);
+    CHECK(CALL2(FB_GET_CAPS, caps, 16) == 0);
+    CHECK(CALL1(FB_GETINFO, basic) == 0);
+    CHECK(CALL1(FB_GET_DETAILED_INFO, detailed) == 0);
+    CHECK(basic[0] == detailed[0] && detailed[0] == caps[0]);
+    CHECK(basic[1] == detailed[1] && detailed[1] == caps[1]);
+    CHECK(basic[2] == detailed[2] && detailed[2] == caps[2]);
+    CHECK(basic[7] == caps[4] && basic[4] == caps[5]);
+    CHECK(caps[6] > 0 && caps[7] > 0 && detailed[3] == caps[13]);
+    return 0;
+}
+
+struct guest_timespec {
+    long seconds;
+    long nanoseconds;
+};
+
+struct guest_iovec {
+    void *base;
+    size_t length;
+};
+
+struct guest_statx_time {
+    int64_t seconds;
+    uint32_t nanoseconds;
+    uint32_t reserved;
+};
+
+struct guest_statx {
+    uint32_t mask;
+    uint32_t block_size;
+    uint64_t attributes;
+    uint32_t links;
+    uint32_t uid;
+    uint32_t gid;
+    uint16_t mode;
+    uint16_t reserved;
+    uint64_t inode;
+    uint64_t size;
+    uint64_t blocks;
+    uint64_t attributes_mask;
+    struct guest_statx_time access;
+    struct guest_statx_time birth;
+    struct guest_statx_time change;
+    struct guest_statx_time modification;
+    uint64_t remaining[16];
+};
+
+_Static_assert(sizeof(struct guest_statx) == 256, "statx ABI size");
+
+static int test_uname_identity(void)
+{
+    struct {
+        char sysname[65], hostname[65], release[65], version[65], machine[65];
+    } name = {0};
+
+    CHECK(CALL1(UNAME, &name) == 0);
+    CHECK(string_equal(name.sysname, "Lebirun") && string_equal(name.machine, "x86_64"));
+    CHECK(name.hostname[0] && name.release[0] && name.version[0]);
+    return 0;
+}
+
+static int test_clock_resolution_and_elapsed_deadline(void)
+{
+    enum { ABSOLUTE = 1 };
+    struct guest_timespec resolution;
+    struct guest_timespec now;
+
+    CHECK(CALL2(CLOCK_GETRES, TIMEKEEPING_CLOCK_MONOTONIC, &resolution) == 0);
+    CHECK(resolution.seconds == 0 && resolution.nanoseconds > 0 && resolution.nanoseconds < 1000000000L);
+    CHECK(CALL2(CLOCK_GETRES, -1, &resolution) == -22);
+    CHECK(CALL2(CLOCK_GETTIME, TIMEKEEPING_CLOCK_MONOTONIC, &now) == 0);
+    CHECK(CALL6(CLOCK_NANOSLEEP, TIMEKEEPING_CLOCK_MONOTONIC, ABSOLUTE, &now, 0, 0, 0) == 0);
+    return 0;
+}
+
+static int test_environment_overwrite_and_unset(void)
+{
+    const char name[] = "LEBIRUN_GUEST_TEST_ENV";
+    char value[8];
+
+    CHECK(CALL3(SETENV, name, "first", 1) == 0);
+    CHECK(CALL3(SETENV, name, "second", 0) == 0);
+    CHECK(CALL3(GETENV, name, 0, 0) == sizeof("first"));
+    CHECK(CALL3(GETENV, name, value, 2) == -34);
+    CHECK(CALL3(GETENV, name, value, sizeof(value)) == 5 && string_equal(value, "first"));
+    CHECK(CALL3(SETENV, name, "second", 1) == 0);
+    CHECK(CALL3(GETENV, name, value, sizeof(value)) == 6 && string_equal(value, "second"));
+    CHECK(CALL1(UNSETENV, name) == 0);
+    CHECK(CALL3(GETENV, name, value, sizeof(value)) == -2);
+    return 0;
+}
+
+static int test_proc_statfs_matches_descriptor(void)
+{
+    struct {
+        uint64_t type, block_size, blocks, free_blocks, available_blocks;
+        uint64_t files, free_files, fsid, max_name, fragment_size, flags, spare[4];
+    } by_path, by_fd;
+    long fd;
+
+    fd = CALL3(VFS_OPEN, "/proc", VFS_O_RDONLY | VFS_O_DIRECTORY, 0);
+    CHECK(fd >= 0);
+    CHECK(CALL3(STATFS, "/proc", sizeof(by_path), &by_path) == 0);
+    CHECK(CALL3(FSTATFS, fd, sizeof(by_fd), &by_fd) == 0);
+    CHECK(by_path.type == 0x9fa0 && by_path.type == by_fd.type);
+    CHECK(by_path.block_size == PAGE_BYTES && by_path.block_size == by_fd.block_size);
+    CHECK(by_path.blocks > 0 && by_path.blocks == by_fd.blocks);
+    CHECK(CALL1(VFS_CLOSE, fd) == 0);
+    return 0;
+}
+
+static int test_statx_reports_link_count_and_size(void)
+{
+    const char source[] = "/tmp/statx-source";
+    const char alias[] = "/tmp/statx-alias";
+    struct guest_statx a;
+    struct guest_statx b;
+    long fd;
+
+    fd = CALL3(VFS_OPEN, source, VFS_O_CREAT | VFS_O_EXCL | VFS_O_WRONLY, 0600);
+    CHECK(fd >= 0);
+    CHECK(CALL3(WRITE, fd, "stat", 4) == 4 && CALL1(VFS_CLOSE, fd) == 0);
+    CHECK(CALL2(LINK, source, alias) == 0);
+    CHECK(CALL6(STATX, -100, source, 0, 0x7ff, &a, 0) == 0);
+    CHECK(CALL6(STATX, -100, alias, 0, 0x7ff, &b, 0) == 0);
+    CHECK((a.mask & 0x304) == 0x304 && a.inode == b.inode && a.inode != 0);
+    CHECK(a.links == 2 && b.links == 2 && a.size == 4 && b.size == 4);
+    CHECK(CALL1(VFS_UNLINK, source) == 0);
+    CHECK(CALL6(STATX, -100, alias, 0, 0x7ff, &b, 0) == 0 && b.links == 1);
+    CHECK(CALL1(VFS_UNLINK, alias) == 0);
+    return 0;
+}
+
+static int test_utimensat_preserves_omitted_timestamp(void)
+{
+    const char path[] = "/tmp/test-timestamps";
+    const struct guest_timespec times[2] = {{12345, 0}, {23456, 0}};
+    const struct guest_timespec update[2] = {{0, 1073741822L}, {34567, 0}};
+    struct guest_statx info;
+    long fd;
+
+    fd = CALL3(VFS_OPEN, path, VFS_O_CREAT | VFS_O_EXCL | VFS_O_RDWR, 0600);
+    CHECK(fd >= 0);
+    CHECK(CALL6(UTIMENSAT, -100, path, times, 0, 0, 0) == 0);
+    CHECK(CALL6(UTIMENSAT, fd, "", update, 0x1000, 0, 0) == 0);
+    CHECK(CALL6(STATX, -100, path, 0, 0x7ff, &info, 0) == 0);
+    CHECK(info.access.seconds == 12345 && info.modification.seconds == 34567);
+    CHECK(CALL1(VFS_CLOSE, fd) == 0 && CALL1(VFS_UNLINK, path) == 0);
+    return 0;
+}
+
+static int test_pipe_vectored_io(void)
+{
+    char input_a[] = "ab";
+    char input_b[] = "cde";
+    char first[3];
+    char last[4] = {0, 0, 0, '!'};
+    struct guest_iovec input[3] = {{input_a, 2}, {0, 0}, {input_b, 3}};
+    struct guest_iovec output[2] = {{first, sizeof(first)}, {last, sizeof(last)}};
+    int pipefd[2];
+
+    CHECK(CALL1(PIPE, pipefd) == 0);
+    CHECK(CALL3(WRITEV, pipefd[1], input, 3) == 5);
+    CHECK(CALL1(VFS_CLOSE, pipefd[1]) == 0);
+    CHECK(CALL3(READV, pipefd[0], output, 2) == 5);
+    CHECK(first[0] == 'a' && first[1] == 'b' && first[2] == 'c');
+    CHECK(last[0] == 'd' && last[1] == 'e' && last[2] == 0 && last[3] == '!');
+    CHECK(CALL3(READV, pipefd[0], output, 2) == 0);
+    CHECK(CALL1(VFS_CLOSE, pipefd[0]) == 0);
+    return 0;
+}
+
+static int test_inotify_remove_queues_ignored(void)
+{
+    struct { int32_t watch; uint32_t mask, cookie, length; } event;
+    long fd;
+    long watch;
+    long target;
+
+    fd = CALL1(INOTIFY_INIT1, VFS_O_NONBLOCK);
+    CHECK(fd >= 0);
+    watch = CALL3(INOTIFY_ADD_WATCH, fd, "/tmp", 0x100);
+    CHECK(watch >= 0);
+    CHECK(CALL2(INOTIFY_RM_WATCH, fd, watch) == 0);
+    CHECK(CALL3(READ, fd, &event, sizeof(event)) == sizeof(event));
+    CHECK(event.watch == watch && event.mask == 0x8000 && event.length == 0);
+    target = CALL3(VFS_OPEN, "/tmp/notify-removed", VFS_O_CREAT | VFS_O_EXCL | VFS_O_WRONLY, 0600);
+    CHECK(target >= 0 && CALL1(VFS_CLOSE, target) == 0);
+    CHECK(CALL3(READ, fd, &event, sizeof(event)) == -11);
+    CHECK(CALL1(VFS_UNLINK, "/tmp/notify-removed") == 0 && CALL1(VFS_CLOSE, fd) == 0);
+    return 0;
+}
+
+static int test_kernel_log_snapshot(void)
+{
+    enum { READ_ALL = 3, SIZE_BUFFER = 10 };
+    char buffer[33];
+    long size;
+    long received;
+
+    buffer[sizeof(buffer) - 1] = '!';
+    size = CALL1(SYSLOG, SIZE_BUFFER);
+    CHECK(size > 0);
+    received = CALL3(SYSLOG, READ_ALL, buffer, sizeof(buffer) - 1);
+    CHECK(received > 0 && received < (long)sizeof(buffer));
+    CHECK(buffer[sizeof(buffer) - 1] == '!');
+    CHECK(CALL1(SYSLOG, SIZE_BUFFER) > 0);
+    return 0;
+}
+
+static int test_sata_controller_has_ports(void)
+{
+    CHECK(CALL0(SATA_INFO) >= 2);
+    return 0;
+}
+
+static int test_sysfs_cpu_online_list(void)
+{
+    char mask[32];
+    long fd;
+    long count;
+    long i;
+
+    fd = CALL3(VFS_OPEN, "/sys/devices/system/cpu/online", VFS_O_RDONLY, 0);
+    CHECK(fd >= 0);
+    count = CALL3(READ, fd, mask, sizeof(mask));
+    CHECK(count >= 2 && count <= (long)sizeof(mask) && mask[count - 1] == '\n');
+    CHECK(mask[0] == '0');
+    for (i = 1; i < count - 1; i++)
+        CHECK((mask[i] >= '0' && mask[i] <= '9') || mask[i] == '-' || mask[i] == ',');
+    CHECK(CALL3(READ, fd, mask, 1) == 0 && CALL1(VFS_CLOSE, fd) == 0);
+    return 0;
+}
+
+static int test_default_network_interface_info(void)
+{
+    struct __attribute__((packed)) {
+        char name[16];
+        uint8_t mac[6], pad[2];
+        uint64_t address, mask, gateway, dns, mtu;
+        uint8_t link, configured, reserved[2], ipv6[16], prefix;
+    } iface = {0};
+
+    CHECK(CALL1(NET_GETINFO, &iface) == 0);
+    CHECK(iface.name[0] && iface.name[15] == '\0' && iface.mtu > 0);
+    CHECK(iface.link <= 1 && iface.configured <= 1 && iface.prefix <= 128);
+    return 0;
+}
+
+static int test_socket_integer_options(void)
+{
+    enum { SOCKET_OPTIONS = 1, REUSE_ADDRESS = 2, SOCKET_TYPE = 3 };
+    uint32_t length;
+    int value;
+    long fd;
+
+    fd = CALL3(SOCKET, AF_INET, SOCK_DGRAM, 0);
+    CHECK(fd >= 0);
+    length = sizeof(value);
+    CHECK(CALL6(GETSOCKOPT, fd, SOCKET_OPTIONS, SOCKET_TYPE, &value, &length, 0) == 0);
+    CHECK(length == sizeof(value) && value == SOCK_DGRAM);
+    value = 1;
+    CHECK(CALL6(SETSOCKOPT, fd, SOCKET_OPTIONS, REUSE_ADDRESS, &value, sizeof(value), 0) == 0);
+    value = 0;
+    CHECK(CALL6(GETSOCKOPT, fd, SOCKET_OPTIONS, REUSE_ADDRESS, &value, &length, 0) == 0);
+    CHECK(length == sizeof(value) && value == 1);
+    CHECK(CALL1(VFS_CLOSE, fd) == 0);
+    return 0;
+}
+
+static int test_saved_user_and_group_ids(void)
+{
+    uint32_t real = UINT32_MAX;
+    uint32_t effective = UINT32_MAX;
+    uint32_t saved = UINT32_MAX;
+
+    CHECK(CALL3(GETRESUID, &real, &effective, &saved) == 0);
+    CHECK(real == CALL0(GETUID) && effective == CALL0(GETEUID) && saved == effective);
+    saved = UINT32_MAX;
+    CHECK(CALL3(GETRESGID, &real, &effective, &saved) == 0);
+    CHECK(real == CALL0(GETGID) && effective == CALL0(GETEGID) && saved == effective);
+    return 0;
+}
+
+static int test_timerfd_disarm_and_query(void)
+{
+    const struct guest_timespec armed[2] = {{0, 0}, {60, 0}};
+    const struct guest_timespec disarm[2] = {{0, 0}, {0, 0}};
+    struct guest_timespec previous[2];
+    struct guest_timespec current[2];
+    uint64_t expirations;
+    long fd;
+
+    fd = CALL2(TIMERFD_CREATE, TIMEKEEPING_CLOCK_MONOTONIC, VFS_O_NONBLOCK);
+    CHECK(fd >= 0);
+    CHECK(CALL3(TIMERFD_SETTIME, fd, 0, armed) == 0);
+    CHECK(CALL2(TIMERFD_GETTIME, fd, current) == 0);
+    CHECK(current[1].seconds > 0 && current[1].seconds <= 60);
+    CHECK(CALL6(TIMERFD_SETTIME, fd, 0, disarm, previous, 0, 0) == 0);
+    CHECK(previous[1].seconds > 0 && previous[1].seconds <= 60);
+    CHECK(CALL2(TIMERFD_GETTIME, fd, current) == 0);
+    CHECK(current[1].seconds == 0 && current[1].nanoseconds == 0);
+    CHECK(CALL3(READ, fd, &expirations, sizeof(expirations)) == -11);
+    CHECK(CALL1(VFS_CLOSE, fd) == 0);
+    return 0;
+}
+
+static int test_fuse_device_open_and_close(void)
+{
+    struct {
+        uint64_t device, inode, links;
+        uint32_t mode, uid, gid, padding;
+        uint64_t rdev;
+        int64_t size, block_size, blocks;
+        struct guest_timespec access, modification, change;
+        int64_t reserved[3];
+    } info;
+    long first;
+    long second;
+
+    first = CALL3(VFS_OPEN, "/dev/fuse", VFS_O_RDWR, 0);
+    CHECK(first >= 0);
+    second = CALL3(VFS_OPEN, "/dev/fuse", VFS_O_RDWR | VFS_O_CLOEXEC, 0);
+    CHECK(second >= 0 && second != first);
+    CHECK(CALL1(VFS_CLOSE, first) == 0);
+    CHECK(CALL2(FSTAT, first, &info) == -9);
+    CHECK(CALL2(FSTAT, second, &info) == 0);
+    CHECK((info.mode & 0170000) == 0020000);
+    CHECK(CALL1(VFS_CLOSE, second) == 0);
+    return 0;
+}
+
+static int test_pidfd_readiness_after_child_exit(void)
+{
+    struct poll_fd watched;
+    int gate[2];
+    int status;
+    long child;
+    long pidfd;
+    char byte;
+
+    CHECK(CALL1(PIPE, gate) == 0);
+    child = CALL0(FORK);
+    if (child == 0) {
+        CALL1(VFS_CLOSE, gate[1]);
+        CALL1(EXIT, CALL3(READ, gate[0], &byte, 1) == 1 && byte == 'x' ? 23 : 1);
+        __builtin_trap();
+    }
+    CHECK(child > 1);
+    CHECK(CALL1(VFS_CLOSE, gate[0]) == 0);
+    pidfd = CALL2(PIDFD_OPEN, child, 0);
+    CHECK(pidfd >= 0);
+    watched = (struct poll_fd){(int)pidfd, POLLIN, 0};
+    CHECK(CALL3(POLL, &watched, 1, 0) == 0);
+    CHECK(CALL3(WRITE, gate[1], "x", 1) == 1 && CALL1(VFS_CLOSE, gate[1]) == 0);
+    CHECK(CALL3(POLL, &watched, 1, 2000) == 1 && (watched.returned & POLLIN));
+    CHECK(wait_for_child(child, &status) == child && status == (23 << 8));
+    CHECK(CALL3(POLL, &watched, 1, 0) == 1 && (watched.returned & POLLIN));
+    CHECK(CALL1(VFS_CLOSE, pidfd) == 0);
+    return 0;
+}
+
+static int test_rename_exchange_preserves_open_inodes(void)
+{
+    enum { EXCHANGE = 2 };
+    const char first[] = "/tmp/exchange-first";
+    const char second[] = "/tmp/exchange-second";
+    long a;
+    long b;
+    long lookup;
+    char byte;
+
+    a = CALL3(VFS_OPEN, first, VFS_O_CREAT | VFS_O_EXCL | VFS_O_RDWR, 0600);
+    b = CALL3(VFS_OPEN, second, VFS_O_CREAT | VFS_O_EXCL | VFS_O_RDWR, 0600);
+    CHECK(a >= 0 && b >= 0);
+    CHECK(CALL3(WRITE, a, "a", 1) == 1 && CALL3(WRITE, b, "b", 1) == 1);
+    CHECK(CALL6(RENAMEAT2, -100, first, -100, second, EXCHANGE, 0) == 0);
+    lookup = CALL3(VFS_OPEN, first, VFS_O_RDONLY, 0);
+    CHECK(lookup >= 0 && CALL3(READ, lookup, &byte, 1) == 1 && byte == 'b');
+    CHECK(CALL1(VFS_CLOSE, lookup) == 0);
+    lookup = CALL3(VFS_OPEN, second, VFS_O_RDONLY, 0);
+    CHECK(lookup >= 0 && CALL3(READ, lookup, &byte, 1) == 1 && byte == 'a');
+    CHECK(CALL1(VFS_CLOSE, lookup) == 0);
+    CHECK(CALL6(PREAD64, a, &byte, 1, 0, 0, 0) == 1 && byte == 'a');
+    CHECK(CALL6(PREAD64, b, &byte, 1, 0, 0, 0) == 1 && byte == 'b');
+    CHECK(CALL1(VFS_CLOSE, a) == 0 && CALL1(VFS_CLOSE, b) == 0);
+    CHECK(CALL1(VFS_UNLINK, first) == 0 && CALL1(VFS_UNLINK, second) == 0);
+    return 0;
+}
+
+static int test_unlinked_file_survives_inherited_mapping(void)
+{
+    const char path[] = "/tmp/unlinked-mapping";
+    volatile char *mapping;
+    long addr;
+    long fd;
+    long child;
+    int status;
+
+    fd = CALL3(VFS_OPEN, path, VFS_O_CREAT | VFS_O_EXCL | VFS_O_RDWR, 0600);
+    CHECK(fd >= 0 && CALL2(FTRUNCATE, fd, 2 * PAGE_BYTES) == 0);
+    CHECK(CALL6(PWRITE64, fd, "m", 1, PAGE_BYTES, 0, 0) == 1);
+    addr = CALL6(MMAP2, 0, 2 * PAGE_BYTES, PROT_RW, MAP_SHARED, fd, 0);
+    CHECK(addr > 0);
+    mapping = (volatile char *)addr;
+    CHECK(CALL1(VFS_UNLINK, path) == 0 && CALL1(VFS_CLOSE, fd) == 0);
+    CHECK(CALL3(VFS_OPEN, path, VFS_O_RDONLY, 0) == -2);
+    child = CALL0(FORK);
+    if (child == 0) {
+        if (mapping[PAGE_BYTES] != 'm') CALL1(EXIT, 1);
+        mapping[PAGE_BYTES] = 'n';
+        CALL1(EXIT, 0);
+        __builtin_trap();
+    }
+    CHECK(child > 1 && wait_for_child(child, &status) == child && status == 0);
+    CHECK(mapping[PAGE_BYTES] == 'n');
+    CHECK(CALL2(MUNMAP, mapping, 2 * PAGE_BYTES) == 0);
+    return 0;
+}
+
+static int test_seccomp_filter_inherited_by_grandchild(void)
+{
+    enum { SET_MODE_FILTER = 1, LOAD_WORD = 0x20, JUMP_EQUAL = 0x15, RETURN = 6 };
+    const struct {
+        uint16_t code;
+        uint8_t on_true;
+        uint8_t on_false;
+        uint32_t value;
+    } filters[] = {
+        {LOAD_WORD, 0, 0, 0},
+        {JUMP_EQUAL, 0, 1, SYSCALL_GETUID | LEBIRUN_SYSCALL_FLAG},
+        {RETURN, 0, 0, 0x00050000u | 13},
+        {RETURN, 0, 0, 0x7fff0000u}
+    };
+    const struct { uint16_t count; const void *instructions; } program = {
+        sizeof(filters) / sizeof(*filters), filters
+    };
+    long child;
+    long grandchild;
+    int status;
+
+    child = CALL0(FORK);
+    if (child == 0) {
+        if (CALL3(SECCOMP, SET_MODE_FILTER, 0, &program) != 0 || CALL0(GETUID) != -13)
+            CALL1(EXIT, 1);
+        grandchild = CALL0(FORK);
+        if (grandchild == 0) CALL1(EXIT, CALL0(GETUID) == -13 && CALL0(GETPID) > 1 ? 0 : 2);
+        CALL1(EXIT, grandchild > 1 && wait_for_child(grandchild, &status) == grandchild &&
+              status == 0 ? 0 : 3);
+        __builtin_trap();
+    }
+    CHECK(child > 1 && wait_for_child(child, &status) == child && status == 0);
+    CHECK(CALL0(GETUID) == 0);
+    return 0;
+}
+
+static int test_close_range_preserves_adjacent_descriptors(void)
+{
+    enum { FIRST = 72, LAST = 74, SURVIVOR = 75, CLOEXEC = 4, GET_FD_FLAGS = 1 };
+    int pipefd[2];
+    int fd;
+    char byte;
+
+    CHECK(CALL1(PIPE, pipefd) == 0);
+    for (fd = FIRST; fd <= SURVIVOR; fd++)
+        CHECK(CALL2(DUP2, pipefd[0], fd) == fd);
+    CHECK(CALL1(VFS_CLOSE, pipefd[0]) == 0);
+    CHECK(CALL3(CLOSE_RANGE, FIRST, LAST, CLOEXEC) == 0);
+    for (fd = FIRST; fd <= LAST; fd++)
+        CHECK(CALL2(FCNTL, fd, GET_FD_FLAGS) == 1);
+    CHECK(CALL2(FCNTL, SURVIVOR, GET_FD_FLAGS) == 0);
+    CHECK(CALL3(CLOSE_RANGE, FIRST, LAST, 0) == 0);
+    for (fd = FIRST; fd <= LAST; fd++)
+        CHECK(CALL2(FCNTL, fd, GET_FD_FLAGS) == -9);
+    CHECK(CALL3(WRITE, pipefd[1], "r", 1) == 1);
+    CHECK(CALL3(READ, SURVIVOR, &byte, 1) == 1 && byte == 'r');
+    CHECK(CALL1(VFS_CLOSE, SURVIVOR) == 0 && CALL1(VFS_CLOSE, pipefd[1]) == 0);
+    return 0;
+}
+
+static int test_kernel_copyout_preserves_parent_cow_pages(void)
+{
+    volatile char *mapping;
+    long address;
+    long child;
+    int pipefd[2];
+    int status;
+
+    address = CALL6(MMAP2, 0, 2 * PAGE_BYTES, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(address > 0);
+    mapping = (volatile char *)address;
+    mapping[PAGE_BYTES - 1] = 'a';
+    mapping[PAGE_BYTES] = 'b';
+    CHECK(CALL1(PIPE, pipefd) == 0);
+    CHECK(CALL3(WRITE, pipefd[1], "xy", 2) == 2 && CALL1(VFS_CLOSE, pipefd[1]) == 0);
+    child = CALL0(FORK);
+    if (child == 0) {
+        if (CALL3(READ, pipefd[0], mapping + PAGE_BYTES - 1, 2) != 2)
+            CALL1(EXIT, 1);
+        CALL1(EXIT, mapping[PAGE_BYTES - 1] == 'x' && mapping[PAGE_BYTES] == 'y' ? 0 : 2);
+        __builtin_trap();
+    }
+    CHECK(child > 1 && wait_for_child(child, &status) == child && status == 0);
+    CHECK(mapping[PAGE_BYTES - 1] == 'a' && mapping[PAGE_BYTES] == 'b');
+    CHECK(CALL1(VFS_CLOSE, pipefd[0]) == 0);
+    CHECK(CALL2(MUNMAP, mapping, 2 * PAGE_BYTES) == 0);
+    return 0;
+}
+
+static int test_inherited_eventfd_wakes_epoll(void)
+{
+    struct __attribute__((packed)) { uint32_t events; uint64_t data; } event = {POLLIN, 123};
+    uint64_t value = 5;
+    int gate[2];
+    int status;
+    char start;
+    long fd;
+    long observer;
+    long child;
+
+    fd = CALL2(EVENTFD2, 0, VFS_O_NONBLOCK);
+    observer = CALL1(EPOLL_CREATE1, 0);
+    CHECK(fd >= 0 && observer >= 0 && CALL1(PIPE, gate) == 0);
+    CHECK(CALL6(EPOLL_CTL, observer, 1, fd, &event, 0, 0) == 0);
+    child = CALL0(FORK);
+    if (child == 0) {
+        CALL1(VFS_CLOSE, gate[1]);
+        if (CALL3(READ, gate[0], &start, 1) != 1) CALL1(EXIT, 1);
+        CALL1(EXIT, CALL3(WRITE, fd, &value, sizeof(value)) == sizeof(value) ? 0 : 2);
+        __builtin_trap();
+    }
+    CHECK(child > 1 && CALL1(VFS_CLOSE, gate[0]) == 0);
+    CHECK(CALL6(EPOLL_WAIT, observer, &event, 1, 0, 0, 0) == 0);
+    CHECK(CALL3(WRITE, gate[1], "s", 1) == 1 && CALL1(VFS_CLOSE, gate[1]) == 0);
+    CHECK(CALL6(EPOLL_WAIT, observer, &event, 1, 2000, 0, 0) == 1);
+    CHECK(event.events == POLLIN && event.data == 123);
+    value = 0;
+    CHECK(CALL3(READ, fd, &value, sizeof(value)) == sizeof(value) && value == 5);
+    CHECK(CALL6(EPOLL_WAIT, observer, &event, 1, 0, 0, 0) == 0);
+    CHECK(wait_for_child(child, &status) == child && status == 0);
+    CHECK(CALL1(VFS_CLOSE, observer) == 0 && CALL1(VFS_CLOSE, fd) == 0);
+    return 0;
+}
+
 #define RUN(test) do { \
     SAY("\nLEBIRUN-TEST RUN " #test "\n"); \
     if (test()) { \
@@ -2358,6 +3051,34 @@ __attribute__((noreturn, used)) void guest_main(const long *stack)
     RUN(test_ipv4_tcp_request_reply);
     RUN(test_event_descriptor);
     RUN(test_eventfd_semaphore_backpressure);
+    RUN(test_select_pipe_readiness_across_words);
+    RUN(test_pselect_restores_signal_mask);
+    RUN(test_regex_capture_and_pathname_pattern);
+    RUN(test_pthread_mutex_lifetime);
+    RUN(test_console_and_framebuffer_queries);
+    RUN(test_uname_identity);
+    RUN(test_clock_resolution_and_elapsed_deadline);
+    RUN(test_environment_overwrite_and_unset);
+    RUN(test_proc_statfs_matches_descriptor);
+    RUN(test_statx_reports_link_count_and_size);
+    RUN(test_utimensat_preserves_omitted_timestamp);
+    RUN(test_pipe_vectored_io);
+    RUN(test_inotify_remove_queues_ignored);
+    RUN(test_kernel_log_snapshot);
+    RUN(test_sata_controller_has_ports);
+    RUN(test_sysfs_cpu_online_list);
+    RUN(test_default_network_interface_info);
+    RUN(test_socket_integer_options);
+    RUN(test_saved_user_and_group_ids);
+    RUN(test_timerfd_disarm_and_query);
+    RUN(test_fuse_device_open_and_close);
+    RUN(test_pidfd_readiness_after_child_exit);
+    RUN(test_rename_exchange_preserves_open_inodes);
+    RUN(test_unlinked_file_survives_inherited_mapping);
+    RUN(test_seccomp_filter_inherited_by_grandchild);
+    RUN(test_close_range_preserves_adjacent_descriptors);
+    RUN(test_kernel_copyout_preserves_parent_cow_pages);
+    RUN(test_inherited_eventfd_wakes_epoll);
     if (failed) SAY("LEBIRUN-TEST COMPLETE FAIL\n");
     else SAY("LEBIRUN-TEST COMPLETE PASS\n");
     CALL1(REBOOT, POWER_CMD_SHUTDOWN);

@@ -960,7 +960,8 @@ void ap_main(void) {
 
     if (cpu_idx >= 0 && cpus[cpu_idx].gdt && cpus[cpu_idx].tss) {
         gdt_init_ap(cpus[cpu_idx].gdt, cpus[cpu_idx].tss,
-                    cpus[cpu_idx].kernel_stack);
+                    cpus[cpu_idx].kernel_stack, cpus[cpu_idx].fault_stack,
+                    cpus[cpu_idx].nmi_stack);
     }
     x86_security_enable();
     fpu_cpu_init();
@@ -1057,6 +1058,17 @@ void KERNEL_INIT smp_start_aps(void) {
         cpus[i].kernel_stack = kstack_alloc();
         if (!cpus[i].kernel_stack) {
             KERNEL_INIT_LOG("SMP: failed to allocate stack for CPU %u\n", cpus[i].lapic_id);
+            continue;
+        }
+        cpus[i].fault_stack = kstack_alloc();
+        if (cpus[i].fault_stack) cpus[i].nmi_stack = kstack_alloc();
+        if (!cpus[i].nmi_stack) {
+            kstack_free(cpus[i].fault_stack);
+            cpus[i].fault_stack = NULL;
+            kstack_free(cpus[i].kernel_stack);
+            cpus[i].kernel_stack = NULL;
+            KERNEL_INIT_LOG("SMP: failed to allocate exception stacks for CPU %u\n",
+                            cpus[i].lapic_id);
             continue;
         }
 

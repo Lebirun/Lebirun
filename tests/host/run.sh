@@ -89,12 +89,34 @@ run_test blkdev tests/host/storage/test_blkdev.c tests/host/support/host_alloc.c
 run_test xz -Ikernel/arch/x86_64/xz tests/host/core/test_xz.c tests/host/support/host_alloc.c kernel/arch/x86_64/xz/xz.c
 run_test elf tests/host/core/test_elf.c kernel/arch/x86_64/elf.c
 run_test vma tests/host/memory/test_vma.c tests/host/support/host_alloc.c kernel/arch/x86_64/task/vma.c
-run_test pmm tests/host/memory/test_pmm.c kernel/arch/x86_64/mem/pmm.c kernel/arch/x86_64/mem/globals.c
+run_test pmm -mno-red-zone -include tests/host/support/host_phys_map.h \
+    tests/host/memory/test_pmm.c tests/host/support/host_alloc.c \
+    kernel/arch/x86_64/mem/pmm.c kernel/arch/x86_64/mem/globals.c
+run_test page_tables -mno-red-zone -Wno-format -include tests/host/support/host_page_slots.h \
+    -Wl,--wrap=pt_direct_ptr -Wl,--wrap=pt_ensure_phys_mapped \
+    -Wl,--wrap=vmm_map_page_pae -Wl,--wrap=vmm_unmap_page_pae \
+    tests/host/memory/test_page_tables.c tests/host/support/host_alloc.c \
+    kernel/arch/x86_64/mem/globals.c kernel/arch/x86_64/mem/pt.c kernel/arch/x86_64/mem/vmm.c \
+    kernel/arch/x86_64/mem/vmm_map.c kernel/arch/x86_64/mem/vmm_pd.c \
+    kernel/arch/x86_64/mem/demand.c kernel/arch/x86_64/mem/kstack.c
 run_test fd -pthread -Ikernel/arch/x86_64/task tests/host/core/test_fd.c tests/host/support/host_alloc.c kernel/arch/x86_64/task/fd.c
+run_test task_state -Ikernel/arch/x86_64/task -Wl,--wrap=task_ptr_valid \
+    tests/host/core/test_task_state.c tests/host/support/host_alloc.c \
+    kernel/arch/x86_64/task/task.c kernel/arch/x86_64/task/wait.c kernel/arch/x86_64/task/fpu.c \
+    kernel/arch/x86_64/task/futex.c kernel/arch/x86_64/task/ksm.c kernel/arch/x86_64/task/reclaim.c
+run_test syscall_state -Wno-format -mno-red-zone -include tests/host/support/host_irq.h -Ikernel/arch/x86_64 \
+    tests/host/core/test_syscall_state.c tests/host/support/host_alloc.c \
+    kernel/arch/x86_64/syscalls/syscall_main.c kernel/arch/x86_64/syscalls/syscall_ids.c \
+    kernel/arch/x86_64/syscalls/syscall_signal.c
 run_test seccomp tests/host/core/test_seccomp.c tests/host/support/host_alloc.c kernel/arch/x86_64/seccomp.c
+run_test uaccess tests/host/core/test_uaccess.c tests/host/support/host_alloc.c kernel/arch/x86_64/uaccess.c
 run_test timekeeping tests/host/core/test_timekeeping.c kernel/arch/x86_64/timekeeping.c
 run_test rtc -include tests/host/support/rtc_io.h tests/host/core/test_rtc.c kernel/arch/x86_64/rtc.c
 run_test psf -Wno-format tests/host/core/test_psf.c tests/host/support/host_alloc.c kernel/arch/x86_64/psf.c
+run_test hid -mno-red-zone -include tests/host/support/host_irq.h \
+    tests/host/core/test_hid.c tests/host/support/host_alloc.c \
+    kernel/arch/x86_64/drivers/usb/hid-kbd.c kernel/arch/x86_64/drivers/usb/hid-mouse.c \
+    kernel/arch/x86_64/mouse.c kernel/arch/x86_64/evdev.c
 run_test ext4 tests/host/fs/test_ext4.c kernel/arch/x86_64/fs/ext4/ext4_csum.c \
     kernel/arch/x86_64/fs/ext4/ext4_super.c
 run_test ext4_extent tests/host/fs/test_ext4_extent.c \
@@ -104,12 +126,20 @@ run_test ext4_io -Wno-format tests/host/fs/test_ext4_io.c tests/host/support/hos
     kernel/arch/x86_64/fs/ext4/ext4.c kernel/arch/x86_64/fs/ext4/ext4_block.c \
     kernel/arch/x86_64/fs/ext4/ext4_super.c kernel/arch/x86_64/fs/ext4/ext4_inode.c \
     kernel/arch/x86_64/fs/ext4/ext4_dir.c kernel/arch/x86_64/fs/ext4/ext4_file.c \
-    kernel/arch/x86_64/fs/ext4/ext4_extent.c kernel/arch/x86_64/fs/ext4/ext4_csum.c
+    kernel/arch/x86_64/fs/ext4/ext4_extent.c kernel/arch/x86_64/fs/ext4/ext4_csum.c \
+    kernel/arch/x86_64/fs/ext4/ext4_journal.c
 run_test vfs_sysfs -Wno-format -Wl,--wrap=vfs_register_fs \
     tests/host/fs/test_sysfs.c tests/host/support/host_alloc.c \
     kernel/arch/x86_64/fs/misc/sysfs.c kernel/arch/x86_64/vfs.c
-run_test fat -Uunix -Ikernel/arch/x86_64/fs/fat tests/host/fs/test_fat.c tests/host/support/host_alloc.c \
-    kernel/arch/x86_64/fs/fat/fat.c kernel/lib/fsname.c
+run_test fat -Uunix -Wno-format -Ikernel/arch/x86_64/fs/fat \
+    -Wl,--wrap=vfs_register_fs -Wl,--wrap=vfs_namei -Wl,--wrap=vfs_release -Wl,--wrap=vfs_close \
+    tests/host/fs/test_fat.c tests/host/support/host_alloc.c kernel/arch/x86_64/vfs.c \
+    kernel/arch/x86_64/fs/fat/fat.c kernel/arch/x86_64/fs/fat/fat_vfs.c kernel/lib/fsname.c
+run_test initrd_ramfs -Wno-format -Wl,--wrap=vfs_register_fs -Ikernel/arch/x86_64/syscalls \
+    tests/host/fs/test_initrd_ramfs.c tests/host/support/host_alloc.c kernel/arch/x86_64/vfs.c \
+    kernel/arch/x86_64/initrd.c kernel/arch/x86_64/ramfs.c kernel/arch/x86_64/mutex.c \
+    kernel/arch/x86_64/syscalls/syscall_vfs.c kernel/arch/x86_64/syscalls/syscall_initrd.c \
+    kernel/arch/x86_64/syscalls/syscall_time.c
 run_test exfat tests/host/fs/test_exfat.c tests/host/support/host_alloc.c \
     kernel/arch/x86_64/fs/exfat.c kernel/lib/fsname.c
 run_test iso9660 tests/host/fs/test_iso9660.c tests/host/support/host_alloc.c kernel/arch/x86_64/fs/iso9660.c
@@ -120,9 +150,31 @@ run_test udp -Wl,--wrap=ipv4_send_frame -Wl,--wrap=ipv6_send \
     kernel/arch/x86_64/drivers/net/udp.c kernel/arch/x86_64/drivers/net/ipv4.c \
     kernel/arch/x86_64/drivers/net/ipv6.c
 run_test network_link tests/host/net/test_link.c tests/host/support/host_alloc.c \
-    kernel/arch/x86_64/drivers/net/netif.c kernel/arch/x86_64/drivers/net/ethernet.c
+    kernel/arch/x86_64/drivers/net/netif.c kernel/arch/x86_64/drivers/net/ethernet.c \
+    kernel/arch/x86_64/drivers/net/arp.c kernel/arch/x86_64/drivers/net/net.c
+run_test icmp -Wl,--wrap=ipv4_send -Wl,--wrap=ipv6_send \
+    tests/host/net/test_icmp.c tests/host/support/host_alloc.c \
+    kernel/arch/x86_64/drivers/net/icmp.c kernel/arch/x86_64/drivers/net/icmpv6.c \
+    kernel/arch/x86_64/drivers/net/ipv4.c kernel/arch/x86_64/drivers/net/ipv6.c \
+    kernel/arch/x86_64/drivers/net/net.c
+run_test dhcp tests/host/net/test_dhcp.c kernel/arch/x86_64/drivers/net/dhcp.c \
+    kernel/arch/x86_64/drivers/net/netif.c kernel/arch/x86_64/drivers/net/net.c
+run_test stream_config -mno-red-zone -Wno-format -include tests/host/support/host_irq.h -Ikernel/arch/x86_64 \
+    tests/host/net/test_stream_config.c tests/host/support/host_alloc.c \
+    kernel/arch/x86_64/drivers/net/dns.c kernel/arch/x86_64/drivers/net/tcp.c
 run_test vfl -mno-red-zone -Ikernel/arch/x86_64/vfl \
     tests/host/core/test_vfl_decode.c kernel/arch/x86_64/vfl/vfl_decode.c
+run_test vfl_execution -mno-red-zone -Ikernel/arch/x86_64/vfl \
+    -Wl,--wrap=vfl_pages_alloc -Wl,--wrap=vfl_pages_free \
+    tests/host/core/test_vfl_execution.c tests/host/support/host_alloc.c \
+    kernel/arch/x86_64/vfl/vfl_step.c kernel/arch/x86_64/vfl/vfl_decode.c \
+    kernel/arch/x86_64/vfl/vfl_mmu.c kernel/arch/x86_64/vfl/vfl_emu.c \
+    kernel/arch/x86_64/vfl/vfl_hot.c kernel/arch/x86_64/vfl/vfl_apic.c \
+    kernel/arch/x86_64/vfl/vfl_run.c kernel/arch/x86_64/vfl/vfl_core.c \
+    kernel/arch/x86_64/vfl/vfl_simd.c kernel/arch/x86_64/vfl/vfl_simd_sse.c \
+    kernel/arch/x86_64/vfl/vfl_simd_arith.c kernel/arch/x86_64/vfl/vfl_simd_int.c \
+    kernel/arch/x86_64/vfl/vfl_simd_38_3a.c kernel/arch/x86_64/vfl/vfl_simd_avx.c \
+    kernel/arch/x86_64/vfl/vfl_simd_avx2.c kernel/arch/x86_64/vfl/vfl_simd_x87.c
 run_test string -ffreestanding \
     -Dmemset=kernel_memset -Dmemcpy=kernel_memcpy -Dmemmove=kernel_memmove -Dmemcmp=kernel_memcmp \
     -Dstrlen=kernel_strlen -Dstrcmp=kernel_strcmp -Dstrncmp=kernel_strncmp \
@@ -141,7 +193,8 @@ if [ "$mode" = coverage ]; then
     "${GCOV:-gcov}" --stdout "$test_dir"/*.gcno > "$test_dir/coverage.gcov"
     find kernel -type f -name '*.c' > "$test_dir/kernel-files"
     LC_ALL=C sort -o "$test_dir/kernel-files" "$test_dir/kernel-files"
-    awk -f tests/host/coverage.awk "$test_dir/kernel-files" "$test_dir/coverage.gcov" > "$test_dir/coverage-summary"
+    awk -v hits="$test_dir/host-file-hits" -f tests/host/coverage.awk \
+        "$test_dir/kernel-files" "$test_dir/coverage.gcov" > "$test_dir/coverage-summary"
     cat "$test_dir/coverage-summary"
     awk '/^[0-9]+\/[0-9]+ (kernel C files|lines) exercised/' "$test_dir/coverage-summary" >&3
 fi

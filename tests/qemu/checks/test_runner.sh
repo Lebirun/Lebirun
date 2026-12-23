@@ -52,6 +52,37 @@ TRACE
 test "$(awk -f tests/qemu/checks/trace.awk "$work/mock-symbols" "$work/trace")" = ffffffff80100000
 printf '  PASS test_guest_trace_filters_and_deduplicates\n'
 
+printf '%s\n' kernel/arch/x86_64/rtc.c kernel/arch/x86_64/tty.c kernel/kernel/kernel.c > "$work/kernel-files"
+cat > "$work/symbol-sources" <<'SOURCES'
+0xffffffff80100000
+/checkout/kernel/arch/x86_64/rtc.c:10
+0xffffffff80100001
+arch/x86_64/tty.c:20 (discriminator 1)
+0xffffffff80100002
+kernel/kernel.c:30
+0xffffffff80100003
+/checkout/kernel/arch/x86_64/rtc.c:40
+0xffffffff80100004
+/checkout/kernel/arch/x86_64/start.S:50
+SOURCES
+printf '%s\n' ffffffff80100000 ffffffff80100004 > "$work/trace-first"
+printf '%s\n' ffffffff80100000 ffffffff80100003 ffffffff80100002 > "$work/trace-second"
+awk -v report="$work/files.tsv" -f tests/qemu/checks/files.awk "$work/kernel-files" \
+    "$work/symbol-sources" "$work/trace-first" "$work/trace-second" > "$work/files-summary"
+printf '%b\n' 'Kernel C file\tLinked symbol entries\tObserved symbol entries' \
+    'kernel/arch/x86_64/rtc.c\t2\t2' 'kernel/arch/x86_64/tty.c\t1\t0' \
+    'kernel/kernel/kernel.c\t1\t1' > "$work/files-expected"
+cmp "$work/files-expected" "$work/files.tsv"
+IFS= read -r summary < "$work/files-summary"
+test "$summary" = '2/3 kernel C files with observed guest symbol entries (3 identifiable in this kernel)'
+printf '%s\n' kernel/arch/x86_64/rtc.c kernel/arch/x86_64/tty.c > "$work/host-files"
+awk -v report="$work/combined.tsv" -v host_file="$work/host-files" \
+    -f tests/qemu/checks/files.awk "$work/kernel-files" "$work/symbol-sources" \
+    "$work/host-files" "$work/trace-first" "$work/trace-second" > "$work/combined-summary"
+awk '$0 == "3/3 kernel C files exercised by host or guest" { found = 1 } END { exit !found }' \
+    "$work/combined-summary"
+printf '  PASS test_guest_file_coverage_counts_unique_entries\n'
+
 cat > "$work/bench-manifest" <<'CASES'
     RUN_BENCH(getpid_syscall, 100000, "Get process ID");
     RUN_BENCH(pipe_write_read_1b, 10000, "Pipe write / read (1 B)");

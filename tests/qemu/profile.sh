@@ -70,6 +70,8 @@ if [ -s ../symbols ]; then
 fi
 
 if [ "$profile" != bench ]; then
+    nic=virtio-net
+    if [ "$profile" = single-cpu ]; then nic=e1000; fi
     set -- "$@" \
         -drive file=scratch.img,if=none,id=disk0,format=raw \
         -device ide-hd,drive=disk0,bus=ahci0.0 \
@@ -78,10 +80,11 @@ if [ "$profile" != bench ]; then
         -device qemu-xhci,id=xhci \
         -drive file=usb.img,if=none,id=usb0,format=raw \
         -device usb-storage,drive=usb0,bus=xhci.0 \
-        -netdev user,id=net0,restrict=on -device virtio-net,netdev=net0
+        -netdev user,id=net0,restrict=on -device "$nic,netdev=net0"
 fi
 mkfifo serial.pipe
-timeout -k 5 "${QEMU_TIMEOUT:-180}" "$qemu" -accel "$accel" -cpu "$cpu" -m "${memory}M" -smp "$cpus" \
+guest_timeout=${QEMU_TIMEOUT:-180}
+timeout -k 5 "$guest_timeout" "$qemu" -accel "$accel" -cpu "$cpu" -m "${memory}M" -smp "$cpus" \
     -display none -monitor none -serial stdio -no-reboot -boot d \
     -device ahci,id=ahci0 \
     -drive "file=$iso,if=none,id=cd0,media=cdrom,readonly=on" \
@@ -93,6 +96,7 @@ repeated_fault=0
 previous_fault=
 progress=
 last_check=
+last_step=
 cr=$(printf '\r')
 
 clear_progress() {
@@ -108,16 +112,19 @@ while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in
         'LEBIRUN-TEST RUN '*)
             last_check=${line#LEBIRUN-TEST RUN }
+            last_step=
             if [ -t 1 ]; then
                 clear_progress
                 printf '  RUN %s' "$last_check"
                 progress=1
             fi ;;
+        'LEBIRUN-TEST STEP '*) last_step=${line#LEBIRUN-TEST STEP } ;;
         'LEBIRUN-BENCH RUN '*) last_check=${line#LEBIRUN-BENCH RUN } ;;
         *'!!! KERNEL PANIC !!!'*)
             clear_progress
             panic=1
-            printf 'Guest kernel panic. Last guest check: %s\n' "${last_check:-none}" >&2 ;;
+            printf 'Guest kernel panic. Last guest check: %s\n' "${last_check:-none}" >&2
+            if [ -n "$last_step" ]; then printf 'Last guest step: %s\n' "$last_step" >&2; fi ;;
         'Reason: '*)
             if [ "$panic" -eq 1 ]; then printf '  %s\n' "$line" >&2; fi ;;
         *'*** SYSTEM HALTED ***'*) if [ "$panic" -eq 1 ]; then kill -TERM "$vm" 2>/dev/null || :; fi ;;
@@ -129,6 +136,7 @@ while IFS= read -r line || [ -n "$line" ]; do
                 clear_progress
                 repeated_fault=1
                 printf 'Repeated kernel fault during %s\n  %s\n' "${last_check:-boot}" "$line" >&2
+                if [ -n "$last_step" ]; then printf 'Last guest step: %s\n' "$last_step" >&2; fi
                 kill -TERM "$vm" 2>/dev/null || :
                 break
             fi
@@ -158,6 +166,11 @@ fi
 tr -d '\r' < "$serial_log" > serial.txt
 
 if [ "$repeated_fault" -ne 0 ]; then exit 1; fi
+if [ "$qemu_status" -eq 124 ]; then
+    printf 'QEMU timed out after %s. Last guest check: %s\n' "$guest_timeout" "${last_check:-none}" >&2
+    if [ -n "$last_step" ]; then printf 'Last guest step: %s\n' "$last_step" >&2; fi
+    exit 1
+fi
 if [ "$qemu_status" -ne 0 ]; then
     printf 'QEMU exited with status %s. Last guest check: %s\n' \
         "$qemu_status" "${last_check:-none}" >&2

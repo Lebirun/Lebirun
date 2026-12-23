@@ -6,6 +6,7 @@ usage() {
         '  host                   Run the host kernel tests.' \
         '  coverage               Run the host tests and report GCC coverage.' \
         '  guest-coverage kernel  Trace kernel function entries in QEMU using an unstripped kernel (TCG).' \
+        '  combined-coverage kernel  Report host and guest kernel C file coverage (kernel needs DWARF).' \
         '  qemu [path-to-kernel]   Run integration tests in QEMU using an existing Multiboot2 kernel.' \
         '  smp [path-to-kernel]    Repeat the 4-CPU low-memory and installed-root profiles.' \
         '  bench [path-to-kernel]  Benchmark kernel operations in QEMU and save a TSV report.' \
@@ -23,6 +24,7 @@ case "${1-help}" in
     host) mode=host ;;
     coverage|--coverage) mode=coverage ;;
     guest-coverage) mode=guest-coverage ;;
+    combined-coverage) mode=combined-coverage ;;
     qemu|--qemu) mode=qemu ;;
     smp) mode=smp ;;
     bench|benchmark) mode=bench ;;
@@ -30,8 +32,9 @@ case "${1-help}" in
     *) usage >&2; exit 2 ;;
 esac
 if [ "$#" -gt 2 ] || { [ "$#" -eq 2 ] && [ "$mode" != qemu ] &&
-    [ "$mode" != all ] && [ "$mode" != guest-coverage ] && [ "$mode" != bench ] && [ "$mode" != smp ]; } ||
-    { [ "$mode" = guest-coverage ] && [ -z "${2:-}" ]; }; then
+    [ "$mode" != all ] && [ "$mode" != guest-coverage ] && [ "$mode" != combined-coverage ] &&
+    [ "$mode" != bench ] && [ "$mode" != smp ]; } ||
+    { { [ "$mode" = guest-coverage ] || [ "$mode" = combined-coverage ]; } && [ -z "${2:-}" ]; }; then
     usage >&2
     exit 2
 fi
@@ -113,9 +116,11 @@ case "$mode" in
         fi
         ;;
     host|coverage) run_host "$mode" ;;
+    combined-coverage) run_host coverage ;;
 esac
 case "$mode" in
     smp) run_smp ;;
+    combined-coverage) mode=guest-coverage; run_guest "$test_dir" "$TEST_LOG_DIR" 1 ;;
     qemu|all|guest-coverage|bench) run_guest "$test_dir" "$TEST_LOG_DIR" 1 ;;
 esac
 exit "$failed"

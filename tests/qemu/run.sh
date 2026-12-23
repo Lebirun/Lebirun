@@ -56,6 +56,10 @@ if [ "$mode" != bench ] && ! awk -v seed="$seed" -v rounds="$rounds" 'BEGIN {
 fi
 
 if [ "$mode" = guest-coverage ]; then
+    command -v addr2line >/dev/null 2>&1 || {
+        printf 'Guest coverage requires addr2line.\n' >&2
+        exit 1
+    }
     nm --defined-only "$kernel" > "$work/kernel.nm"
     awk '$2 ~ /^[tT]$/ && $1 ~ /^ffffffff8/ && !seen[$1]++ {print $1, $3}' \
         "$work/kernel.nm" > "$work/symbols"
@@ -63,6 +67,9 @@ if [ "$mode" = guest-coverage ]; then
         printf 'Guest coverage requires an unstripped kernel with text symbols.\n' >&2
         exit 1
     fi
+    awk '{print "0x" $1}' "$work/symbols" > "$work/addresses"
+    addr2line -a -e "$kernel" < "$work/addresses" > "$work/symbol-sources"
+    find kernel -type f -name '*.c' | LC_ALL=C sort > "$work/kernel-files"
 fi
 
 make_ext4_disk() {
@@ -213,6 +220,11 @@ if [ "$mode" = guest-coverage ] && [ "$failed" -eq 0 ]; then
             printf "Guest coverage report saved at %s\n", report
             if (!hit) exit 1
         }' symbols standard/trace-hits single-cpu/trace-hits low-memory/trace-hits installed-root/trace-hits ||
+        failed=1
+    set -- standard/trace-hits single-cpu/trace-hits low-memory/trace-hits installed-root/trace-hits
+    if [ -f host-file-hits ]; then set -- host-file-hits "$@"; fi
+    awk -v report="$TEST_LOG_DIR/guest-coverage-files.tsv" -v host_file=host-file-hits \
+        -f "$repo/tests/qemu/checks/files.awk" kernel-files symbol-sources "$@" ||
         failed=1
 fi
 exit "$failed"

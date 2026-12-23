@@ -155,11 +155,14 @@ void KERNEL_EARLY_INIT gdt_init(void) {
     asm volatile ("ltr %w0" : : "r"(tss_selector) : "memory");
 }
 
-void KERNEL_INIT gdt_init_ap(void *gdt_buf, void *tss_buf, void *kernel_stack) {
+void KERNEL_INIT gdt_init_ap(void *gdt_buf, void *tss_buf, void *kernel_stack,
+                            void *fault_stack, void *nmi_stack) {
     gdt_entry_t *ap_gdt;
+    gdt_system_entry_t *sys;
     tss64_t *ap_tss;
     gdt_ptr_t ap_gdtp;
     uint64_t tss_base;
+    uint64_t limit;
     uint16_t ds_selector;
     uint16_t tss_selector;
     int i;
@@ -185,26 +188,20 @@ void KERNEL_INIT gdt_init_ap(void *gdt_buf, void *tss_buf, void *kernel_stack) {
     memset(ap_tss, 0, sizeof(tss64_t));
     ap_tss->iomap_base = sizeof(tss64_t);
     ap_tss->rsp0 = (uint64_t)kernel_stack + KSTACK_RUNTIME_SIZE;
-    ap_tss->ist1 = (uint64_t)kernel_stack + KSTACK_RUNTIME_SIZE;
-    ap_tss->ist2 = (uint64_t)kernel_stack + KSTACK_RUNTIME_SIZE;
-    ap_tss->ist3 = (uint64_t)kernel_stack + KSTACK_RUNTIME_SIZE;
+    ap_tss->ist1 = (uint64_t)fault_stack + KSTACK_USABLE_SIZE;
+    ap_tss->ist2 = (uint64_t)nmi_stack + KSTACK_USABLE_SIZE;
 
     tss_base = (uint64_t)ap_tss;
-    {
-        gdt_system_entry_t *sys;
-        uint64_t limit;
-
-        limit = sizeof(tss64_t) - 1;
-        ap_gdt[5].base_low    = (uint16_t)(tss_base & 0xFFFF);
-        ap_gdt[5].base_mid    = (uint8_t)((tss_base >> 16) & 0xFF);
-        ap_gdt[5].base_high   = (uint8_t)((tss_base >> 24) & 0xFF);
-        ap_gdt[5].limit_low   = (uint16_t)(limit & 0xFFFF);
-        ap_gdt[5].granularity = (uint8_t)((limit >> 16) & 0x0F);
-        ap_gdt[5].access      = 0x89;
-        sys = (gdt_system_entry_t *)&ap_gdt[5];
-        sys->base_upper = (uint64_t)(tss_base >> 32);
-        sys->reserved = 0;
-    }
+    limit = sizeof(tss64_t) - 1;
+    ap_gdt[5].base_low    = (uint16_t)(tss_base & 0xFFFF);
+    ap_gdt[5].base_mid    = (uint8_t)((tss_base >> 16) & 0xFF);
+    ap_gdt[5].base_high   = (uint8_t)((tss_base >> 24) & 0xFF);
+    ap_gdt[5].limit_low   = (uint16_t)(limit & 0xFFFF);
+    ap_gdt[5].granularity = (uint8_t)((limit >> 16) & 0x0F);
+    ap_gdt[5].access      = 0x89;
+    sys = (gdt_system_entry_t *)&ap_gdt[5];
+    sys->base_upper = (uint64_t)(tss_base >> 32);
+    sys->reserved = 0;
 
     ap_gdtp.limit = (sizeof(gdt_entry_t) * GDT_ENTRIES) - 1;
     ap_gdtp.base  = (uint64_t)ap_gdt;

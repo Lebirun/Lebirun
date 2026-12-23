@@ -1,4 +1,7 @@
+#include <errno.h>
 #include <string.h>
+
+#include <lebirun/vfs.h>
 
 #include "fat.h"
 #include "host.h"
@@ -7,6 +10,47 @@ enum { SECTORS = 200, PARTITION_START = 4, DISK_INDEX = 9 };
 
 static uint8_t disk[SECTORS][BLKDEV_SECTOR_SIZE];
 static blkdev_t device = {.sectors = SECTORS, .block_size = BLKDEV_SECTOR_SIZE};
+static vfs_node_t device_node = {.flags = VFS_BLOCKDEVICE, .inode = DISK_INDEX};
+static vfs_fs_type_t *registered;
+
+void fat_vfs_register(void);
+
+int __wrap_vfs_register_fs(vfs_fs_type_t *fs)
+{
+    assert(!registered && strcmp(fs->name, "fat") == 0);
+    registered = fs;
+    return 0;
+}
+
+vfs_node_t *__wrap_vfs_namei(const char *path)
+{
+    return strcmp(path, "/dev/test") == 0 ? &device_node : NULL;
+}
+
+void __wrap_vfs_release(vfs_node_t *node)
+{
+    if (node != &device_node && node->ref_count == 0) node->close(node);
+}
+
+void __wrap_vfs_close(vfs_node_t *node)
+{
+    if (node) {
+        assert(node->ref_count > 0);
+        node->ref_count--;
+        __wrap_vfs_release(node);
+    }
+}
+
+uint64_t devfs_get_partition_start(vfs_node_t *node)
+{
+    assert(node == &device_node);
+    return PARTITION_START;
+}
+
+uint64_t ramfs_get_time(void)
+{
+    return 1700000000;
+}
 
 blkdev_t *blkdev_get(uint64_t index)
 {
@@ -35,6 +79,18 @@ int blkdev_write(blkdev_t *dev, uint64_t lba, uint64_t count, const void *buf)
 void mutex_init(mutex_t *mutex)
 {
     memset(mutex, 0, sizeof(*mutex));
+}
+
+void mutex_lock(mutex_t *mutex)
+{
+    assert(mutex->depth == 0);
+    mutex->depth = 1;
+}
+
+void mutex_unlock(mutex_t *mutex)
+{
+    assert(mutex->depth == 1);
+    mutex->depth = 0;
 }
 
 static void reset_fat12(void)
@@ -127,10 +183,87 @@ static void test_fat_mount_geometry_validation(void)
     assert(fat_mount_fs(&fs, DISK_INDEX, PARTITION_START) == -1);
 }
 
+static void test_fat_vfs_write_truncate_and_remount(void)
+{
+    const char *name = "Cross-cluster file.txt";
+    uint8_t data[2 * BLKDEV_SECTOR_SIZE + 17];
+    uint8_t output[sizeof(data)];
+    vfs_node_t *root;
+    vfs_node_t *file;
+    dirent_t entry = {0};
+    uint64_t cookie = 0;
+    size_t i;
+
+    reset_fat12();
+    assert(!registered->mount("/dev/missing", "/disk"));
+    root = registered->mount("/dev/test", "/disk");
+    assert(root && VFS_GET_TYPE(root->flags) == VFS_DIRECTORY);
+    assert(root->ops->create(root, name, 0644) == 0);
+    file = root->finddir(root, name);
+    assert(file && file->length == 0);
+    for (i = 0; i < sizeof(data); i++) data[i] = (uint8_t)(i % 251);
+    assert(file->write(file, 0, sizeof(data), data) == sizeof(data));
+    assert(file->read(file, 3, sizeof(output), output) == sizeof(data) - 3);
+    assert(memcmp(output, data + 3, sizeof(data) - 3) == 0);
+    assert(file->ops->truncate(file, BLKDEV_SECTOR_SIZE - 3) == 0);
+    assert(file->ops->truncate(file, sizeof(data)) == 0);
+    file->close(file);
+    assert(registered->unmount(root) == 0);
+
+    root = registered->mount("/dev/test", "/disk");
+    assert(root && root->ops->readdir_next(root, &cookie, &entry) == 0);
+    assert(entry.type == VFS_FILE && strcmp(vfs_dirent_name(&entry), name) == 0);
+    assert(root->ops->readdir_next(root, &cookie, &entry) == VFS_READDIR_END);
+    vfs_dirent_release_name(&entry);
+    file = root->finddir(root, name);
+    assert(file && file->length == sizeof(data));
+    assert(file->read(file, 0, sizeof(output), output) == sizeof(output));
+    assert(memcmp(output, data, BLKDEV_SECTOR_SIZE - 3) == 0);
+    for (i = BLKDEV_SECTOR_SIZE - 3; i < sizeof(output); i++) assert(output[i] == 0);
+    assert(file->read(file, sizeof(output), 1, output) == 0);
+    file->close(file);
+    assert(registered->unmount(root) == 0);
+}
+
+static void test_fat_vfs_rename_into_directory(void)
+{
+    vfs_node_t *root;
+    vfs_node_t *dir;
+    vfs_node_t *file;
+    uint8_t value = 0x5a;
+    uint8_t output;
+
+    reset_fat12();
+    root = registered->mount("/dev/test", "/disk");
+    assert(root && root->ops->mkdir(root, "docs", 0755) == 0);
+    dir = root->finddir(root, "docs");
+    assert(dir && dir->parent == root);
+    assert(root->ops->create(root, "one.txt", 0644) == 0);
+    file = root->finddir(root, "one.txt");
+    assert(file && file->write(file, 0, 1, &value) == 1);
+    file->close(file);
+    assert(dir->ops->create(dir, "two.txt", 0644) == 0);
+    assert(root->ops->rename(root, "one.txt", dir, "two.txt", VFS_RENAME_NOREPLACE) == -EEXIST);
+    assert(root->ops->rename(root, "one.txt", dir, "two.txt", 0) == 0);
+    assert(!root->finddir(root, "one.txt"));
+    file = dir->finddir(dir, "two.txt");
+    assert(file && file->read(file, 0, 1, &output) == 1 && output == value);
+    file->close(file);
+    assert(root->ops->unlink(root, "docs") == -ENOTEMPTY);
+    assert(dir->ops->unlink(dir, "two.txt") == 0);
+    dir->close(dir);
+    assert(root->ops->unlink(root, "docs") == 0);
+    assert(registered->unmount(root) == 0);
+}
+
 int main(void)
 {
     RUN(test_fat12_cluster_chain_and_mirrors);
     RUN(test_fat_long_names_and_alias_collisions);
     RUN(test_fat_mount_geometry_validation);
+    fat_vfs_register();
+    assert(registered);
+    RUN(test_fat_vfs_write_truncate_and_remount);
+    RUN(test_fat_vfs_rename_into_directory);
     return 0;
 }

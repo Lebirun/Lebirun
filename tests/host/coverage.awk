@@ -30,6 +30,7 @@ END {
         path = files[i]
         if (!instrumented[path]) continue
         printf "  %4d/%-4d %s\n", covered[path], instrumented[path], path
+        if (hits != "" && covered[path]) print path > hits
         instrumented_files++
         covered_files += covered[path] > 0
         covered_lines += covered[path]

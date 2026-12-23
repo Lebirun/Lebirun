@@ -251,7 +251,6 @@ registers_t *interrupt_prepare_page_fault(registers_t *regs, uint64_t fault_addr
     task = smp_current_task_safe();
     if (!task || !task->is_user || !task->kernel_stack_base) return regs;
     if ((regs->cs & 3) == 0 && kstack_is_in_region(fault_addr)) return regs;
-    kstack_expand_syscall();
     base = (uint64_t)task->kernel_stack_base;
     top = base + task->kernel_stack_size;
     if (top < base || task->kernel_stack_size < sizeof(*regs) + 16)
