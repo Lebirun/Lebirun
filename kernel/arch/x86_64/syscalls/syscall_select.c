@@ -475,6 +475,7 @@ static int poll_common(uint64_t fds_ptr, const char *nfds_ptr,
     fds = (struct pollfd_k *)addr;
     if (!user_access_ok(fds, (size_t)nfds * sizeof(struct pollfd_k),
                         UACCESS_READ | UACCESS_WRITE)) return -EFAULT;
+    user_access_end();
     start_tick = tick_count;
 
     for (;;) {

@@ -22,7 +22,6 @@ typedef struct pipe {
     wait_queue_t write_waitq;
     spinlock_t lock;
     struct vfs_node *named_node;
-    struct pipe *named_next;
 } pipe_t;
 
 static inline uint64_t pipe_lock_irqsave(pipe_t *pipe) {
@@ -45,32 +44,10 @@ static inline void pipe_retain_reference(pipe_t *pipe, int type) {
     flags = pipe_lock_irqsave(pipe);
     if (type == FD_TYPE_PIPE_R || type == FD_TYPE_PIPE_RW) pipe->readers++;
     if (type == FD_TYPE_PIPE_W || type == FD_TYPE_PIPE_RW) pipe->writers++;
-    if (pipe->named_node) {
-        waitq_wake_all(&pipe->read_waitq);
-        waitq_wake_all(&pipe->write_waitq);
-    }
     pipe_unlock_irqrestore(pipe, flags);
 }
 
-static inline int pipe_release_reference(pipe_t *pipe, int type) {
-    uint64_t flags;
-    int release;
-
-    if (!pipe) return 0;
-    flags = pipe_lock_irqsave(pipe);
-    if ((type == FD_TYPE_PIPE_R || type == FD_TYPE_PIPE_RW) &&
-        pipe->readers > 0) pipe->readers--;
-    if ((type == FD_TYPE_PIPE_W || type == FD_TYPE_PIPE_RW) &&
-        pipe->writers > 0) pipe->writers--;
-    if (pipe->writers == 0) waitq_wake_all(&pipe->read_waitq);
-    if (pipe->readers == 0) waitq_wake_all(&pipe->write_waitq);
-    release = pipe->readers <= 0 && pipe->writers <= 0;
-    pipe_unlock_irqrestore(pipe, flags);
-    descriptor_ready_notify_key((uint64_t)(uintptr_t)pipe);
-    return release;
-}
-
-pipe_t *pipe_named_open(struct vfs_node *node, int type);
-void pipe_destroy_if_unused(pipe_t *pipe);
+void pipe_release_reference(pipe_t *pipe, int type);
+int pipe_has_hangup(pipe_t *pipe, uint64_t writer_opens);
 
 #endif

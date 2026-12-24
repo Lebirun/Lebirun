@@ -258,6 +258,7 @@ static void copy_string(char *dest, const char *src, int max) {
 
 static char kern_hostname[65] = NODENAME;
 static char kern_domainname[65] = "localdomain";
+static spinlock_t hostname_lock;
 
 static int sys_uname(struct utsname *buf) {
     struct utsname value;
@@ -268,7 +269,9 @@ static int sys_uname(struct utsname *buf) {
     if (!buf) return -EFAULT;
     memset(&value, 0, sizeof(value));
     copy_string(value.sysname, OS_NAME, 65);
+    spin_lock(&hostname_lock);
     copy_string(value.nodename, kern_hostname, 65);
+    spin_unlock(&hostname_lock);
     copy_string(value.release, OS_VERSION, 65);
     
     len = 0;
@@ -394,12 +397,6 @@ static int sys_prlimit64(int pid, int resource, const struct rlimit *new_limit, 
         return -ESRCH;
     }
     
-    if (old_limit) {
-        old_value.rlim_cur = task_rlimit_get(current_task, resource, 0);
-        old_value.rlim_max = task_rlimit_get(current_task, resource, 1);
-        if (copy_to_user(old_limit, &old_value, sizeof(old_value)) < 0)
-            return -EFAULT;
-    }
     if (new_limit) {
         if (copy_from_user(&new_value, new_limit, sizeof(new_value)) < 0)
             return -EFAULT;
@@ -407,6 +404,14 @@ static int sys_prlimit64(int pid, int resource, const struct rlimit *new_limit, 
         old_maximum = task_rlimit_get(current_task, resource, 1);
         if (new_value.rlim_max > old_maximum && current_task->euid != 0)
             return -EPERM;
+    }
+    if (old_limit) {
+        old_value.rlim_cur = task_rlimit_get(current_task, resource, 0);
+        old_value.rlim_max = task_rlimit_get(current_task, resource, 1);
+        if (copy_to_user(old_limit, &old_value, sizeof(old_value)) < 0)
+            return -EFAULT;
+    }
+    if (new_limit) {
         if (task_rlimit_set(current_task, resource, new_value.rlim_cur,
                             new_value.rlim_max) < 0) return -ENOMEM;
     }
@@ -964,12 +969,6 @@ static int sys_nanosleep(uint64_t arg0, uint64_t arg1, uint64_t arg2,
                 return -EFAULT;
         }
         return -EINTR;
-    }
-
-    if (rem) {
-        memset(&remaining, 0, sizeof(remaining));
-        if (copy_to_user(rem, &remaining, sizeof(remaining)) != 0)
-            return -EFAULT;
     }
 
     return 0;
@@ -1572,22 +1571,31 @@ static int sys_sched_getaffinity(int pid, int len, const char *mask_ptr) {
 }
 
 static int hostname_set(char *dst, const char *src, size_t len) {
-    if (!src || len == 0 || len > 64) return -EINVAL;
+    char name[64];
+
+    if (len > sizeof(name)) return -EINVAL;
     if (current_task && current_task->uid != 0 && current_task->euid != 0)
         return -EPERM;
-    if (copy_from_user(dst, src, len) < 0) return -EFAULT;
+    if (len && copy_from_user(name, src, len) < 0) return -EFAULT;
+    spin_lock(&hostname_lock);
+    memcpy(dst, name, len);
     dst[len] = '\0';
+    spin_unlock(&hostname_lock);
     return 0;
 }
 
 static int hostname_get(char *dst, const char *src, size_t len) {
+    char name[65];
     size_t have;
     size_t copy;
 
     if (!dst || len == 0) return -EINVAL;
+    spin_lock(&hostname_lock);
     have = strlen(src) + 1;
     copy = have < len ? have : len;
-    if (copy_to_user(dst, src, copy) < 0) return -EFAULT;
+    memcpy(name, src, copy);
+    spin_unlock(&hostname_lock);
+    if (copy_to_user(dst, name, copy) < 0) return -EFAULT;
     return 0;
 }
 

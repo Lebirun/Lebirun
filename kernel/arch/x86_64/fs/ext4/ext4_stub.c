@@ -68,9 +68,11 @@ int ext4_vfs_symlink_node(const char *target, const char *linkpath,
     return -1;
 }
 
-int ext4_vfs_link_node(const char *oldpath, const char *newpath) {
-    (void)oldpath;
-    (void)newpath;
-    return -1;
+int ext4_vfs_link_node(vfs_node_t *source, vfs_node_t *parent,
+                       const char *name) {
+    (void)source;
+    (void)parent;
+    (void)name;
+    return -95;
 }
 #endif

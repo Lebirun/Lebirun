@@ -407,9 +407,7 @@ static void socket_release_pending_fd(task_fd_t *fd) {
             pty_close_slave(endpoint);
     } else if (FD_TYPE_IS_PIPE(fd->type) && fd->private_data) {
         pipe = (pipe_t *)fd->private_data;
-        if (pipe_release_reference(pipe, fd->type)) {
-            pipe_destroy_if_unused(pipe);
-        }
+        pipe_release_reference(pipe, fd->type);
     } else if (fd->type == FD_TYPE_SOCKET && fd->private_data) {
         socket_idx = (int)((uintptr_t)fd->private_data - 1);
         socket_release_index(socket_idx, 0);

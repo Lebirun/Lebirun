@@ -1407,7 +1407,7 @@ static int event_descriptor_poll_entry(int fd, const task_fd_t *descriptor,
         events = 0;
         if (descriptor->type != FD_TYPE_PIPE_W) {
             if (pipe->count) events |= EPOLLIN;
-            if (!pipe->writers) events |= EPOLLIN | EPOLLHUP;
+            if (pipe_has_hangup(pipe, descriptor->offset)) events |= EPOLLHUP;
         }
         if (descriptor->type != FD_TYPE_PIPE_R) {
             if (!pipe->readers) events |= EPOLLERR;

@@ -949,7 +949,8 @@ int ramfs_link_node(vfs_node_t *source, vfs_node_t *parent,
     ramfs_lock();
     inode = ramfs_inode((ramfs_node_t *)source->private_data);
     directory = (ramfs_node_t *)parent->private_data;
-    if (!inode || !directory || inode->type != RAMFS_NODE_FILE ||
+    if (!inode || !directory ||
+        (inode->type != RAMFS_NODE_FILE && inode->type != RAMFS_NODE_SYMLINK) ||
         directory->type != RAMFS_NODE_DIR) {
         ramfs_unlock();
         return RAMFS_ERR_INVAL;
@@ -972,7 +973,7 @@ int ramfs_link_node(vfs_node_t *source, vfs_node_t *parent,
         ramfs_unlock();
         return RAMFS_ERR_NOMEM;
     }
-    entry->type = RAMFS_NODE_FILE;
+    entry->type = inode->type;
     entry->link_target = inode;
     entry->hardlinks = inode->hardlinks;
     inode->hardlinks = entry;

@@ -1069,48 +1069,25 @@ int ext4_vfs_symlink_node(const char *target, const char *linkpath, uint64_t fla
     return ret;
 }
 
-int ext4_vfs_link_node(const char *oldpath, const char *newpath) {
-    char *parent_path;
-    char name[EXT4_NAME_LEN + 1];
-    vfs_node_t *source;
-    vfs_node_t *parent;
+int ext4_vfs_link_node(vfs_node_t *source, vfs_node_t *parent,
+                       const char *name) {
     ext4_vfs_private_t *source_priv;
     ext4_vfs_private_t *parent_priv;
     int result;
 
-    if (!oldpath || !newpath) return -1;
-    source = vfs_namei(oldpath);
-    if (!source || !source->private_data ||
-        VFS_GET_TYPE(source->flags) == VFS_DIRECTORY) {
-        if (source) vfs_release(source);
-        return -1;
-    }
-    if (ext4_split_vfs_path(newpath, &parent_path, name) != 0) {
-        vfs_release(source);
-        return -1;
-    }
-    parent = vfs_namei(parent_path);
-    kfree(parent_path);
-    if (!parent || !parent->private_data ||
-        VFS_GET_TYPE(parent->flags) != VFS_DIRECTORY) {
-        if (parent) vfs_release(parent);
-        vfs_release(source);
-        return -1;
-    }
-    source_priv = (ext4_vfs_private_t *)source->private_data;
-    parent_priv = (ext4_vfs_private_t *)parent->private_data;
-    if (source_priv->fs != parent_priv->fs || source_priv->fs->read_only) {
-        vfs_release(parent);
-        vfs_release(source);
-        return -1;
-    }
+    if (source->ops != &ext4_node_ops || parent->ops != &ext4_node_ops)
+        return -95;
+    if (strlen(name) > EXT4_NAME_LEN) return -36;
+    source_priv = source->private_data;
+    parent_priv = parent->private_data;
+    if (source_priv->fs != parent_priv->fs) return -18;
+    if (source_priv->fs->read_only) return -30;
+
     mutex_lock(&source_priv->fs->lock);
     result = ext4_link_file(source_priv->fs, source_priv->ino,
                             parent_priv->ino, name);
     mutex_unlock(&source_priv->fs->lock);
-    vfs_release(parent);
-    vfs_release(source);
-    return result;
+    return result == -1 ? -5 : result;
 }
 
 static int ext4_vfs_unlink(vfs_node_t *parent, const char *name) {

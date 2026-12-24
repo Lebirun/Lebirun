@@ -18,77 +18,147 @@ extern void file_locks_release_process_node(pid_t owner, vfs_node_t *node);
 
 #define VFS_BLOCK_IO_CHUNK 65536
 
-static pipe_t *named_pipe_head;
+typedef struct named_pipe {
+    pipe_t pipe;
+    struct named_pipe *next;
+    uint64_t reader_opens;
+    uint64_t writer_opens;
+} named_pipe_t;
+
+static named_pipe_t *named_pipe_head;
 static spinlock_t named_pipe_lock;
 
-pipe_t *pipe_named_open(vfs_node_t *node, int type) {
+static int pipe_named_open(vfs_node_t *node, int type, int nonblocking,
+                           pipe_t **result, uint64_t *writer_opens) {
+    named_pipe_t *entry;
+    named_pipe_t *created;
     pipe_t *pipe;
-    pipe_t *created;
+    uint64_t *peer_opens;
+    uint64_t opens;
+    uint64_t flags;
+    wait_queue_t *queue;
+    int wait;
 
-    if (!node || VFS_GET_TYPE(node->flags) != VFS_PIPE) return NULL;
-    spin_lock(&named_pipe_lock);
-    pipe = named_pipe_head;
-    while (pipe) {
-        if (pipe->named_node == node) {
-            pipe_retain_reference(pipe, type);
-            spin_unlock(&named_pipe_lock);
-            return pipe;
+    created = NULL;
+    for (;;) {
+        spin_lock(&named_pipe_lock);
+        for (entry = named_pipe_head; entry; entry = entry->next) {
+            if (entry->pipe.named_node == node) break;
         }
-        pipe = pipe->named_next;
-    }
-    spin_unlock(&named_pipe_lock);
-    created = (pipe_t *)kmalloc(sizeof(pipe_t));
-    if (!created) return NULL;
-    memset(created, 0, sizeof(*created));
-    waitq_init(&created->read_waitq);
-    waitq_init(&created->write_waitq);
-    spinlock_init(&created->lock);
-    created->named_node = node;
-    vfs_open(node, 0);
-    spin_lock(&named_pipe_lock);
-    pipe = named_pipe_head;
-    while (pipe) {
-        if (pipe->named_node == node) {
-            pipe_retain_reference(pipe, type);
+        if (entry) break;
+        if (type == FD_TYPE_PIPE_W && nonblocking) {
             spin_unlock(&named_pipe_lock);
-            vfs_close(node);
-            kfree(created);
-            return pipe;
+            return -ENXIO;
         }
-        pipe = pipe->named_next;
+        if (created) {
+            entry = created;
+            created = NULL;
+            entry->next = named_pipe_head;
+            named_pipe_head = entry;
+            break;
+        }
+        spin_unlock(&named_pipe_lock);
+        created = kmalloc(sizeof(*created));
+        if (!created) return -ENOMEM;
+        memset(created, 0, sizeof(*created));
+        waitq_init(&created->pipe.read_waitq);
+        waitq_init(&created->pipe.write_waitq);
+        spinlock_init(&created->pipe.lock);
+        created->pipe.named_node = node;
+        vfs_open(node, 0);
     }
-    created->named_next = named_pipe_head;
-    named_pipe_head = created;
-    pipe_retain_reference(created, type);
+
+    pipe = &entry->pipe;
+    flags = pipe_lock_irqsave(pipe);
+    if (type == FD_TYPE_PIPE_W && nonblocking && !pipe->readers) {
+        pipe_unlock_irqrestore(pipe, flags);
+        spin_unlock(&named_pipe_lock);
+        return -ENXIO;
+    }
+    wait = !nonblocking &&
+           ((type == FD_TYPE_PIPE_R && !pipe->writers) ||
+            (type == FD_TYPE_PIPE_W && !pipe->readers));
+    peer_opens = type == FD_TYPE_PIPE_R ? &entry->writer_opens : &entry->reader_opens;
+    opens = *peer_opens;
+    *writer_opens = entry->writer_opens - (pipe->writers > 0);
+    if (type != FD_TYPE_PIPE_W) {
+        pipe->readers++;
+        entry->reader_opens++;
+        waitq_wake_all(&pipe->write_waitq);
+    }
+    if (type != FD_TYPE_PIPE_R) {
+        pipe->writers++;
+        entry->writer_opens++;
+        waitq_wake_all(&pipe->read_waitq);
+    }
+    pipe_unlock_irqrestore(pipe, flags);
     spin_unlock(&named_pipe_lock);
-    return created;
+    if (created) {
+        vfs_close(node);
+        kfree(created);
+    }
+    descriptor_ready_notify_key((uint64_t)(uintptr_t)pipe);
+    if (wait) {
+        queue = type == FD_TYPE_PIPE_R ? &pipe->read_waitq : &pipe->write_waitq;
+        flags = pipe_lock_irqsave(pipe);
+        while (*peer_opens == opens) {
+            lock_scheduler();
+            waitq_add(queue, current_task);
+            if (task_has_pending_signals()) wake_task(current_task);
+            unlock_scheduler();
+            pipe_unlock_irqrestore(pipe, flags);
+            schedule();
+            if (task_has_pending_signals()) {
+                pipe_release_reference(pipe, type);
+                return -EINTR;
+            }
+            flags = pipe_lock_irqsave(pipe);
+        }
+        pipe_unlock_irqrestore(pipe, flags);
+    }
+    *result = pipe;
+    return 0;
 }
 
-void pipe_destroy_if_unused(pipe_t *pipe) {
-    pipe_t **link;
+int pipe_has_hangup(pipe_t *pipe, uint64_t writer_opens) {
+    return !pipe->writers &&
+           (!pipe->named_node || ((named_pipe_t *)pipe)->writer_opens != writer_opens);
+}
+
+void pipe_release_reference(pipe_t *pipe, int type) {
+    named_pipe_t **link;
+    named_pipe_t *entry;
     vfs_node_t *node;
     uint64_t flags;
-    int unused;
+    uint64_t key;
+    int last;
 
     if (!pipe) return;
-    spin_lock(&named_pipe_lock);
-    flags = pipe_lock_irqsave(pipe);
-    unused = pipe->readers <= 0 && pipe->writers <= 0;
-    pipe_unlock_irqrestore(pipe, flags);
-    if (!unused) {
-        spin_unlock(&named_pipe_lock);
-        return;
-    }
+    key = (uint64_t)(uintptr_t)pipe;
     node = pipe->named_node;
+    if (node) spin_lock(&named_pipe_lock);
+    flags = pipe_lock_irqsave(pipe);
+    if (type != FD_TYPE_PIPE_W) pipe->readers--;
+    if (type != FD_TYPE_PIPE_R) pipe->writers--;
+    if (!pipe->writers) waitq_wake_all(&pipe->read_waitq);
+    if (!pipe->readers) waitq_wake_all(&pipe->write_waitq);
+    last = !pipe->readers && !pipe->writers;
+    pipe_unlock_irqrestore(pipe, flags);
     if (node) {
-        link = &named_pipe_head;
-        while (*link && *link != pipe) link = &(*link)->named_next;
-        if (*link == pipe) *link = pipe->named_next;
+        if (last) {
+            entry = (named_pipe_t *)pipe;
+            link = &named_pipe_head;
+            while (*link != entry) link = &(*link)->next;
+            *link = entry->next;
+        }
+        spin_unlock(&named_pipe_lock);
     }
-    spin_unlock(&named_pipe_lock);
-    if (pipe->buffer) kfree(pipe->buffer);
-    if (node) vfs_close(node);
-    kfree(pipe);
+    descriptor_ready_notify_key(key);
+    if (last) {
+        kfree(pipe->buffer);
+        if (node) vfs_close(node);
+        kfree(pipe);
+    }
 }
 
 int vfs_check_perm(vfs_node_t *node, int want) {
@@ -196,9 +266,9 @@ int syscall_vfs_open_resolved(char *path, int flags, int mode) {
     int pipe_type;
     int want;
     int perm_ret;
-    uint64_t pipe_flags;
     uint64_t mount_flags;
     uint64_t offset;
+    uint64_t writer_opens;
     int created;
     int locked;
 
@@ -317,69 +387,32 @@ int syscall_vfs_open_resolved(char *path, int flags, int mode) {
         return perm_ret;
     }
 
-    if (VFS_GET_TYPE(node->flags) == VFS_PIPE) {
-        if ((flags & 0x3) == VFS_O_WRONLY) pipe_type = FD_TYPE_PIPE_W;
-        else if ((flags & 0x3) == VFS_O_RDWR) pipe_type = FD_TYPE_PIPE_RW;
-        else pipe_type = FD_TYPE_PIPE_R;
-        pipe = pipe_named_open(node, pipe_type);
-        if (!pipe) {
-            vfs_release(node);
-            return -ENOMEM;
-        }
-        pipe_flags = pipe_lock_irqsave(pipe);
-        if (pipe_type == FD_TYPE_PIPE_W && pipe->readers == 0 &&
-            (flags & VFS_O_NONBLOCK)) {
-            pipe_unlock_irqrestore(pipe, pipe_flags);
-            pipe_release_reference(pipe, pipe_type);
-            pipe_destroy_if_unused(pipe);
-            vfs_release(node);
-            return -ENXIO;
-        }
-        while (!(flags & VFS_O_NONBLOCK) &&
-               ((pipe_type == FD_TYPE_PIPE_R && pipe->writers == 0) ||
-                (pipe_type == FD_TYPE_PIPE_W && pipe->readers == 0))) {
-            lock_scheduler();
-            if (pipe_type == FD_TYPE_PIPE_R)
-                waitq_add(&pipe->read_waitq, current_task);
-            else
-                waitq_add(&pipe->write_waitq, current_task);
-            if (task_has_pending_signals()) wake_task(current_task);
-            unlock_scheduler();
-            pipe_unlock_irqrestore(pipe, pipe_flags);
-            schedule();
-            if (task_has_pending_signals()) {
-                pipe_release_reference(pipe, pipe_type);
-                pipe_destroy_if_unused(pipe);
-                vfs_release(node);
-                return -EINTR;
-            }
-            pipe_flags = pipe_lock_irqsave(pipe);
-        }
-        pipe_unlock_irqrestore(pipe, pipe_flags);
-        locked = task_fd_lock(current_task);
-        fd = task_fd_alloc_from(0);
-        if (fd < 0) {
-            task_fd_unlock(locked);
-            pipe_release_reference(pipe, pipe_type);
-            pipe_destroy_if_unused(pipe);
-            vfs_release(node);
-            return fd;
-        }
-        current_task->fds[fd].type = pipe_type;
-        current_task->fds[fd].node = node;
-        current_task->fds[fd].private_data = pipe;
-        current_task->fds[fd].flags = (uint64_t)flags;
-        task_fd_unlock(locked);
-        vfs_release(node);
-        return fd;
-    }
-
     locked = task_fd_lock(current_task);
     fd = task_fd_reserve(current_task);
     task_fd_unlock(locked);
     if (fd < 0) {
         vfs_release(node);
         return -EMFILE;
+    }
+
+    if (VFS_GET_TYPE(node->flags) == VFS_PIPE) {
+        if ((flags & 0x3) == VFS_O_WRONLY) pipe_type = FD_TYPE_PIPE_W;
+        else if ((flags & 0x3) == VFS_O_RDWR) pipe_type = FD_TYPE_PIPE_RW;
+        else pipe_type = FD_TYPE_PIPE_R;
+        vfs_open(node, 0);
+        ret = pipe_named_open(node, pipe_type, flags & VFS_O_NONBLOCK,
+                              &pipe, &writer_opens);
+        vfs_close(node);
+        if (ret < 0) goto discard_fd;
+        locked = task_fd_lock(current_task);
+        current_task->fds[fd].type = pipe_type;
+        current_task->fds[fd].node = node;
+        current_task->fds[fd].private_data = pipe;
+        current_task->fds[fd].flags = (uint64_t)flags;
+        current_task->fds[fd].offset = writer_opens;
+        __atomic_store_n(&current_task->fds[fd].in_use, 1, __ATOMIC_RELEASE);
+        task_fd_unlock(locked);
+        return fd;
     }
 
     if ((flags & VFS_O_TRUNC) && node->ops && node->ops->truncate) {
@@ -414,14 +447,8 @@ discard_fd:
 
 static int sys_vfs_open(uint64_t path_ptr, uint64_t flags_arg,
                         uint64_t mode_arg) {
-    uint64_t path_addr;
-    char *path;
-
-    path_addr = path_ptr;
-    if (path_addr >= KERNEL_VMA || path_addr < 0x1000) return -EFAULT;
-    path = resolve_cwd_path_alloc((const char *)path_addr);
-    if (!path) return -EFAULT;
-    return syscall_vfs_open_resolved(path, (int)flags_arg, (int)mode_arg);
+    return syscall_openat(-100, (const char *)(uintptr_t)path_ptr,
+                          (int)flags_arg, (int)mode_arg);
 }
 
 static int vfs_close_fd(int fd) {
@@ -451,11 +478,7 @@ static int vfs_close_fd(int fd) {
     last = task_fd_position_release(tfd);
     if (FD_TYPE_IS_PIPE(tfd->type)) {
         p = (pipe_t *)tfd->private_data;
-        if (p) {
-            if (pipe_release_reference(p, tfd->type)) {
-                pipe_destroy_if_unused(p);
-            }
-        }
+        pipe_release_reference(p, tfd->type);
         memset(tfd, 0, sizeof(*tfd));
         task_fd_reclaim_unused(current_task);
         return 0;

@@ -734,8 +734,7 @@ uint64_t task_fd_status_flags(task_fd_t *fd) {
 
     if (!fd) return 0;
     flags = fd->flags;
-    if (fd->ref_count <= 1 ||
-        (fd->type != FD_TYPE_FILE && !FD_TYPE_IS_PIPE(fd->type))) return flags;
+    if (fd->ref_count <= 1) return flags;
     spin_lock(&fd_pos_lock);
     entry = fd_pos_lookup(fd->ref_count);
     if (entry)
@@ -751,8 +750,7 @@ void task_fd_set_status_flags(task_fd_t *fd, uint64_t flags) {
     flags &= VFS_O_APPEND | VFS_O_NONBLOCK;
     spin_lock(&fd_pos_lock);
     fd->flags = (fd->flags & ~(uint64_t)(VFS_O_APPEND | VFS_O_NONBLOCK)) | flags;
-    if (fd->ref_count > 1 &&
-        (fd->type == FD_TYPE_FILE || FD_TYPE_IS_PIPE(fd->type))) {
+    if (fd->ref_count > 1) {
         entry = fd_pos_lookup(fd->ref_count);
         if (entry) entry->status = flags;
     }
@@ -791,7 +789,8 @@ int task_fd_position_share(task_fd_t *source, task_fd_t *copy) {
     int group;
 
     if (!source || !copy || source->type != copy->type ||
-        (source->type != FD_TYPE_FILE && !FD_TYPE_IS_PIPE(source->type))) return 0;
+        (source->type != FD_TYPE_FILE && !FD_TYPE_IS_PIPE(source->type) &&
+         !FD_TYPE_IS_PTY(source->type))) return 0;
     group = fd_pos_group(source);
     if (group < 0) return group;
     copy->ref_count = group;
@@ -803,8 +802,7 @@ int task_fd_position_release(task_fd_t *fd) {
     fd_pos_t *empty;
     size_t index;
 
-    if ((fd->type != FD_TYPE_FILE && !FD_TYPE_IS_PIPE(fd->type)) ||
-        fd->ref_count <= 1) return 1;
+    if (fd->ref_count <= 1) return 1;
     empty = NULL;
     spin_lock(&fd_pos_lock);
     entry = fd_pos_lookup(fd->ref_count);
@@ -893,11 +891,7 @@ void task_fd_close_all(task_t *task) {
             event_descriptor_release(tfd);
         } else if (FD_TYPE_IS_PIPE(tfd->type)) {
             p = (pipe_t *)tfd->private_data;
-            if (p) {
-                if (pipe_release_reference(p, tfd->type)) {
-                    pipe_destroy_if_unused(p);
-                }
-            }
+            pipe_release_reference(p, tfd->type);
         } else if (FD_TYPE_IS_PTY(tfd->type)) {
             endpoint = (int)(uintptr_t)tfd->private_data;
             if (tfd->type == FD_TYPE_PTY_MASTER)
@@ -943,11 +937,7 @@ void task_fd_close_cloexec(task_t *task) {
             event_descriptor_release(tfd);
         } else if (FD_TYPE_IS_PIPE(tfd->type)) {
             p = (pipe_t *)tfd->private_data;
-            if (p) {
-                if (pipe_release_reference(p, tfd->type)) {
-                    pipe_destroy_if_unused(p);
-                }
-            }
+            pipe_release_reference(p, tfd->type);
         } else if (FD_TYPE_IS_PTY(tfd->type)) {
             endpoint = (int)(uintptr_t)tfd->private_data;
             if (tfd->type == FD_TYPE_PTY_MASTER)

@@ -766,7 +766,7 @@ int ext4_link_file(ext4_fs_t *fs, uint32_t ino, uint32_t parent_ino,
     uint8_t file_type;
 
     if (!fs || !name) return -1;
-    if (ext4_dir_lookup(fs, parent_ino, name, &existing) == 0) return -1;
+    if (ext4_dir_lookup(fs, parent_ino, name, &existing) == 0) return -17;
     ic = ext4_get_inode(fs, ino);
     if (!ic) return -1;
     if ((ic->inode.i_mode & 0xF000) == EXT4_S_IFDIR ||

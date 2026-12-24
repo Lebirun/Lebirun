@@ -426,11 +426,7 @@ static void fd_release_entry(task_fd_t *tfd) {
 
     memset(tfd, 0, sizeof(*tfd));
 
-    if (pipe_to_release) {
-        if (pipe_release_reference(pipe_to_release, pipe_type)) {
-            pipe_destroy_if_unused(pipe_to_release);
-        }
-    }
+    pipe_release_reference(pipe_to_release, pipe_type);
 
     if (node_to_close) {
         vfs_close(node_to_close);
@@ -511,6 +507,8 @@ static int fd_dup_from(int oldfd, int minfd, int flags) {
 static int fd_dup2(int oldfd, int newfd, int flags) {
     if (!task_fd_get(current_task, oldfd) || newfd < 0) return -EBADF;
     if (oldfd == newfd) return newfd;
+    if ((unsigned long)newfd >= task_rlimit_get(current_task, 7, 0))
+        return -EBADF;
     if (newfd >= current_task->fds_capacity &&
         task_fd_ensure_capacity(current_task, newfd) != 0) return -EMFILE;
     if (!fd_table[newfd].in_use && fd_table[newfd].identity) return -EBUSY;
@@ -752,17 +750,12 @@ static int sys_stat(uint64_t path_ptr, const char *buf_ptr, int unused) {
                            (const char *)(uintptr_t)path_ptr,
                            (uint64_t)(uintptr_t)buf_ptr, 0);
 }
-static int sys_fstat(int fd, const char *buf_ptr, int unused) {
-    struct kernel_stat kst;
-    struct kernel_stat *st = &kst;
+static int fd_stat_locked(int fd, struct kernel_stat *st) {
     int pty_fd;
     vfs_node_t *node;
     uint64_t node_address;
 
-    (void)unused;
-    if (!current_task) return -ESRCH;
     if (fd < 0 || fd >= current_task->fds_capacity || !fd_table[fd].in_use) return -EBADF;
-    if (!buf_ptr) return -EFAULT;
     memset(st, 0, sizeof(struct kernel_stat));
     
     if (fd_table[fd].type == FD_TYPE_STDIN ||
@@ -840,7 +833,28 @@ static int sys_fstat(int fd, const char *buf_ptr, int unused) {
     
     return -EBADF;
 done:
-    return copy_to_user((void *)buf_ptr, st, sizeof(*st)) < 0 ? -EFAULT : 0;
+    return 0;
+}
+
+int vfs_fd_stat(int fd, struct kernel_stat *st) {
+    int locked;
+    int result;
+
+    if (!current_task) return -ESRCH;
+    locked = task_fd_lock(current_task);
+    result = fd_stat_locked(fd, st);
+    task_fd_unlock(locked);
+    return result;
+}
+
+static int sys_fstat(int fd, const char *buf_ptr, int unused) {
+    struct kernel_stat st;
+    int result;
+
+    (void)unused;
+    result = vfs_fd_stat(fd, &st);
+    if (result < 0) return result;
+    return copy_to_user((void *)buf_ptr, &st, sizeof(st)) < 0 ? -EFAULT : 0;
 }
 
 static int64_t sys_lseek_new(int fd, const char *offset_ptr, int whence) {
@@ -1584,7 +1598,8 @@ static int sys_fcntl(int fd, const char *cmd_ptr, uint64_t arg_value) {
         case F_DUPFD:
         case F_DUPFD_CLOEXEC:
             minfd = arg;
-            if (minfd < 0) return -EINVAL;
+            if (minfd < 0 || (unsigned long)minfd >= task_rlimit_get(current_task, 7, 0))
+                return -EINVAL;
             locked = task_fd_lock(current_task);
             newfd = fd_dup_from(fd, minfd, cmd == F_DUPFD_CLOEXEC ? VFS_O_CLOEXEC : 0);
             task_fd_unlock(locked);
@@ -1993,14 +2008,8 @@ static int sys_pipe2(int *pipefd, int flags) {
     fd_table[rfd].private_data = p;
     fd_table[wfd].type = FD_TYPE_PIPE_W;
     fd_table[wfd].private_data = p;
-    if (flags & VFS_O_CLOEXEC) {
-        fd_table[rfd].flags |= VFS_O_CLOEXEC;
-        fd_table[wfd].flags |= VFS_O_CLOEXEC;
-    }
-    if (flags & VFS_O_NONBLOCK) {
-        fd_table[rfd].flags |= VFS_O_NONBLOCK;
-        fd_table[wfd].flags |= VFS_O_NONBLOCK;
-    }
+    fd_table[rfd].flags = flags | VFS_O_RDONLY;
+    fd_table[wfd].flags = flags | VFS_O_WRONLY;
     descriptors[0] = rfd;
     descriptors[1] = wfd;
     if (copy_to_user(pipefd, descriptors, sizeof(descriptors)) != 0) {
@@ -2016,14 +2025,28 @@ static int sys_pipe2(int *pipefd, int flags) {
 static int sys_fchdir(int fd) {
     char *resolved;
     vfs_node_t *node;
+    task_fd_t *entry;
+    int locked;
     int result;
 
     if (!current_task) return -ESRCH;
-    if (fd < 0 || fd >= current_task->fds_capacity || !fd_table[fd].in_use) return -EBADF;
-    node = (vfs_node_t *)fd_table[fd].node;
-    if (!node) return -EBADF;
-    if (VFS_GET_TYPE(node->flags) != VFS_DIRECTORY) return -ENOTDIR;
-    resolved = vfs_get_path_alloc(node);
+    locked = task_fd_lock(current_task);
+    entry = task_fd_get(current_task, fd);
+    if (!entry) {
+        task_fd_unlock(locked);
+        return -EBADF;
+    }
+    node = entry->node;
+    if (!node || VFS_GET_TYPE(node->flags) != VFS_DIRECTORY) {
+        task_fd_unlock(locked);
+        return -ENOTDIR;
+    }
+    vfs_open(node, 0);
+    task_fd_unlock(locked);
+    result = vfs_check_perm(node, VFS_PERM_EXEC);
+    resolved = result == 0 ? vfs_get_path_alloc(node) : NULL;
+    vfs_close(node);
+    if (result < 0) return result;
     if (!resolved) return -ENOENT;
     result = task_set_cwd(current_task, resolved);
     kfree(resolved);
@@ -2070,30 +2093,38 @@ static int sys_fchown(int fd, int uid, int gid) {
     return 0;
 }
 
-static int sys_fsync(int fd) {
+static int sync_fd(int fd, int data_only, int allow_fifo) {
     task_fd_t *tfd;
     vfs_node_t *node;
+    int locked;
+    int result;
 
     if (!current_task) return -ESRCH;
-    if (fd < 0 || fd >= current_task->fds_capacity) return -EBADF;
-    if (!fd_table[fd].in_use) return -EBADF;
-    tfd = &fd_table[fd];
-    if (tfd->type != FD_TYPE_FILE || !tfd->node) return -EINVAL;
-    node = (vfs_node_t *)tfd->node;
-    return vfs_sync_node(node, 0) == 0 ? 0 : -EIO;
+    locked = task_fd_lock(current_task);
+    tfd = task_fd_get(current_task, fd);
+    if (!tfd) {
+        task_fd_unlock(locked);
+        return -EBADF;
+    }
+    if ((tfd->type != FD_TYPE_FILE &&
+         !(allow_fifo && FD_TYPE_IS_PIPE(tfd->type))) || !tfd->node) {
+        task_fd_unlock(locked);
+        return -EINVAL;
+    }
+    node = tfd->node;
+    vfs_open(node, 0);
+    task_fd_unlock(locked);
+    result = vfs_sync_node(node, data_only);
+    vfs_close(node);
+    return result == 0 ? 0 : -EIO;
+}
+
+static int sys_fsync(int fd) {
+    return sync_fd(fd, 0, 0);
 }
 
 static int sys_fdatasync(int fd) {
-    task_fd_t *tfd;
-    vfs_node_t *node;
-
-    if (!current_task) return -ESRCH;
-    if (fd < 0 || fd >= current_task->fds_capacity) return -EBADF;
-    if (!fd_table[fd].in_use) return -EBADF;
-    tfd = &fd_table[fd];
-    if (tfd->type != FD_TYPE_FILE || !tfd->node) return -EINVAL;
-    node = (vfs_node_t *)tfd->node;
-    return vfs_sync_node(node, 1) == 0 ? 0 : -EIO;
+    return sync_fd(fd, 1, 0);
 }
 
 static int sys_sync(int unused1, const char *unused2, int unused3) {
@@ -2107,19 +2138,9 @@ static int sys_sync(int unused1, const char *unused2, int unused3) {
 }
 
 static int sys_syncfs(int fd, const char *unused1, int unused2) {
-    task_fd_t *tfd;
-    vfs_node_t *node;
-
     (void)unused1;
     (void)unused2;
-    if (!current_task) return -ESRCH;
-    if (fd < 0 || fd >= current_task->fds_capacity) return -EBADF;
-    if (!fd_table[fd].in_use) return -EBADF;
-    tfd = &fd_table[fd];
-    if ((tfd->type != FD_TYPE_FILE && !FD_TYPE_IS_PIPE(tfd->type)) ||
-        !tfd->node) return -EINVAL;
-    node = (vfs_node_t *)tfd->node;
-    return vfs_sync_node(node, 0) == 0 ? 0 : -EIO;
+    return sync_fd(fd, 0, 1);
 }
 
 static int sys_flock(int fd, int operation) {

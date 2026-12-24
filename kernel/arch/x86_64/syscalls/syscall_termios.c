@@ -355,11 +355,10 @@ static int ioctl_fcntl_basic_compat(int fd, int cmd, int arg) {
             else current_task->fds[fd].flags &= ~(uint64_t)VFS_O_CLOEXEC;
             return 0;
         case 3: 
-            return (int)(current_task->fds[fd].flags & ~(uint64_t)VFS_O_CLOEXEC);
+            return (int)(task_fd_status_flags(&current_task->fds[fd]) &
+                         ~(uint64_t)VFS_O_CLOEXEC);
         case 4: 
-            current_task->fds[fd].flags = (current_task->fds[fd].flags &
-                ~(uint64_t)(VFS_O_APPEND | VFS_O_NONBLOCK)) |
-                ((uint64_t)arg & (VFS_O_APPEND | VFS_O_NONBLOCK));
+            task_fd_set_status_flags(&current_task->fds[fd], (uint64_t)arg);
             return 0;
         default:
             return -EINVAL;
@@ -653,6 +652,8 @@ static int sys_ioctl(int fd, const char *request_ptr, uint64_t arg) {
     struct kernel_winsize tmp_ws;
     struct vt_stat_s tmp_vst;
     int tmp_int;
+    int locked;
+    uint64_t status_flags;
     char tmp_char;
 
     request = (uint32_t)(uintptr_t)request_ptr;
@@ -681,15 +682,22 @@ static int sys_ioctl(int fd, const char *request_ptr, uint64_t arg) {
     }
 
     if (request == FIONBIO) {
-        if (!arg || !user_access_ok((void *)(uintptr_t)arg, sizeof(int),
-                                    UACCESS_READ)) return -EFAULT;
         if (copy_from_user(&tmp_int, (void *)(uintptr_t)arg,
                            sizeof(int)) < 0) return -EFAULT;
-        tfd = &current_task->fds[fd];
-        if (tmp_int)
-            tfd->flags |= VFS_O_NONBLOCK;
-        else
-            tfd->flags &= ~VFS_O_NONBLOCK;
+        locked = task_fd_lock(current_task);
+        tfd = task_fd_get(current_task, fd);
+        if (!tfd) {
+            task_fd_unlock(locked);
+            return -EBADF;
+        }
+        tmp_int = tmp_int ? VFS_O_NONBLOCK : 0;
+        if (event_descriptor_is_entry(tfd))
+            event_descriptor_status(tfd, &tmp_int);
+        else {
+            status_flags = task_fd_status_flags(tfd) & ~(uint64_t)VFS_O_NONBLOCK;
+            task_fd_set_status_flags(tfd, status_flags | (uint64_t)tmp_int);
+        }
+        task_fd_unlock(locked);
         return 0;
     }
 

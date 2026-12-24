@@ -176,6 +176,8 @@ static int test_sata_partition_ext4_persistence(void)
     fd = CALL3(VFS_OPEN, "/mnt/ext4/persist.tmp", VFS_O_CREAT | VFS_O_EXCL | VFS_O_RDWR, 0600);
     CHECK(fd >= 0);
     CHECK(CALL3(WRITE, fd, contents, sizeof(contents) - 1) == sizeof(contents) - 1);
+    CHECK(CALL2(LINK, "/mnt/ext4/persist.tmp", "/mnt/ext4/persist.tmp") == -17);
+    CHECK(CALL1(FDATASYNC, fd) == 0);
     CHECK(CALL1(FSYNC, fd) == 0);
     CHECK(CALL1(VFS_CLOSE, fd) == 0);
     CHECK(CALL2(RENAME, "/mnt/ext4/persist.tmp", "/mnt/ext4/persisted") == 0);
@@ -282,6 +284,7 @@ static int mount_namespace_child(int ready, int release)
     fd = CALL3(VFS_OPEN, path, VFS_O_CREAT | VFS_O_EXCL | VFS_O_WRONLY, 0600);
     CHECK(fd >= 0);
     CHECK(CALL3(WRITE, fd, "private", 7) == 7 && CALL1(VFS_CLOSE, fd) == 0);
+    CHECK(CALL2(LINK, path, "/tmp/test-cross-mount-link") == -18);
     CHECK(CALL3(WRITE, ready, "r", 1) == 1 && CALL1(VFS_CLOSE, ready) == 0);
     CHECK(CALL3(READ, release, &token, 1) == 1 && token == 'g');
     CHECK(CALL1(VFS_CLOSE, release) == 0);
@@ -527,13 +530,23 @@ static int test_directory_relative_paths(void)
     CHECK(CALL3(WRITE, fd, "x", 1) == 1 && CALL1(VFS_CLOSE, fd) == 0);
     CHECK(CALL6(RENAMEAT, dir, "source", dir, "target", 0, 0) == 0);
     CHECK(CALL6(OPENAT, dir, "source", VFS_O_RDONLY, 0, 0, 0) == -2);
+    CHECK(CALL3(OPENAT, -1, "target", VFS_O_RDONLY) == -9);
+    CHECK(CALL3(OPENAT, dir, "", VFS_O_RDONLY) == -2);
+    CHECK(CALL3(VFS_OPEN, "", VFS_O_RDONLY, 0) == -2);
+    CHECK(CALL3(SYMLINKAT, "", dir, "link") == -2);
     CHECK(CALL3(SYMLINKAT, "target", dir, "link") == 0);
+    CHECK(CALL6(READLINKAT, dir, "link", data, 0, 0, 0) == -22);
     CHECK(CALL6(READLINKAT, dir, "link", data, 2, 0, 0) == 2);
     CHECK(data[0] == 't' && data[1] == 'a' && data[2] == '!');
     fd = CALL6(OPENAT, dir, "link", VFS_O_RDONLY, 0, 0, 0);
     CHECK(fd >= 0);
+    CHECK(CALL3(OPENAT, fd, "target", VFS_O_RDONLY) == -20);
+    CHECK(CALL6(LINKAT, dir, "link", dir, "hardlink", 0, 0) == 0);
+    CHECK(CALL6(READLINKAT, dir, "hardlink", data, 2, 0, 0) == 2);
     CHECK(CALL3(UNLINKAT, dir, "link", 0) == 0);
     CHECK(CALL3(UNLINKAT, dir, "target", 0) == 0);
+    CHECK(CALL3(MKNODAT, dir, "hardlink", 0010600) == -17);
+    CHECK(CALL3(UNLINKAT, dir, "hardlink", 0) == 0);
     CHECK(CALL3(READ, fd, data, 1) == 1 && data[0] == 'x');
     CHECK(CALL1(VFS_CLOSE, fd) == 0 && CALL1(VFS_CLOSE, dir) == 0);
     CHECK(CALL3(UNLINKAT, tmp, "relative-paths", AT_REMOVEDIR) == 0);
@@ -546,6 +559,7 @@ static int test_file_permissions_after_setuid(void)
     const char path[] = "/tmp/test-private";
     long child;
     long fd;
+    long directory;
     int status;
     char value;
 
@@ -553,6 +567,9 @@ static int test_file_permissions_after_setuid(void)
     CHECK(fd >= 0);
     CHECK(CALL3(WRITE, fd, "p", 1) == 1);
     CHECK(CALL3(LSEEK, fd, 0, 0) == 0);
+    CHECK(CALL2(VFS_MKDIR, "/tmp/test-private-dir", 0700) == 0);
+    directory = CALL3(VFS_OPEN, "/tmp/test-private-dir", VFS_O_DIRECTORY, 0);
+    CHECK(directory >= 0);
     child = CALL0(FORK);
     if (child == 0) {
         if (CALL1(SETUID, 1000) != 0 || CALL0(GETEUID) != 1000)
@@ -561,12 +578,16 @@ static int test_file_permissions_after_setuid(void)
             CALL1(EXIT, 2);
         if (CALL3(READ, fd, &value, 1) != 1 || value != 'p')
             CALL1(EXIT, 3);
+        if (CALL1(FCHDIR, directory) != -13)
+            CALL1(EXIT, 4);
         CALL1(EXIT, 0);
         __builtin_trap();
     }
     CHECK(child > 1);
     CHECK(wait_for_child(child, &status) == child && status == 0);
     CHECK(CALL0(GETEUID) == 0);
+    CHECK(CALL1(VFS_CLOSE, directory) == 0);
+    CHECK(CALL3(UNLINKAT, -100, "/tmp/test-private-dir", 0x200) == 0);
     CHECK(CALL1(VFS_CLOSE, fd) == 0);
     CHECK(CALL1(VFS_UNLINK, path) == 0);
     return 0;
@@ -645,8 +666,10 @@ static int test_pty_terminal_io(void)
     unsigned char data[2];
     long master;
     long slave;
+    long duplicate;
     int number;
     int unlock = 0;
+    int nonblocking = 1;
     int packet;
     int enabled;
     size_t i = 9;
@@ -664,6 +687,14 @@ static int test_pty_terminal_io(void)
     CHECK(CALL3(IOCTL, master, TIOCSPTLCK, &unlock) == 0);
     slave = CALL3(VFS_OPEN, path, VFS_O_RDWR | VFS_O_NOCTTY | VFS_O_NONBLOCK, 0);
     CHECK(slave >= 0);
+    duplicate = CALL1(DUP, slave);
+    CHECK(duplicate >= 0);
+    CHECK(CALL3(FCNTL, duplicate, 4, 0) == 0);
+    CHECK(CALL3(FCNTL, slave, 3, 0) == VFS_O_RDWR);
+    CHECK(CALL3(IOCTL, slave, FIONBIO, &nonblocking) == 0);
+    CHECK(CALL3(FCNTL, duplicate, 3, 0) == (VFS_O_RDWR | VFS_O_NONBLOCK));
+    CHECK(CALL3(READ, duplicate, data, sizeof(data)) == -11);
+    CHECK(CALL1(VFS_CLOSE, duplicate) == 0);
     CHECK(CALL3(IOCTL, slave, TCGETS, &mode) == 0);
     mode.c_lflag = (mode.c_lflag | ICANON) & ~ECHO;
     CHECK(CALL3(IOCTL, slave, TCSETS, &mode) == 0);
@@ -771,10 +802,19 @@ static int test_poll_pipe_hangup_and_invalid_fd(void)
 {
     enum { POLLNVAL = 32 };
     struct poll_fd watched[] = {{-1, POLLIN, POLLIN}, {0, POLLIN, 0}, {0, POLLIN, 0}};
+    struct __attribute__((packed)) { uint32_t events; uint64_t data; } event = {POLLIN, 1234};
+    int64_t timeout[2] = {0, 0};
+    unsigned long reads;
+    long epoll_fd;
     int ends[2];
     char byte;
 
     CHECK(CALL2(PIPE2, ends, VFS_O_NONBLOCK | VFS_O_CLOEXEC) == 0);
+    CHECK(CALL3(FCNTL, ends[0], 3, 0) == (VFS_O_RDONLY | VFS_O_NONBLOCK));
+    CHECK(CALL3(FCNTL, ends[1], 3, 0) == (VFS_O_WRONLY | VFS_O_NONBLOCK));
+    epoll_fd = CALL1(EPOLL_CREATE1, 0);
+    CHECK(epoll_fd >= 0);
+    CHECK(CALL6(EPOLL_CTL, epoll_fd, 1, ends[0], &event, 0, 0) == 0);
     CHECK(CALL3(FCNTL, ends[0], 1, 0) == 1 && CALL3(FCNTL, ends[1], 1, 0) == 1);
     CHECK(CALL3(READ, ends[0], &byte, 1) == -11);
     CHECK(CALL3(WRITE, ends[1], "p", 1) == 1);
@@ -787,8 +827,16 @@ static int test_poll_pipe_hangup_and_invalid_fd(void)
     CHECK(watched[2].returned == POLLNVAL);
     CHECK(CALL3(READ, ends[0], &byte, 1) == 1 && byte == 'p');
     CHECK(CALL3(READ, ends[0], &byte, 1) == 0);
+    CHECK(CALL3(POLL, &watched[1], 1, 0) == 1 && watched[1].returned == POLLHUP);
+    CHECK(CALL6(EPOLL_WAIT, epoll_fd, &event, 1, 0, 0, 0) == 1);
+    CHECK(event.events == POLLHUP && event.data == 1234);
+    CHECK(ends[0] < (int)(8 * sizeof(reads)));
+    reads = 1UL << ends[0];
+    CHECK(CALL6(SELECT, ends[0] + 1, &reads, 0, 0, timeout, 0) == 1);
+    CHECK(reads == (1UL << ends[0]));
     watched[1].events = 0;
     CHECK(CALL3(POLL, &watched[1], 1, 0) == 1 && watched[1].returned == POLLHUP);
+    CHECK(CALL1(VFS_CLOSE, epoll_fd) == 0);
     CHECK(CALL1(VFS_CLOSE, ends[0]) == 0);
     return 0;
 }
@@ -843,6 +891,67 @@ static int test_concurrent_pipe_writers(void)
         CHECK(counts[i] == WRITES);
         CHECK(wait_for_child(children[i], &status) == children[i] && status == 0);
     }
+    return 0;
+}
+
+static int test_named_pipe_open_and_hangup(void)
+{
+    const char directory[] = "/tmp/leb-fifo-test";
+    const char path[] = "/tmp/leb-fifo-test/pipe";
+    struct poll_fd watched;
+    long reader;
+    long writer;
+    long child;
+    long waited;
+    int status;
+    int i;
+    char byte;
+
+    CHECK(CALL2(VFS_MKDIR, directory, 0700) == 0);
+    CHECK(CALL6(VFS_MOUNT, 0, directory, "tmpfs", 0, 0, 0) == 0);
+    CHECK(CALL3(MKNODAT, -100, path, 0010600) == 0);
+    CHECK(CALL3(VFS_OPEN, path, VFS_O_WRONLY | VFS_O_NONBLOCK, 0) == -6);
+    reader = CALL3(VFS_OPEN, path, VFS_O_RDONLY | VFS_O_NONBLOCK, 0);
+    CHECK(reader >= 0);
+    watched.fd = (int)reader;
+    watched.events = POLLIN;
+    CHECK(CALL3(POLL, &watched, 1, 0) == 0 && watched.returned == 0);
+    CHECK(CALL3(READ, reader, &byte, 1) == 0);
+    writer = CALL3(VFS_OPEN, path, VFS_O_WRONLY | VFS_O_NONBLOCK, 0);
+    CHECK(writer >= 0 && CALL1(VFS_CLOSE, writer) == 0);
+    CHECK(CALL3(POLL, &watched, 1, 0) == 1 && watched.returned == POLLHUP);
+    CHECK(CALL1(VFS_CLOSE, reader) == 0);
+
+    child = CALL0(FORK);
+    if (child == 0) {
+        reader = CALL3(VFS_OPEN, path, VFS_O_RDONLY, 0);
+        status = reader < 0 || CALL3(READ, reader, &byte, 1) != 1 || byte != 'p';
+        CALL1(EXIT, status);
+        __builtin_trap();
+    }
+    CHECK(child > 1);
+    writer = -6;
+    for (i = 0; i < 200 && writer == -6; i++) {
+        writer = CALL3(VFS_OPEN, path, VFS_O_WRONLY | VFS_O_NONBLOCK, 0);
+        if (writer == -6) CALL1(SLEEP, 5);
+    }
+    if (writer >= 0) {
+        CHECK(CALL3(WRITE, writer, "p", 1) == 1);
+        CHECK(CALL1(VFS_CLOSE, writer) == 0);
+    }
+    waited = 0;
+    for (i = 0; i < 200 && waited == 0; i++) {
+        waited = CALL3(WAITPID, child, &status, 1);
+        if (waited == 0) CALL1(SLEEP, 5);
+    }
+    if (waited == 0) {
+        CALL2(KILL, child, 9);
+        CALL3(WAITPID, child, &status, 0);
+    }
+    CHECK(writer >= 0 && waited == child && status == 0);
+    CHECK(CALL1(VFS_UNLINK, path) == 0);
+    CHECK(CALL1(VFS_UMOUNT, directory) == 0);
+    CHECK(CALL3(UNLINKAT, -100, directory, 0x200) == 0);
     return 0;
 }
 
@@ -2243,9 +2352,12 @@ static int test_event_descriptor(void)
 {
     uint64_t value;
     long fd;
+    int nonblocking = 1;
 
-    fd = CALL2(EVENTFD2, 5, VFS_O_NONBLOCK);
+    fd = CALL2(EVENTFD2, 5, 0);
     CHECK(fd >= 0);
+    CHECK(CALL3(IOCTL, fd, FIONBIO, &nonblocking) == 0);
+    CHECK(CALL3(FCNTL, fd, 3, 0) == (VFS_O_RDWR | VFS_O_NONBLOCK));
     CHECK(CALL3(READ, fd, &value, sizeof(value)) == sizeof(value) && value == 5);
     CHECK(CALL3(READ, fd, &value, sizeof(value)) == -11);
     value = 7;
@@ -2557,6 +2669,107 @@ static int test_utimensat_preserves_omitted_timestamp(void)
     CHECK(CALL6(STATX, -100, path, 0, 0x7ff, &info, 0) == 0);
     CHECK(info.access.seconds == 12345 && info.modification.seconds == 34567);
     CHECK(CALL1(VFS_CLOSE, fd) == 0 && CALL1(VFS_UNLINK, path) == 0);
+    return 0;
+}
+
+static int test_empty_path_descriptor_metadata(void)
+{
+    const char path[] = "/tmp/test-fd-metadata";
+    struct guest_statx info;
+    uint64_t raw_stat[18];
+    long fd;
+
+    fd = CALL3(VFS_OPEN, path, VFS_O_CREAT | VFS_O_EXCL | VFS_O_RDWR, 0600);
+    CHECK(fd >= 0);
+    CHECK(CALL1(VFS_UNLINK, path) == 0);
+    CHECK(CALL6(FCHOWNAT, fd, "", 1000, 1001, 0x1000, 0) == 0);
+    CHECK(CALL6(FSTATAT, fd, "", raw_stat, 0x1000, 0, 0) == 0);
+    CHECK(CALL6(STATX, fd, 0, 0x1000, 0x7ff, &info, 0) == 0);
+    CHECK(info.uid == 1000 && info.gid == 1001 && info.links == 0);
+    CHECK(CALL1(VFS_CLOSE, fd) == 0);
+    return 0;
+}
+
+static int test_descriptor_limit_and_aliased_prlimit(void)
+{
+    enum { NOFILE = 7, DUPFD = 0, TARGET = 8 };
+    uint64_t original[2];
+    uint64_t limit[2];
+    uint64_t observed[2];
+    int ends[2];
+
+    CHECK(CALL1(PIPE, ends) == 0 && ends[1] < TARGET);
+    CHECK(CALL2(DUP2, ends[0], TARGET) == TARGET);
+    CHECK(CALL6(PRLIMIT64, 0, NOFILE, 0, original, 0, 0) == 0);
+    limit[0] = TARGET;
+    limit[1] = original[1];
+    CHECK(CALL6(PRLIMIT64, 0, NOFILE, limit, limit, 0, 0) == 0);
+    CHECK(limit[0] == original[0] && limit[1] == original[1]);
+    CHECK(CALL6(PRLIMIT64, 0, NOFILE, 0, observed, 0, 0) == 0);
+    CHECK(observed[0] == TARGET && observed[1] == original[1]);
+    CHECK(CALL2(DUP2, ends[1], TARGET) == -9);
+    CHECK(CALL3(FCNTL, ends[0], DUPFD, TARGET) == -22);
+    CHECK(CALL6(PRLIMIT64, 0, NOFILE, original, 0, 0, 0) == 0);
+    CHECK(CALL1(VFS_CLOSE, TARGET) == 0);
+    CHECK(CALL1(VFS_CLOSE, ends[0]) == 0 && CALL1(VFS_CLOSE, ends[1]) == 0);
+    return 0;
+}
+
+static int test_wait_options_and_waitid_usage(void)
+{
+    enum { P_PID = 1, WEXITED = 4, WNOWAIT = 0x01000000 };
+    uint32_t info[32];
+    uint64_t usage[18];
+    long child;
+    int status;
+
+    child = CALL0(FORK);
+    if (child == 0) {
+        CALL1(EXIT, 23);
+        __builtin_trap();
+    }
+    CHECK(child > 1);
+    CHECK(CALL3(WAITPID, child, &status, 4) == -22);
+    usage[17] = UINT64_MAX;
+    CHECK(CALL6(WAITID, P_PID, child, info, WEXITED | WNOWAIT, usage, 0) == 0);
+    CHECK(info[4] == (uint32_t)child && info[6] == 23 && usage[17] != UINT64_MAX);
+    CHECK(CALL3(WAITPID, child, &status, 0) == child && status == (23 << 8));
+    return 0;
+}
+
+static int test_hostname_updates(void)
+{
+    char original[65];
+    char observed[65];
+    char *boundary;
+    long address;
+    size_t length;
+
+    CHECK(CALL2(GETHOSTNAME, original, sizeof(original)) == 0);
+    for (length = 0; original[length]; length++) {}
+    address = CALL6(MMAP2, 0, 2 * PAGE_BYTES, PROT_RW,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(address > 0);
+    boundary = (char *)(uintptr_t)address + PAGE_BYTES;
+    boundary[-1] = '!';
+    CHECK(CALL3(MPROTECT, boundary, PAGE_BYTES, 0) == 0);
+    CHECK(CALL2(SETHOSTNAME, boundary - 1, 2) == -14);
+    CHECK(CALL2(GETHOSTNAME, observed, sizeof(observed)) == 0);
+    CHECK(string_equal(observed, original));
+    CHECK(CALL2(SETHOSTNAME, "", 0) == 0);
+    CHECK(CALL2(GETHOSTNAME, observed, sizeof(observed)) == 0 && !*observed);
+    CHECK(CALL2(SETHOSTNAME, original, length) == 0);
+    CHECK(CALL2(MUNMAP, address, 2 * PAGE_BYTES) == 0);
+    return 0;
+}
+
+static int test_nanosleep_leaves_remainder_on_success(void)
+{
+    const struct guest_timespec request = {0, 1000000};
+    struct guest_timespec remaining = {42, 43};
+
+    CHECK(CALL2(NANOSLEEP, &request, &remaining) == 0);
+    CHECK(remaining.seconds == 42 && remaining.nanoseconds == 43);
     return 0;
 }
 
@@ -3017,6 +3230,8 @@ __attribute__((noreturn, used)) void guest_main(const long *stack)
     RUN(test_random_device_and_syscall);
     RUN(test_pipe_readiness_and_dup);
     RUN(test_poll_pipe_hangup_and_invalid_fd);
+    RUN(test_named_pipe_open_and_hangup);
+    RUN(test_descriptor_limit_and_aliased_prlimit);
     RUN(test_concurrent_pipe_writers);
     RUN(test_concurrent_file_append);
     RUN(test_clock_and_sleep);
@@ -3037,6 +3252,8 @@ __attribute__((noreturn, used)) void guest_main(const long *stack)
     RUN(test_file_transfer_offsets_and_eof);
     RUN(test_exec_and_wait);
     RUN(test_signal_and_reaping);
+    RUN(test_wait_options_and_waitid_usage);
+    RUN(test_nanosleep_leaves_remainder_on_success);
     RUN(test_file_mapping_writeback);
     RUN(test_concurrent_shared_mapping);
     RUN(test_shared_futex_wakeup);
@@ -3057,11 +3274,13 @@ __attribute__((noreturn, used)) void guest_main(const long *stack)
     RUN(test_pthread_mutex_lifetime);
     RUN(test_console_and_framebuffer_queries);
     RUN(test_uname_identity);
+    RUN(test_hostname_updates);
     RUN(test_clock_resolution_and_elapsed_deadline);
     RUN(test_environment_overwrite_and_unset);
     RUN(test_proc_statfs_matches_descriptor);
     RUN(test_statx_reports_link_count_and_size);
     RUN(test_utimensat_preserves_omitted_timestamp);
+    RUN(test_empty_path_descriptor_metadata);
     RUN(test_pipe_vectored_io);
     RUN(test_inotify_remove_queues_ignored);
     RUN(test_kernel_log_snapshot);

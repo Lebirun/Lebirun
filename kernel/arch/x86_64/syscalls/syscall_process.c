@@ -57,16 +57,36 @@ static int wait_status_from_exit_code(uint64_t exit_code) {
     return (int)((exit_code & 0xFF) << 8);
 }
 
+static int copy_wait_usage(uint64_t usage_ptr, const task_wait_result_t *event) {
+    struct rusage usage;
+    uint64_t frequency;
+
+    if (!usage_ptr) return 0;
+    memset(&usage, 0, sizeof(usage));
+    frequency = pit_freq ? pit_freq : 1000;
+    usage.ru_utime.tv_sec = event->utime / frequency;
+    usage.ru_utime.tv_usec = event->utime % frequency * 1000000 / frequency;
+    usage.ru_stime.tv_sec = event->stime / frequency;
+    usage.ru_stime.tv_usec = event->stime % frequency * 1000000 / frequency;
+    usage.ru_maxrss = event->maxrss;
+    usage.ru_minflt = event->minflt;
+    usage.ru_majflt = event->majflt;
+    usage.ru_nvcsw = event->nvcsw;
+    usage.ru_nivcsw = event->nivcsw;
+    return copy_to_user((void *)(uintptr_t)usage_ptr, &usage, sizeof(usage)) < 0 ?
+           -EFAULT : 0;
+}
+
 static int sys_wait4(int pid, const char *status_ptr, int options,
                      uint64_t usage_ptr) {
     task_wait_result_t event;
-    struct rusage usage;
-    uint64_t frequency;
     pid_t pgid;
     int status;
     int result;
 
     if (!current_task) return -ESRCH;
+    if (options & ~(TASK_WNOHANG | TASK_WSTOPPED | TASK_WCONTINUED | 0xe0000000U))
+        return -EINVAL;
     options &= TASK_WNOHANG | TASK_WSTOPPED | TASK_WCONTINUED;
     pgid = 0;
     if (pid == 0) pgid = current_task->pgid ? current_task->pgid : current_task->pid;
@@ -80,21 +100,7 @@ static int sys_wait4(int pid, const char *status_ptr, int options,
     status = wait_status_from_exit_code(event.status);
     if (status_ptr && copy_to_user((void *)status_ptr, &status, sizeof(status)) < 0)
         return -EFAULT;
-    if (usage_ptr) {
-        memset(&usage, 0, sizeof(usage));
-        frequency = pit_freq ? pit_freq : 1000;
-        usage.ru_utime.tv_sec = event.utime / frequency;
-        usage.ru_utime.tv_usec = event.utime % frequency * 1000000 / frequency;
-        usage.ru_stime.tv_sec = event.stime / frequency;
-        usage.ru_stime.tv_usec = event.stime % frequency * 1000000 / frequency;
-        usage.ru_maxrss = event.maxrss;
-        usage.ru_minflt = event.minflt;
-        usage.ru_majflt = event.majflt;
-        usage.ru_nvcsw = event.nvcsw;
-        usage.ru_nivcsw = event.nivcsw;
-        if (copy_to_user((void *)(uintptr_t)usage_ptr, &usage, sizeof(usage)) < 0)
-            return -EFAULT;
-    }
+    if (copy_wait_usage(usage_ptr, &event) < 0) return -EFAULT;
     return result;
 }
 
@@ -114,7 +120,7 @@ struct siginfo_k {
 };
 
 static int sys_waitid(int idtype, const char *id_ptr, uint64_t infop,
-                      int options) {
+                      int options, uint64_t usage_ptr) {
     int id;
     int pid;
     pid_t pgid;
@@ -143,6 +149,7 @@ static int sys_waitid(int idtype, const char *id_ptr, uint64_t infop,
     }
     r = task_wait_child(pid, pgid, options, &event);
     if (r < 0) return r;
+    if (r > 0 && copy_wait_usage(usage_ptr, &event) < 0) return -EFAULT;
     memset(&local_info, 0, sizeof(local_info));
     if (r > 0) {
         local_info.si_signo = 17;

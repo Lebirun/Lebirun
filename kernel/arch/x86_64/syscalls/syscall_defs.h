@@ -36,6 +36,7 @@ int syscall_user_range_present(uint64_t addr, uint64_t len,
 int vfs_check_perm(vfs_node_t *node, int want);
 int vfs_dir_write_check(vfs_node_t *dir, const char *name);
 int syscall_vfs_open_resolved(char *path, int flags, int mode);
+int syscall_openat(int dirfd, const char *path, int flags, int mode);
 int syscall_fd_read(int fd, char *buf, uint64_t len);
 int syscall_fd_write(int fd, const char *buf, uint64_t len);
 int syscall_console_readable(int console_id);
@@ -530,6 +531,7 @@ struct kernel_sigaction {
     unsigned long sa_mask;
 };
 
+int vfs_fd_stat(int fd, struct kernel_stat *st);
 int vfs_stat_path(int dirfd, const char *path, struct kernel_stat *st,
                   int flags);
 

@@ -728,10 +728,11 @@ static int __attribute__((optimize("Oz"))) sys_write_impl(
                 else
                     result = (int)pty_slave_write(pty_endpoint, stack_buf,
                                                   (size_t)chunk);
-                if (result != -EAGAIN || total || (tfd->flags & VFS_O_NONBLOCK))
+                if (result != -EAGAIN || total ||
+                    (task_fd_status_flags(tfd) & VFS_O_NONBLOCK))
                     break;
-                if (!syscall_core_interrupted())
-                    descriptor_ready_wait(generation, UINT64_MAX);
+                descriptor_ready_wait_borrowed_keys(generation, UINT64_MAX,
+                                                    NULL, 0);
                 if (syscall_core_interrupted()) {
                     result = -EINTR;
                     break;
@@ -1035,6 +1036,7 @@ static int __attribute__((optimize("Oz"))) sys_read_impl(
     uint64_t generation;
     int pty_endpoint;
     pty_read_wait_t pty_wait;
+    int nonblocking;
     int to_copy;
     uint8_t kernel_stage;
     int con_id;
@@ -1074,18 +1076,19 @@ static int __attribute__((optimize("Oz"))) sys_read_impl(
                 current_task->kernel_stage = kernel_stage;
                 return -EFAULT;
             }
+            user_access_end();
             memset(&pty_wait, 0, sizeof(pty_wait));
             pty_wait.wait_ticks = UINT64_MAX;
             for (;;) {
                 generation = descriptor_ready_generation();
+                nonblocking = task_fd_status_flags(tfd) & VFS_O_NONBLOCK;
                 if (tfd->type == FD_TYPE_PTY_MASTER)
                     result = (int)pty_master_read(pty_endpoint, stack_buf,
                                                   (size_t)to_read);
                 else
                     result = (int)pty_slave_read(pty_endpoint, stack_buf,
                                                  (size_t)to_read,
-                                                 tfd->flags & VFS_O_NONBLOCK ?
-                                                 NULL : &pty_wait);
+                                                 nonblocking ? NULL : &pty_wait);
                 if (result != -EAGAIN) {
                     if (result > 0 &&
                         copy_to_user((void *)(uintptr_t)buf_addr, stack_buf,
@@ -1096,7 +1099,7 @@ static int __attribute__((optimize("Oz"))) sys_read_impl(
                     current_task->kernel_stage = kernel_stage;
                     return result;
                 }
-                if (tfd->flags & VFS_O_NONBLOCK) {
+                if (nonblocking) {
                     current_task->kernel_stage = kernel_stage;
                     return -EAGAIN;
                 }
