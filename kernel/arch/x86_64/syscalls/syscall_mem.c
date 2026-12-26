@@ -359,9 +359,14 @@ static int64_t sys_mmap2(void *addr, size_t length, int prot, int flags, int fd,
         if ((uint64_t)addr & 0xFFFu) return -EINVAL;
         base = (uint64_t)addr;
     } else {
-        base = user_mmap_auto_base(current_task->vm->mmap_next_addr, size);
-        if (!base) return -ENOMEM;
-        current_task->vm->mmap_next_addr = base;
+        base = (uint64_t)(uintptr_t)addr & ~(PAGE_SIZE - 1);
+        if (!base || base + size < base ||
+            !user_mmap_range_valid(base, base + size - 1) ||
+            !user_range_free_mem(base, size, 0, 0)) {
+            base = user_mmap_auto_base(current_task->vm->mmap_next_addr, size);
+            if (!base) return -ENOMEM;
+            current_task->vm->mmap_next_addr = base;
+        }
     }
 
     if (base < 0x1000) return -EPERM;
@@ -827,6 +832,7 @@ static int sys_madvise(void *addr, size_t length, int advice) {
         return 0;
     }
     if (advice == MADV_WILLNEED) {
+        if (!user_range_covered_by_vmas(base, size)) return -ENOMEM;
         for (page = base; page < end; page += PAGE_SIZE) {
             for (i = 0; i < current_task->vm->file_map_count; i++) {
                 if (!current_task->vm->file_maps[i].node) continue;
@@ -918,7 +924,7 @@ static int sys_msync(void *addr, size_t length, int flags) {
     int result;
 
     result = sync_user_range(addr, length, flags, 1);
-    pfa_collect_file_pages();
+    if (result == 0 && length) pfa_collect_file_pages();
     return result;
 }
 
@@ -938,8 +944,9 @@ static int sys_mincore(void *addr, size_t length, unsigned char *vec) {
     if (base >= KERNEL_VMA || base + length < base ||
             base + length > KERNEL_VMA) return -ENOMEM;
     pages = (length + 0xFFF) / 0x1000;
-    if (!user_access_ok(vec, pages, UACCESS_WRITE)) return -EFAULT;
     if (!user_range_covered_by_vmas(base, length)) return -ENOMEM;
+    if (!user_access_ok(vec, pages, UACCESS_WRITE)) return -EFAULT;
+    user_access_end();
     done = 0;
     while (done < pages) {
         chunk = pages - done;

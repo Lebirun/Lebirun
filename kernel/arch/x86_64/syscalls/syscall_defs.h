@@ -34,9 +34,15 @@ int syscall_user_range_mapped(uint64_t addr, uint64_t len, int empty_mapped);
 int syscall_user_range_present(uint64_t addr, uint64_t len,
                                int empty_mapped, int fallback_pd);
 int vfs_check_perm(vfs_node_t *node, int want);
+int vfs_check_perm_ids(vfs_node_t *node, int want, int real_ids);
+int socket_datagram_fd(int fd);
+int socket_write_user(int fd, const char *buf, int len);
+int socket_write_vectors(int fd, const void *iov, int count);
 int vfs_dir_write_check(vfs_node_t *dir, const char *name);
 int syscall_vfs_open_resolved(char *path, int flags, int mode);
 int syscall_openat(int dirfd, const char *path, int flags, int mode);
+int syscall_fchmodat2(int dirfd, const char *path, int mode, int flags);
+int syscall_fchownat(int dirfd, const char *path, int owner, int group, int flags);
 int syscall_fd_read(int fd, char *buf, uint64_t len);
 int syscall_fd_write(int fd, const char *buf, uint64_t len);
 int syscall_console_readable(int console_id);
@@ -501,6 +507,11 @@ int syscall_faccessat(int dirfd, const char *path, int mode);
 #define SYSCALL_PTRACE 357
 #define SYSCALL_GETCPU 358
 #define SYSCALL_RMDIR 359
+#define SYSCALL_FACCESSAT2 360
+#define SYSCALL_FCHMODAT2 361
+#define SYSCALL_PREADV 10035
+#define SYSCALL_PWRITEV 10036
+#define SYSCALL_PWRITEV2 10057
 #define SYSCALL_SENDMMSG 10059
 
 #define NR_SYSCALLS 300
@@ -532,6 +543,7 @@ struct kernel_sigaction {
 };
 
 int vfs_fd_stat(int fd, struct kernel_stat *st);
+void vfs_stat_usage(vfs_node_t *node, struct kernel_stat *st);
 int vfs_stat_path(int dirfd, const char *path, struct kernel_stat *st,
                   int flags);
 

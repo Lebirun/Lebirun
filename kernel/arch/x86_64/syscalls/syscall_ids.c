@@ -644,7 +644,7 @@ static int sys_getppid(int unused1, const char *unused2, int unused3) {
 
 static int sys_getpid_impl(int unused1, const char *unused2, int unused3) {
     (void)unused1; (void)unused2; (void)unused3;
-    return current_task ? (int)current_task->pid : 0;
+    return getpid();
 }
 
 static int sys_gettid(int unused1, const char *unused2, int unused3) {

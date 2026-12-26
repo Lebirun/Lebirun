@@ -271,7 +271,8 @@ uint64_t task_allocate_id(void) {
 }
 
 pid_t getpid(void) {
-    return current_task ? (pid_t)current_task->pid : 0;
+    if (!current_task) return 0;
+    return current_task->thread ? current_task->ppid : current_task->pid;
 }
 
 int task_ptr_valid(task_t *t) {

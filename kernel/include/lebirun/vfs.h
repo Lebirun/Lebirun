@@ -33,6 +33,8 @@
 #define VFS_O_APPEND    0x0400
 #define VFS_O_NONBLOCK  0x0800
 #define VFS_O_DIRECTORY 0x10000
+#define VFS_O_NOFOLLOW  0x20000
+#define VFS_O_TMPFILE   0x410000
 #define VFS_O_CLOEXEC   0x80000
 
 #define VFS_CREATE_EXCL   (1ULL << 32)
@@ -102,6 +104,7 @@ typedef struct vfs_node_ops {
     set_times_type_t set_times;
     write_type_t writeback;
     int (*seek_sparse)(struct vfs_node *, uint64_t *offset, int whence);
+    void (*stat_usage)(struct vfs_node *, uint64_t *links, uint64_t *blocks);
 } vfs_node_ops_t;
 
 typedef struct vfs_node {
@@ -149,6 +152,9 @@ typedef struct {
     uint64_t bsize;
     uint64_t blocks;
     uint64_t bfree;
+    uint64_t reserved;
+    uint64_t files;
+    uint64_t ffree;
 } vfs_statfs_t;
 
 typedef struct vfs_fs_type {
@@ -241,6 +247,8 @@ int vfs_rename(vfs_node_t *old_parent, const char *old_name,
 vfs_node_t *vfs_namei(const char *path);
 vfs_node_t *vfs_namei_nofollow(const char *path);
 vfs_node_t *vfs_namei_error(const char *path, int follow_final, int *error);
+vfs_node_t *vfs_namei_access(const char *path, int follow_final,
+                            int real_ids, int *error);
 void vfs_block_squashfs_access(void);
 vfs_node_t *vfs_lookup(const char *path);
 void vfs_release(vfs_node_t *node);

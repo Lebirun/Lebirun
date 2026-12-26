@@ -8,6 +8,9 @@
 #define P_ALL  0
 #define P_PID  1
 #define P_PGID 2
+#define P_PIDFD 3
+
+static int pidfd_wait_pid(int fd, int *nonblocking);
 
 static void syscall_error(const char *fmt, ...) {
     char buf[256];
@@ -125,6 +128,7 @@ static int sys_waitid(int idtype, const char *id_ptr, uint64_t infop,
     int pid;
     pid_t pgid;
     int r;
+    int nonblocking;
     uint64_t exit_code;
     task_wait_result_t event;
     struct siginfo_k local_info;
@@ -135,6 +139,7 @@ static int sys_waitid(int idtype, const char *id_ptr, uint64_t infop,
         (options & ~(TASK_WEXITED | TASK_WSTOPPED | TASK_WCONTINUED |
                      TASK_WNOHANG | TASK_WNOWAIT))) return -EINVAL;
     pgid = 0;
+    nonblocking = 0;
     if (idtype == P_PID) {
         if (id <= 0) return -EINVAL;
         pid = id;
@@ -144,11 +149,16 @@ static int sys_waitid(int idtype, const char *id_ptr, uint64_t infop,
         if (id < 0) return -EINVAL;
         pid = -1;
         pgid = id ? id : (current_task->pgid ? current_task->pgid : current_task->pid);
+    } else if (idtype == P_PIDFD) {
+        pid = pidfd_wait_pid(id, &nonblocking);
+        if (pid < 0) return pid;
+        if (options & TASK_WNOHANG) nonblocking = 0;
     } else {
         return -EINVAL;
     }
-    r = task_wait_child(pid, pgid, options, &event);
+    r = task_wait_child(pid, pgid, options | (nonblocking ? TASK_WNOHANG : 0), &event);
     if (r < 0) return r;
+    if (!r && nonblocking) return -EAGAIN;
     if (r > 0 && copy_wait_usage(usage_ptr, &event) < 0) return -EFAULT;
     memset(&local_info, 0, sizeof(local_info));
     if (r > 0) {
@@ -240,7 +250,7 @@ static int sys_vfork(int unused1, const char *unused2, int unused3) {
     return sys_fork(0, NULL, 0);
 }
 
-static int sys_clone(int flags, const char *child_stack, int ptid,
+static int sys_clone(int flags, const char *child_stack, int *parent_tid,
                      uint64_t tls_base, int *child_tid, int unused) {
     registers_t *regs;
     int share_address_space;
@@ -248,6 +258,11 @@ static int sys_clone(int flags, const char *child_stack, int ptid,
     (void)unused;
     regs = current_task ? current_task->syscall_frame : NULL;
     if (!regs) return -EAGAIN;
+    if ((flags & 0x00000800) && !(flags & 0x00000100)) return -EINVAL;
+    if ((flags & 0x00010000) && !(flags & 0x00000800)) return -EINVAL;
+    if (!(flags & 0x00080000)) tls_base = current_task->tls_base;
+    if (!(flags & 0x00100000)) parent_tid = NULL;
+    if (!(flags & 0x00200000)) child_tid = NULL;
     share_address_space = !(flags & 0x00000100) ? 0 :
                           (flags & 0x00000800) ? 1 : 2;
     if (share_address_space &&
@@ -257,7 +272,7 @@ static int sys_clone(int flags, const char *child_stack, int ptid,
                           ((flags & 0x00000400) ? 4 : 0) |
                           (share_address_space && (flags & 0x00010000) ? 8 : 0),
                           (uint64_t)(uintptr_t)child_stack, tls_base,
-                          (int *)(uintptr_t)ptid, child_tid);
+                          parent_tid, child_tid);
 }
 
 struct clone_args {
@@ -286,12 +301,16 @@ static int sys_clone3(uint64_t uargs_addr, uint64_t usize, uint64_t unused2,
     int share_address_space;
 
     (void)unused2; (void)unused3; (void)unused4; (void)unused5;
-    if (usize != sizeof(args)) return -EINVAL;
-    if (uargs_addr < 0x1000 || uargs_addr >= KERNEL_VMA) return -EFAULT;
+    if (usize < offsetof(struct clone_args, set_tid)) return -EINVAL;
+    if (usize > sizeof(args)) return -E2BIG;
+    memset(&args, 0, sizeof(args));
     if (copy_from_user(&args, (const void *)(uintptr_t)uargs_addr,
-                       sizeof(args)) < 0) return -EFAULT;
+                       (size_t)usize) < 0) return -EFAULT;
     if (args.flags & ~((uint64_t)CLONE3_ALLOW_FLAGS)) return -EINVAL;
-    if (args.exit_signal > 64) return -EINVAL;
+    if (args.exit_signal > 64 || ((args.flags & 0x00010000u) && args.exit_signal))
+        return -EINVAL;
+    if ((args.flags & 0x00000800u) && !(args.flags & 0x00000100u)) return -EINVAL;
+    if ((args.flags & 0x00010000u) && !(args.flags & 0x00000800u)) return -EINVAL;
     if (args.pidfd || args.set_tid || args.set_tid_size || args.cgroup)
         return -EINVAL;
     regs = current_task ? current_task->syscall_frame : NULL;
@@ -310,17 +329,17 @@ static int sys_clone3(uint64_t uargs_addr, uint64_t usize, uint64_t unused2,
     if ((args.flags & 0x00100000u) &&
         (args.parent_tid < 0x1000 || args.parent_tid >= KERNEL_VMA))
         return -EFAULT;
-    if ((args.flags & 0x01000000u) &&
+    if ((args.flags & 0x00200000u) &&
         (args.child_tid < 0x1000 || args.child_tid >= KERNEL_VMA))
         return -EFAULT;
     return (int)task_fork(regs, share_address_space |
                           ((args.flags & 0x00000400u) ? 4 : 0) |
                           (share_address_space &&
                            (args.flags & 0x00010000u) ? 8 : 0), stack_top,
-                          (args.flags & 0x00080000u) ? args.tls : 0,
+                          (args.flags & 0x00080000u) ? args.tls : current_task->tls_base,
                           (args.flags & 0x00100000u) ?
                               (int *)(uintptr_t)args.parent_tid : NULL,
-                          (args.flags & 0x01000000u) ?
+                          (args.flags & 0x00200000u) ?
                               (int *)(uintptr_t)args.child_tid : NULL);
 }
 
@@ -377,13 +396,12 @@ static int sys_pidfd_open(int pid, unsigned int flags) {
         }
     }
     if (idx < 0) {
-        if (pidfd_capacity >= PIDFD_END_FD - PIDFD_BASE_FD ||
-            pidfd_grow() < 0) {
+        idx = pidfd_capacity;
+        if (idx >= PIDFD_END_FD - PIDFD_BASE_FD || pidfd_grow() < 0) {
             task_release_ref(target);
             mutex_unlock(&pidfd_lock);
             return -EMFILE;
         }
-        idx = pidfd_capacity / 2;
     }
     lock_scheduler();
     if (target->state == TASK_DEAD) {
@@ -396,13 +414,30 @@ static int sys_pidfd_open(int pid, unsigned int flags) {
     pidfds[idx].in_use = 1;
     pidfds[idx].pid = (pid_t)pid;
     pidfds[idx].owner_pid = current_task->pid;
-    pidfds[idx].flags = (int)flags;
+    pidfds[idx].flags = (int)flags | PIDFD_CLOEXEC;
     pidfds[idx].target = target;
     pidfds[idx].target_next = target->pidfd_head;
     __atomic_store_n(&target->pidfd_head, idx + 1, __ATOMIC_RELEASE);
     unlock_scheduler();
     mutex_unlock(&pidfd_lock);
     return PIDFD_BASE_FD + idx;
+}
+
+static int pidfd_wait_pid(int fd, int *nonblocking) {
+    int index;
+    int pid;
+
+    if (fd < PIDFD_BASE_FD || fd >= PIDFD_END_FD) return -EBADF;
+    index = fd - PIDFD_BASE_FD;
+    pid = -EBADF;
+    mutex_lock(&pidfd_lock);
+    if (index < pidfd_capacity && pidfds[index].in_use && current_task &&
+        pidfds[index].owner_pid == current_task->pid) {
+        pid = pidfds[index].pid;
+        *nonblocking = (pidfds[index].flags & PIDFD_NONBLOCK) != 0;
+    }
+    mutex_unlock(&pidfd_lock);
+    return pid;
 }
 
 pid_t pidfd_lookup(int pidfd) {

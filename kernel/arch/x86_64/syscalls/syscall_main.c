@@ -177,7 +177,7 @@ static int do_set_thread_area(struct user_desc *u_info) {
     return 0;
 }
 
-static const uint16_t linux_syscall_map[439] = {
+static const uint16_t linux_syscall_map[] = {
 #define LINUX_SYSCALL(linux_nr, leb_nr) [linux_nr] = (leb_nr) + 1
     LINUX_SYSCALL(1, SYSCALL_EXIT),
     LINUX_SYSCALL(2, SYSCALL_FORK),
@@ -393,7 +393,12 @@ static const uint16_t linux_syscall_map[439] = {
     LINUX_SYSCALL(404, SYSCALL_CLOCK_SETTIME),
     LINUX_SYSCALL(406, SYSCALL_CLOCK_GETRES),
     LINUX_SYSCALL(407, SYSCALL_CLOCK_NANOSLEEP),
-    LINUX_SYSCALL(436, SYSCALL_CLOSE_RANGE)
+    LINUX_SYSCALL(333, SYSCALL_PREADV),
+    LINUX_SYSCALL(334, SYSCALL_PWRITEV),
+    LINUX_SYSCALL(379, SYSCALL_PWRITEV2),
+    LINUX_SYSCALL(436, SYSCALL_CLOSE_RANGE),
+    LINUX_SYSCALL(439, SYSCALL_FACCESSAT2),
+    LINUX_SYSCALL(452, SYSCALL_FCHMODAT2)
 #undef LINUX_SYSCALL
 };
 
@@ -429,7 +434,10 @@ static int syscall_needs_expanded_stack(int num) {
     if (num >= SYSCALL_STATFS && num <= SYSCALL_NET_HTTP_POST) return 1;
     if (num == SYSCALL_PIVOT_ROOT ||
         (num >= SYSCALL_VFS_MOUNT && num <= SYSCALL_LKE_LIST)) return 1;
-    if (num == SYSCALL_VFS_READDIR2 || num == SYSCALL_PTRACE) return 1;
+    if (num == SYSCALL_VFS_READDIR2 || num == SYSCALL_PTRACE ||
+        num == SYSCALL_FACCESSAT2 || num == SYSCALL_FCHMODAT2 ||
+        num == SYSCALL_PREADV || num == SYSCALL_PWRITEV ||
+        num == SYSCALL_PWRITEV2) return 1;
     if (num >= SYSCALL_SYSLOG && num <= SYSCALL_PIDFD_SEND_SIGNAL) return 1;
     return 0;
 }
@@ -509,6 +517,7 @@ void do_syscall(registers_t *regs) {
                num == SYSCALL_MMAP2 || num == SYSCALL_MREMAP ||
                num == SYSCALL_SHMAT || num == SYSCALL_GETCWD ||
                num == SYSCALL_DLSYM || num == SYSCALL_TIME || num == SYSCALL_TIMES ||
+               num == SYSCALL_ALARM ||
                num == SYSCALL_PTRACE || num == SYSCALL_RT_SIGRETURN ||
                num == SYSCALL_SIGRETURN) {
         result = ((int64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))handler)(

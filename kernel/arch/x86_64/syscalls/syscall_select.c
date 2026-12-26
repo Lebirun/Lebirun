@@ -110,7 +110,7 @@ static uint64_t select_timeout_ticks(uint64_t seconds, uint64_t nanoseconds) {
     uint64_t fraction;
     uint64_t remainder;
 
-    frequency = pit_freq;
+    frequency = pit_freq ? pit_freq : 1000;
     fraction = nanoseconds * (frequency / 1000000000);
     remainder = nanoseconds * (frequency % 1000000000);
     fraction += remainder / 1000000000 + (remainder % 1000000000 != 0);
@@ -464,9 +464,11 @@ static int poll_common(uint64_t fds_ptr, const char *nfds_ptr,
     int key_count;
 
     addr = (uint64_t)fds_ptr;
-    nfds = (int)(uintptr_t)nfds_ptr;
     if (!current_task) return -ESRCH;
-    if (nfds < 0) return -EINVAL;
+    if ((uintptr_t)nfds_ptr > INT32_MAX ||
+        (uintptr_t)nfds_ptr > task_rlimit_get(current_task, 7, 0))
+        return -EINVAL;
+    nfds = (int)(uintptr_t)nfds_ptr;
     if (nfds != 0 && (!addr || addr >= KERNEL_VMA || addr < 0x1000))
         return -EFAULT;
     if ((uint64_t)nfds > SIZE_MAX / sizeof(struct pollfd_k) ||

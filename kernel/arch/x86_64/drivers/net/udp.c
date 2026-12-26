@@ -57,7 +57,9 @@ int udp_send_from(netif_t *netif, ipv4_addr_t src, ipv4_addr_t dest, uint16_t sr
     int result;
 
     if (!netif || (!data && len != 0)) return -1;
-    if (len > ETH_MTU - sizeof(ipv4_header_t) - sizeof(udp_header_t)) return -1;
+    if (len > ETH_MTU - sizeof(ipv4_header_t) - sizeof(udp_header_t) ||
+        (netif->mtu > 0 && len + sizeof(ipv4_header_t) + sizeof(udp_header_t) > netif->mtu))
+        return -90;
 
     udp_len = sizeof(udp_header_t) + len;
     frame = kmalloc(IPV4_TX_HEADROOM + udp_len);

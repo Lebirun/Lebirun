@@ -2574,9 +2574,11 @@ static int test_uname_identity(void)
 {
     struct {
         char sysname[65], hostname[65], release[65], version[65], machine[65];
-    } name = {0};
+        char guard[65];
+    } name = { .guard = "uname buffer guard" };
 
     CHECK(CALL1(UNAME, &name) == 0);
+    CHECK(string_equal(name.guard, "uname buffer guard"));
     CHECK(string_equal(name.sysname, "Lebirun") && string_equal(name.machine, "x86_64"));
     CHECK(name.hostname[0] && name.release[0] && name.version[0]);
     return 0;

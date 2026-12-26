@@ -595,7 +595,8 @@ out:
     return result;
 }
 
-int ext4_create_file(ext4_fs_t *fs, uint32_t parent_ino, const char *name, uint16_t mode) {
+int ext4_create_owned_file(ext4_fs_t *fs, uint32_t parent_ino, const char *name,
+                           uint16_t mode, uint32_t uid, uint32_t gid) {
     uint32_t existing;
     int new_ino;
     uint8_t file_type;
@@ -608,7 +609,7 @@ int ext4_create_file(ext4_fs_t *fs, uint32_t parent_ino, const char *name, uint1
         return -1;
     }
 
-    new_ino = ext4_alloc_inode(fs, mode);
+    new_ino = ext4_alloc_inode(fs, mode, uid, gid);
     if (new_ino < 0) {
         return -1;
     }
@@ -621,6 +622,11 @@ int ext4_create_file(ext4_fs_t *fs, uint32_t parent_ino, const char *name, uint1
     }
 
     return new_ino;
+}
+
+int ext4_create_file(ext4_fs_t *fs, uint32_t parent_ino, const char *name,
+                     uint16_t mode) {
+    return ext4_create_owned_file(fs, parent_ino, name, mode, 0, 0);
 }
 
 static int ext4_orphan_add(ext4_fs_t *fs, ext4_inode_cache_t *ic, uint32_t ino) {

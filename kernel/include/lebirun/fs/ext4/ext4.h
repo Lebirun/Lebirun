@@ -123,7 +123,9 @@ int64_t ext4_inode_set_time(const ext4_fs_t *fs, ext4_inode_t *inode,
                         offsetof(ext4_inode_t, field##_extra))
 ext4_inode_cache_t *ext4_get_inode(ext4_fs_t *fs, uint32_t ino);
 void ext4_release_inode(ext4_inode_cache_t *ic);
-int ext4_alloc_inode(ext4_fs_t *fs, uint16_t mode);
+int ext4_alloc_inode(ext4_fs_t *fs, uint16_t mode, uint32_t uid, uint32_t gid);
+int ext4_create_owned_file(ext4_fs_t *fs, uint32_t parent_ino, const char *name,
+                           uint16_t mode, uint32_t uid, uint32_t gid);
 int ext4_free_inode(ext4_fs_t *fs, uint32_t ino);
 uint64_t ext4_inode_get_size(ext4_inode_t *inode);
 void ext4_inode_set_size(ext4_inode_t *inode, uint64_t size);

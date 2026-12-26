@@ -1004,7 +1004,7 @@ registers_t* schedule_from_irq(registers_t* regs) {
 
 out_restore_cr3:
     regs->return_cr3 = entry_cr3;
-    if (!this_cpu->switching_task &&
+    if ((regs->cs & 3) == 3 && !this_cpu->switching_task &&
         __atomic_load_n(&task_deferred_pending, __ATOMIC_ACQUIRE) &&
         (!current_task || current_task->state != TASK_DEAD)) {
         run_deferred = 1;

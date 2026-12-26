@@ -755,7 +755,7 @@ int ramfs_create_file(const char *path, uint16_t permissions) {
         return RAMFS_ERR_NOMEM;
     }
     node->type = RAMFS_NODE_FILE;
-    node->permissions = permissions ? permissions : 0644;
+    node->permissions = permissions;
     node->uid = current_task ? current_task->euid : 0;
     node->gid = current_task ? current_task->egid : 0;
     node->parent = parent;
@@ -2261,7 +2261,6 @@ static int ramfs_vfs_create(vfs_node_t *parent, const char *name, uint64_t flags
     else
         node->type = RAMFS_NODE_FILE;
     node->permissions = (uint16_t)(flags & 07777);
-    if (node->permissions == 0) node->permissions = 0644;
     node->uid = current_task ? current_task->euid : 0;
     node->gid = current_task ? current_task->egid : 0;
     node->parent = prn;

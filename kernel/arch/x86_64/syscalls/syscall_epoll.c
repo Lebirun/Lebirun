@@ -927,9 +927,7 @@ static int sys_epoll_pwait(int epfd, const char *events_ptr, int maxevents,
 
     (void)timeout;
     if (!sigmask) return sys_epoll_wait(epfd, events_ptr, maxevents);
-    if (current_task && current_task->syscall_frame &&
-        !(current_task->syscall_frame->rax & LEBIRUN_SYSCALL_FLAG) &&
-        sigset_size != sizeof(mask)) return -EINVAL;
+    if (sigset_size != sizeof(mask)) return -EINVAL;
     if (copy_from_user(&mask, sigmask, sizeof(mask)) < 0) return -EFAULT;
     old_mask = signal_blocked_mask(current_task);
     result = signal_set_blocked_mask(current_task, mask);
@@ -1463,19 +1461,59 @@ int event_descriptor_poll(int fd) {
     return event_descriptor_poll_deadline(fd, NULL);
 }
 
+static int signalfd_read(event_descriptor_t *descriptor, void *buffer, int length) {
+    event_signalfd_info_t signal_info;
+    uint8_t info[128];
+    uint64_t generation;
+    int count;
+    int signal_number;
+    int nonblocking;
+    size_t size = sizeof(signal_info);
+
+    if (length < (int)size) return -EINVAL;
+    count = 0;
+    while ((size_t)(length - count) >= size) {
+        if (!user_access_ok((uint8_t *)buffer + count, size, UACCESS_WRITE))
+            return count ? count : -EFAULT;
+        user_access_end();
+        generation = descriptor_ready_generation();
+        mutex_lock(&eventfd_lock);
+        signal_number = signal_take_pending_info(current_task, descriptor->signal_mask, info);
+        nonblocking = descriptor->flags & EFD_NONBLOCK;
+        mutex_unlock(&eventfd_lock);
+        if (!signal_number) {
+            if (count) break;
+            if (nonblocking) return -EAGAIN;
+            if (task_has_pending_signals()) return -EINTR;
+            descriptor_ready_wait_borrowed_keys(generation, UINT64_MAX, NULL, 0);
+            continue;
+        }
+        memset(&signal_info, 0, sizeof(signal_info));
+        signal_info.ssi_signo = (uint32_t)signal_number;
+        memcpy(&signal_info.ssi_errno, info + 4, sizeof(signal_info.ssi_errno));
+        memcpy(&signal_info.ssi_code, info + 8, sizeof(signal_info.ssi_code));
+        memcpy(&signal_info.ssi_pid, info + 16, sizeof(signal_info.ssi_pid));
+        memcpy(&signal_info.ssi_uid, info + 20, sizeof(signal_info.ssi_uid));
+        if (signal_info.ssi_code == -1) {
+            memcpy(&signal_info.ssi_ptr, info + 24, sizeof(signal_info.ssi_ptr));
+            signal_info.ssi_int = (int32_t)signal_info.ssi_ptr;
+        }
+        if (copy_to_user((uint8_t *)buffer + count, &signal_info, size) < 0)
+            return count ? count : -EFAULT;
+        count += (int)size;
+    }
+    return count;
+}
+
 int event_descriptor_read(int fd, void *buffer, int length) {
     event_descriptor_t *descriptor;
     uint64_t value;
     uint64_t now;
     uint64_t wait_ticks;
     uint64_t generation;
-    int signal_number;
-    event_signalfd_info_t signal_info;
     int descriptor_flags;
-    int is_signal;
+    int result;
     task_fd_t *entry;
-    uint8_t info[128];
-    size_t read_size;
 
     if (!buffer || length < 0) return -EINVAL;
     if (inotify_is_fd(fd)) return inotify_read_fd(fd, buffer, length);
@@ -1483,12 +1521,15 @@ int event_descriptor_read(int fd, void *buffer, int length) {
     if (entry && entry->type == FD_TYPE_EPOLL) return -EINVAL;
     descriptor = event_descriptor_get(fd, -1);
     if (descriptor) {
-        is_signal = (__atomic_load_n(&descriptor->flags, __ATOMIC_RELAXED) & EVENT_SIGNAL) != 0;
-        read_size = is_signal ? sizeof(signal_info) : sizeof(value);
-        if (length < (int)read_size ||
-            !user_access_ok(buffer, read_size, UACCESS_WRITE)) {
+        if (__atomic_load_n(&descriptor->flags, __ATOMIC_RELAXED) & EVENT_SIGNAL) {
+            result = signalfd_read(descriptor, buffer, length);
             event_descriptor_put(descriptor);
-            return length < (int)read_size ? -EINVAL : -EFAULT;
+            return result;
+        }
+        if (length < (int)sizeof(value) ||
+            !user_access_ok(buffer, sizeof(value), UACCESS_WRITE)) {
+            event_descriptor_put(descriptor);
+            return length < (int)sizeof(value) ? -EINVAL : -EFAULT;
         }
         user_access_end();
         for (;;) {
@@ -1496,10 +1537,7 @@ int event_descriptor_read(int fd, void *buffer, int length) {
             wait_ticks = UINT64_MAX;
             mutex_lock(&eventfd_lock);
             descriptor_flags = descriptor->flags;
-            if (is_signal) {
-                signal_number = signal_take_pending_info(current_task, descriptor->signal_mask, info);
-                value = signal_number;
-            } else if (descriptor_flags & EVENT_TIMER) {
+            if (descriptor_flags & EVENT_TIMER) {
                 now = timerfd_now(descriptor);
                 value = timerfd_expirations(descriptor, now, 1);
                 if (!value && descriptor->timer.deadline)
@@ -1518,26 +1556,12 @@ int event_descriptor_read(int fd, void *buffer, int length) {
                 event_descriptor_put(descriptor);
                 return descriptor_flags & EFD_NONBLOCK ? -EAGAIN : -EINTR;
             }
-            if (is_signal) descriptor_ready_wait_owned_keys(generation, wait_ticks, NULL, 0);
-            else descriptor_ready_wait_key(generation, wait_ticks,
-                                           (uint64_t)(uintptr_t)descriptor);
+            descriptor_ready_wait_key(generation, wait_ticks,
+                                      (uint64_t)(uintptr_t)descriptor);
         }
-        if (!is_signal && !(descriptor_flags & EVENT_TIMER))
+        if (!(descriptor_flags & EVENT_TIMER))
             descriptor_ready_notify_key((uint64_t)(uintptr_t)descriptor);
         event_descriptor_put(descriptor);
-        if (is_signal) {
-            memset(&signal_info, 0, sizeof(signal_info));
-            signal_info.ssi_signo = (uint32_t)signal_number;
-            memcpy(&signal_info.ssi_errno, info + 4, sizeof(signal_info.ssi_errno));
-            memcpy(&signal_info.ssi_code, info + 8, sizeof(signal_info.ssi_code));
-            memcpy(&signal_info.ssi_pid, info + 16, sizeof(signal_info.ssi_pid));
-            memcpy(&signal_info.ssi_uid, info + 20, sizeof(signal_info.ssi_uid));
-            if (signal_info.ssi_code == -1) {
-                memcpy(&signal_info.ssi_ptr, info + 24, sizeof(signal_info.ssi_ptr));
-                signal_info.ssi_int = (int32_t)signal_info.ssi_ptr;
-            }
-            return copy_to_user(buffer, &signal_info, read_size) < 0 ? -EFAULT : (int)read_size;
-        }
         if (copy_to_user(buffer, &value, sizeof(value)) < 0) return -EFAULT;
         return sizeof(value);
     }

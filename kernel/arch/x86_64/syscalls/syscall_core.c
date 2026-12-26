@@ -751,6 +751,9 @@ static int __attribute__((optimize("Oz"))) sys_write_impl(
         return (int)total;
     }
 
+    if (tfd && tfd->type == FD_TYPE_SOCKET && socket_datagram_fd(fd))
+        return socket_write_user(fd, buf, len);
+
     work_size = (uint64_t)len;
     heap_buf = 0;
     if (work_size <= SYS_RW_STACK_BUF) {
@@ -1702,7 +1705,17 @@ static int sys_writev(int fd, const char *iov_ptr, int iovcnt) {
     int pipe_write;
     int i;
 
-    if (!iov_ptr || iovcnt <= 0) return -EINVAL;
+    if (iovcnt < 0) return -EINVAL;
+    if (!iovcnt) {
+        descriptor = task_fd_get(current_task, fd);
+        if (!descriptor || descriptor->type == FD_TYPE_PIPE_R ||
+            (descriptor->type == FD_TYPE_FILE &&
+             (task_fd_status_flags(descriptor) & 3) == VFS_O_RDONLY))
+            return -EBADF;
+        return 0;
+    }
+    if (socket_datagram_fd(fd))
+        return socket_write_vectors(fd, (const void *)iov_ptr, iovcnt);
     
     iov_addr = (uint64_t)iov_ptr;
     if (iov_addr >= KERNEL_VMA || iov_addr < 0x1000) return -EFAULT;
@@ -1714,7 +1727,13 @@ static int sys_writev(int fd, const char *iov_ptr, int iovcnt) {
     vectors = (const struct iovec *)(uintptr_t)iov_addr;
     locked = task_fd_lock(current_task);
     descriptor = task_fd_get(current_task, fd);
-    pipe_write = descriptor && FD_TYPE_IS_PIPE(descriptor->type);
+    if (!descriptor || descriptor->type == FD_TYPE_PIPE_R ||
+        (descriptor->type == FD_TYPE_FILE &&
+         (task_fd_status_flags(descriptor) & 3) == VFS_O_RDONLY)) {
+        task_fd_unlock(locked);
+        return -EBADF;
+    }
+    pipe_write = FD_TYPE_IS_PIPE(descriptor->type);
     if (descriptor && descriptor->type == FD_TYPE_FILE && descriptor->node &&
         VFS_GET_TYPE(((vfs_node_t *)descriptor->node)->flags) == VFS_FILE &&
         (task_fd_status_flags(descriptor) & VFS_O_APPEND)) {
@@ -1733,7 +1752,7 @@ static int sys_writev(int fd, const char *iov_ptr, int iovcnt) {
             total += (int)iov.iov_len;
         }
         if (i == iovcnt)
-            return sys_write_accounted(fd, NULL, total, NULL, vectors, iovcnt);
+            return total ? sys_write_accounted(fd, NULL, total, NULL, vectors, iovcnt) : 0;
     }
     if (node) {
         total = 0;

@@ -435,7 +435,7 @@ static uint64_t ext4_inode_bitmap_block(ext4_fs_t *fs, ext4_group_desc_t *desc) 
            (fs->is_64bit ? (uint64_t)desc->bg_inode_bitmap_hi << 32 : 0);
 }
 
-int ext4_alloc_inode(ext4_fs_t *fs, uint16_t mode) {
+int ext4_alloc_inode(ext4_fs_t *fs, uint16_t mode, uint32_t uid, uint32_t gid) {
     uint32_t group;
     uint32_t bit;
     uint32_t ino;
@@ -496,6 +496,10 @@ int ext4_alloc_inode(ext4_fs_t *fs, uint16_t mode) {
             ino = group * fs->sb.s_inodes_per_group + bit + 1;
             memset(&new_inode, 0, sizeof(ext4_inode_t));
             new_inode.i_mode = mode;
+            new_inode.i_uid = (uint16_t)uid;
+            new_inode.i_gid = (uint16_t)gid;
+            new_inode.i_uid_high = (uint16_t)(uid >> 16);
+            new_inode.i_gid_high = (uint16_t)(gid >> 16);
             new_inode.i_links_count = 1;
             if (fs->use_extents && ((mode & 0xF000) == EXT4_S_IFREG ||
                                     (mode & 0xF000) == EXT4_S_IFDIR)) {

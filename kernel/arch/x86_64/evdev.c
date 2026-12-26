@@ -316,6 +316,7 @@ static void evdev_kbd_observer(struct keyboard_event event) {
     uint64_t flags;
     uint64_t now;
     int queued;
+    int value;
 
     if (event.scancode >= 128) return;
     keycode = event.is_extended ? evdev_extended_key(event.scancode) :
@@ -324,7 +325,9 @@ static void evdev_kbd_observer(struct keyboard_event event) {
     now = timekeeping_monotonic_ns();
     flags = evdev_touch_lock_irqsave();
     queued = evdev_kbd.ring != NULL;
-    evdev_queue_event(&evdev_kbd, EV_KEY, keycode, event.is_release ? 0 : 1, now);
+    value = event.is_release ? 0 :
+            (evdev_kbd.key_state[keycode / 8] & (1u << (keycode % 8))) ? 2 : 1;
+    evdev_queue_event(&evdev_kbd, EV_KEY, keycode, value, now);
     evdev_queue_event(&evdev_kbd, EV_SYN, SYN_REPORT, 0, now);
     evdev_touch_unlock_irqrestore(flags);
     if (queued) descriptor_ready_notify_irq();
@@ -539,7 +542,7 @@ int evdev_ioctl(vfs_node_t *node, unsigned long request, void *arg) {
         if (copy_to_user(arg, dev->name, copylen) < 0 ||
             clear_user((char *)arg + copylen, 1) < 0)
             return -14;
-        return (int)copylen;
+        return (int)(copylen + 1);
     }
 
     src = NULL;
@@ -553,7 +556,7 @@ int evdev_ioctl(vfs_node_t *node, unsigned long request, void *arg) {
         evdev_touch_unlock_irqrestore(flags);
         src = keys;
         copylen = sizeof(keys);
-    } else if ((request & 0xFF) >= 0x20 && (request & 0xFF) <= 0x3F) {
+    } else if ((request & 0xC000FFE0) == EVIOCGBIT_BASE) {
         switch ((request & 0xFF) - 0x20) {
         case 0:
             src = dev->ev_bits;
@@ -575,12 +578,13 @@ int evdev_ioctl(vfs_node_t *node, unsigned long request, void *arg) {
             if (!arg && len) return -14;
             return clear_user(arg, len) < 0 ? -14 : 0;
         }
-    } else if ((request & 0xFF) >= 0x40 && (request & 0xFF) <= 0x7F) {
+    } else if ((request & ~0x3FUL) == EVIOCGABS_BASE) {
         if (!arg) return -14;
         memset(&abs, 0, sizeof(abs));
         code = (request & 0xFF) - 0x40;
+        if (code / 8 >= sizeof(dev->abs_bits) ||
+            !(dev->abs_bits[code / 8] & (1u << (code % 8)))) return -EINVAL;
         if (touchpad) {
-            if (!(dev->abs_bits[code / 8] & (1 << (code % 8)))) return -22;
             flags = evdev_touch_lock_irqsave();
             if (code <= ABS_Y) {
                 abs = dev->abs_info[code];
@@ -598,7 +602,9 @@ int evdev_ioctl(vfs_node_t *node, unsigned long request, void *arg) {
             }
             evdev_touch_unlock_irqrestore(flags);
         } else if (code <= ABS_Y) {
+            flags = evdev_touch_lock_irqsave();
             abs = dev->abs_info[code];
+            evdev_touch_unlock_irqrestore(flags);
         }
         return copy_to_user(arg, &abs, sizeof(abs)) < 0 ? -14 : 0;
     } else {

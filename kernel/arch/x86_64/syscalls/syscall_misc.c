@@ -247,6 +247,7 @@ int task_data_allows(task_t *task, uint64_t new_brk) {
 extern volatile uint64_t tick_count;
 extern uint64_t pit_freq;
 extern uint64_t pfa_count_free(void);
+extern int task_ptr_valid(task_t *task);
 
 static void copy_string(char *dest, const char *src, int max) {
     int i;
@@ -316,7 +317,7 @@ static int sys_sysinfo(struct sysinfo *info) {
     value.uptime = tick_count / frequency;
     value.totalram = (unsigned long)total_kb * 1024;
     value.freeram = (unsigned long)(free_pages * 4) * 1024;
-    value.procs = (unsigned short)proc_count;
+    value.procs = proc_count > UINT16_MAX ? UINT16_MAX : (unsigned short)proc_count;
     value.mem_unit = 1;
     if (copy_to_user(info, &value, sizeof(value)) < 0) return -EFAULT;
     return 0;
@@ -607,8 +608,7 @@ struct itimerval_k {
 };
 
 typedef struct {
-    struct itimerval_k values[3];
-    uint64_t expiry[3];
+    uint64_t cpu_expiry[2];
     uint64_t interval[3];
 } task_timer_data_t;
 
@@ -632,8 +632,7 @@ static uint64_t timer_us_to_ticks(int64_t sec, int64_t usec) {
     if (pit_freq == 0) return UINT64_MAX;
     if (total_us > (UINT64_MAX - 999999ULL) / pit_freq)
         return UINT64_MAX - 1;
-    ticks = total_us * pit_freq / 1000000ULL;
-    if (ticks == 0) ticks = 1;
+    ticks = (total_us * pit_freq + 999999ULL) / 1000000ULL;
     return ticks;
 }
 
@@ -663,7 +662,7 @@ static void timer_earliest_recompute(uint64_t next) {
 
     for (;;) {
         old = timer_earliest_tick;
-        if (old && next && old < next) return;
+        if (old && next && old > tick_count && old < next) return;
         if (old == next) return;
         if (__sync_bool_compare_and_swap(&timer_earliest_tick, old,
                                          next)) return;
@@ -684,142 +683,102 @@ static task_timer_data_t *get_task_timer_data(int create) {
     return timers;
 }
 
-static int timer_value_is_zero(const struct itimerval_k *value) {
-    if (!value) return 1;
-    return value->it_interval.tv_sec == 0 &&
-           value->it_interval.tv_usec == 0 &&
-           value->it_value.tv_sec == 0 &&
-           value->it_value.tv_usec == 0;
+static uint64_t itimer_now(task_t *task, int which, uint64_t now) {
+    if (which == ITIMER_REAL) return now;
+    return __atomic_load_n(&task->utime, __ATOMIC_RELAXED) +
+           (which == ITIMER_PROF ? __atomic_load_n(&task->stime, __ATOMIC_RELAXED) : 0);
 }
 
-static int timer_data_is_empty(const task_timer_data_t *timers) {
-    int i;
+static uint64_t itimer_deadline(uint64_t now, uint64_t ticks) {
+    if (!ticks) return 0;
+    return ticks > UINT64_MAX - now ? UINT64_MAX : now + ticks;
+}
 
-    if (!timers) return 1;
-    for (i = 0; i < 3; i++) {
-        if (!timer_value_is_zero(&timers->values[i])) return 0;
+static void itimer_get(task_t *task, task_timer_data_t *timers, int which,
+                       uint64_t now, struct itimerval_k *value) {
+    uint64_t expiry;
+    uint64_t left;
+
+    expiry = which == ITIMER_REAL ? task->alarm_tick :
+             timers ? timers->cpu_expiry[which - 1] : 0;
+    now = itimer_now(task, which, now);
+    left = expiry > now ? expiry - now : 0;
+    memset(value, 0, sizeof(*value));
+    timer_ticks_to_value(left, &value->it_value.tv_sec, &value->it_value.tv_usec);
+    if (timers && expiry)
+        timer_ticks_to_value(timers->interval[which],
+                             &value->it_interval.tv_sec, &value->it_interval.tv_usec);
+}
+
+static void itimer_release_idle(task_t *task, task_timer_data_t *timers) {
+    if (timers && !timers->cpu_expiry[0] && !timers->cpu_expiry[1] &&
+        (!task->alarm_tick || !timers->interval[ITIMER_REAL])) {
+        kfree(timers);
+        task->timer_data = NULL;
     }
-    return 1;
 }
 
-static int sys_setitimer(int which, const struct itimerval_k *new_value, struct itimerval_k *old_value) {
+static int sys_setitimer(int which, const struct itimerval_k *new_value,
+                          struct itimerval_k *old_value) {
     task_timer_data_t *timers;
     struct itimerval_k value;
-    struct itimerval_k current;
+    struct itimerval_k previous;
     uint64_t first;
     uint64_t repeat;
+    uint64_t now;
 
-    if (which < 0 || which > 2) return -EINVAL;
+    if (which < ITIMER_REAL || which > ITIMER_PROF) return -EINVAL;
     if (!current_task) return -ESRCH;
-    if (old_value &&
-        ((uint64_t)old_value < 0x1000 || (uint64_t)old_value >= KERNEL_VMA))
-        return -EFAULT;
-    if (new_value &&
-        ((uint64_t)new_value < 0x1000 || (uint64_t)new_value >= KERNEL_VMA))
-        return -EFAULT;
-
+    first = 0;
+    repeat = 0;
     if (new_value) {
-        if (copy_from_user(&value, new_value, sizeof(struct itimerval_k)) != 0)
-            return -EFAULT;
-        first = timer_us_to_ticks(value.it_value.tv_sec,
-                                  value.it_value.tv_usec);
-        repeat = timer_us_to_ticks(value.it_interval.tv_sec,
-                                   value.it_interval.tv_usec);
+        if (copy_from_user(&value, new_value, sizeof(value)) < 0) return -EFAULT;
+        first = timer_us_to_ticks(value.it_value.tv_sec, value.it_value.tv_usec);
+        repeat = timer_us_to_ticks(value.it_interval.tv_sec, value.it_interval.tv_usec);
         if (first == UINT64_MAX || repeat == UINT64_MAX) return -EINVAL;
-        if (first == 0) {
-            repeat = 0;
-            memset(&value.it_interval, 0, sizeof(value.it_interval));
-        }
+        if (!first) repeat = 0;
+    }
+    if (old_value) {
+        if (!user_access_ok(old_value, sizeof(previous), UACCESS_WRITE)) return -EFAULT;
+        user_access_end();
     }
 
     lock_scheduler();
+    now = tick_count;
     timers = get_task_timer_data(0);
-    if (old_value) {
-        memset(&current, 0, sizeof(current));
-        if (timers && timers->expiry[which] > tick_count) {
-            timer_ticks_to_value(timers->expiry[which] - tick_count,
-                                 &current.it_value.tv_sec,
-                                 &current.it_value.tv_usec);
-            timer_ticks_to_value(timers->interval[which],
-                                 &current.it_interval.tv_sec,
-                                 &current.it_interval.tv_usec);
-        } else if (timers && timers->expiry[which]) {
-            timer_ticks_to_value(timers->interval[which],
-                                 &current.it_interval.tv_sec,
-                                 &current.it_interval.tv_usec);
-        }
-    }
-
+    if (old_value) itimer_get(current_task, timers, which, now, &previous);
     if (new_value) {
-        if (!timers && (first || repeat)) {
+        if (!timers && (repeat || (first && which != ITIMER_REAL))) {
             timers = get_task_timer_data(1);
             if (!timers) {
                 unlock_scheduler();
                 return -ENOMEM;
             }
         }
-        if (timers) {
-            memcpy(&timers->values[which], &value,
-                   sizeof(struct itimerval_k));
-            timers->interval[which] = repeat;
-            if (first) {
-                timers->expiry[which] = tick_count + first;
-                if (timers->expiry[which] < tick_count)
-                    timers->expiry[which] = UINT64_MAX;
-                timer_earliest_update(timers->expiry[which]);
-            } else {
-                timers->expiry[which] = 0;
-            }
-            if (timer_data_is_empty(timers) &&
-                !timers->expiry[0] && !timers->expiry[1] &&
-                !timers->expiry[2]) {
-                kfree(timers);
-                current_task->timer_data = NULL;
-            }
-        }
+        if (timers) timers->interval[which] = repeat;
+        if (which == ITIMER_REAL)
+            current_task->alarm_tick = itimer_deadline(now, first);
+        else if (timers)
+            timers->cpu_expiry[which - 1] = itimer_deadline(itimer_now(current_task, which, now), first);
+        if (first) timer_earliest_update(itimer_deadline(now, first));
+        itimer_release_idle(current_task, timers);
     }
     unlock_scheduler();
 
-    if (old_value) {
-        if (copy_to_user(old_value, &current, sizeof(current)) != 0)
-            return -EFAULT;
-    }
-
+    if (old_value && copy_to_user(old_value, &previous, sizeof(previous)) < 0)
+        return -EFAULT;
     return 0;
 }
 
 static int sys_getitimer(int which, struct itimerval_k *curr_value) {
-    task_timer_data_t *timers;
-    struct itimerval_k current;
+    struct itimerval_k value;
 
-    if (which < 0 || which > 2) return -EINVAL;
+    if (which < ITIMER_REAL || which > ITIMER_PROF) return -EINVAL;
     if (!current_task) return -ESRCH;
-    if (!curr_value) return -EFAULT;
-    if ((uint64_t)curr_value < 0x1000 || (uint64_t)curr_value >= KERNEL_VMA) return -EFAULT;
-
-    memset(&current, 0, sizeof(current));
     lock_scheduler();
-    timers = get_task_timer_data(0);
-    if (timers) {
-        if (timers->expiry[which] > tick_count) {
-            timer_ticks_to_value(timers->expiry[which] - tick_count,
-                                 &current.it_value.tv_sec,
-                                 &current.it_value.tv_usec);
-            timer_ticks_to_value(timers->interval[which],
-                                 &current.it_interval.tv_sec,
-                                 &current.it_interval.tv_usec);
-        } else if (timers->expiry[which]) {
-            timer_ticks_to_value(timers->interval[which],
-                                 &current.it_interval.tv_sec,
-                                 &current.it_interval.tv_usec);
-        }
-    }
+    itimer_get(current_task, get_task_timer_data(0), which, tick_count, &value);
     unlock_scheduler();
-
-    if (copy_to_user(curr_value, &current, sizeof(current)) != 0)
-        return -EFAULT;
-
-    return 0;
+    return copy_to_user(curr_value, &value, sizeof(value)) < 0 ? -EFAULT : 0;
 }
 
 static uint64_t posix_timers_check(task_t *t, uint64_t now);
@@ -833,81 +792,61 @@ void task_timer_check(void) {
     task_timer_data_t *timers;
     uint64_t now;
     uint64_t next;
-    uint64_t address;
-    uint64_t posix;
-    int i;
+    uint64_t candidate;
+    uint64_t current;
+    uint64_t *expiry;
+    uint64_t interval;
+    int which;
 
-    if (!timer_earliest_tick) return;
-    now = tick_count;
-    if (now < timer_earliest_tick) return;
+    if (!timer_earliest_tick || tick_count < timer_earliest_tick) return;
     next = 0;
     lock_scheduler();
-    t = all_tasks_head;
-    while (t) {
-        address = (uint64_t)t;
-        if (address < KERNEL_VMA) break;
-        if ((address & 0xFFFF0000u) == 0xFEFE0000u) break;
-        if (t->alarm_tick && now >= t->alarm_tick) {
-            t->alarm_tick = 0;
-            deliver_signal_to_task(t, 14);
-        } else if (t->alarm_tick && (!next || t->alarm_tick < next)) {
-            next = t->alarm_tick;
-        }
-        timers = (task_timer_data_t *)t->timer_data;
-        if (timers) {
-            for (i = 0; i < 3; i++) {
-                if (!timers->expiry[i]) continue;
-                if (now >= timers->expiry[i]) {
-                    if (timers->interval[i] &&
-                        timers->interval[i] < UINT64_MAX / 2) {
-                        timers->expiry[i] += timers->interval[i];
-                        if (timers->expiry[i] <= now ||
-                            timers->expiry[i] < timers->interval[i])
-                            timers->expiry[i] = now +
-                                timers->interval[i];
-                        if (!timers->expiry[i]) timers->expiry[i] = 1;
-                    } else {
-                        timers->expiry[i] = 0;
-                    }
-                    deliver_signal_to_task(t, timer_which_signal(i));
-                }
-                if (timers->expiry[i] &&
-                    (!next || timers->expiry[i] < next))
-                    next = timers->expiry[i];
+    now = tick_count;
+    for (t = all_tasks_head; t && task_ptr_valid(t); t = t->all_next) {
+        if (t->state == TASK_DEAD) continue;
+        timers = t->timer_data;
+        for (which = ITIMER_REAL; which <= ITIMER_PROF; which++) {
+            if (which != ITIMER_REAL && !timers) break;
+            expiry = which == ITIMER_REAL ? &t->alarm_tick :
+                     &timers->cpu_expiry[which - 1];
+            if (!*expiry) continue;
+            current = itimer_now(t, which, now);
+            if (*expiry <= current) {
+                interval = timers ? timers->interval[which] : 0;
+                if (interval) interval -= (current - *expiry) % interval;
+                *expiry = itimer_deadline(current, interval);
+                deliver_signal_to_task(t, timer_which_signal(which));
             }
-            if (timer_data_is_empty(timers) && !timers->expiry[0] &&
-                !timers->expiry[1] && !timers->expiry[2]) {
-                kfree(timers);
-                t->timer_data = NULL;
+            if (*expiry > current) {
+                candidate = itimer_deadline(now, *expiry - current);
+                if (!next || candidate < next) next = candidate;
             }
         }
-        posix = posix_timers_check(t, now);
-        if (posix && (!next || posix < next)) next = posix;
-        t = t->all_next;
+        itimer_release_idle(t, timers);
+        candidate = posix_timers_check(t, now);
+        if (candidate && (!next || candidate < next)) next = candidate;
     }
     timer_earliest_recompute(next);
     unlock_scheduler();
 }
 
-static int sys_alarm(int seconds, const char *unused1, int unused2) {
-    uint64_t old_alarm;
-    
+static int64_t sys_alarm(unsigned int seconds, const char *unused1, int unused2) {
+    task_timer_data_t *timers;
+    uint64_t now;
+    uint64_t left;
+
     (void)unused1; (void)unused2;
-    if (!current_task) return 0;
-    
-    old_alarm = current_task->alarm_tick;
-    
-    if (seconds > 0) {
-        current_task->alarm_tick = tick_count + (seconds * pit_freq);
-        timer_earliest_update(current_task->alarm_tick);
-    } else {
-        current_task->alarm_tick = 0;
-    }
-    
-    if (old_alarm > tick_count) {
-        return (old_alarm - tick_count + pit_freq - 1) / pit_freq;
-    }
-    return 0;
+    if (!current_task || !pit_freq) return 0;
+    lock_scheduler();
+    now = tick_count;
+    left = current_task->alarm_tick > now ? current_task->alarm_tick - now : 0;
+    timers = current_task->timer_data;
+    if (timers) timers->interval[ITIMER_REAL] = 0;
+    current_task->alarm_tick = itimer_deadline(now, (uint64_t)seconds * pit_freq);
+    timer_earliest_update(current_task->alarm_tick);
+    itimer_release_idle(current_task, timers);
+    unlock_scheduler();
+    return (int64_t)(left / pit_freq + (left % pit_freq != 0));
 }
 
 static int sys_nanosleep(uint64_t arg0, uint64_t arg1, uint64_t arg2,
@@ -975,65 +914,15 @@ static int sys_nanosleep(uint64_t arg0, uint64_t arg1, uint64_t arg2,
 }
 
 static int sys_chmod(const char *pathname, int mode) {
-    char *kpath;
-    vfs_node_t *node;
-    int ret;
-
-    if (!pathname) return -EFAULT;
-    if (!current_task) return -ESRCH;
-    kpath = copy_string_from_user_alloc(pathname);
-    if (!kpath) return -EFAULT;
-
-    node = vfs_namei(kpath);
-    kfree(kpath);
-    if (!node) return -ENOENT;
-
-    if (current_task->euid != 0 && current_task->euid != node->uid) {
-        vfs_release(node);
-        return -EPERM;
-    }
-
-    if (node->ops && node->ops->chmod) {
-        ret = node->ops->chmod(node, mode & 07777);
-        vfs_release(node);
-        return ret;
-    }
-    node->mask = mode & 07777;
-    vfs_release(node);
-    return 0;
+    return syscall_fchmodat2(-100, pathname, mode, 0);
 }
 
 static int sys_chown(const char *pathname, int owner, int group) {
-    char *kpath;
-    vfs_node_t *node;
-
-    if (!pathname) return -EFAULT;
-    if (!current_task) return -ESRCH;
-
-    if (current_task->euid != 0)
-        return -EPERM;
-
-    kpath = copy_string_from_user_alloc(pathname);
-    if (!kpath) return -EFAULT;
-    node = vfs_namei(kpath);
-    kfree(kpath);
-    if (!node) return -ENOENT;
-
-    if (node->ops && node->ops->chown) {
-        int r;
-        r = node->ops->chown(node, owner == -1 ? node->uid : (uint32_t)owner,
-                             group == -1 ? node->gid : (uint32_t)group);
-        vfs_release(node);
-        return r;
-    }
-    if (owner != -1) node->uid = owner;
-    if (group != -1) node->gid = group;
-    vfs_release(node);
-    return 0;
+    return syscall_fchownat(-100, pathname, owner, group, 0);
 }
 
 static int sys_lchown(const char *pathname, int owner, int group) {
-    return sys_chown(pathname, owner, group);
+    return syscall_fchownat(-100, pathname, owner, group, 0x100);
 }
 
 typedef struct {
@@ -1265,7 +1154,9 @@ static int sys_setpriority(int which, int who, int prio) {
     int current_nice;
 
     if (which < 0 || which > 2) return -EINVAL;
-    if (which != 0 || prio < -20 || prio > 19) return -EINVAL;
+    if (which != 0) return -EINVAL;
+    if (prio < -20) prio = -20;
+    if (prio > 19) prio = 19;
     target = who == 0 ? current_task : task_find((pid_t)who);
     if (!target) return -ESRCH;
     if (target != current_task && current_task->euid != 0 &&
@@ -1328,7 +1219,7 @@ static int sys_sched_getparam(int pid, const char *param_ptr, int unused) {
 }
 
 static int sys_sched_setscheduler(int pid, const char *policy_ptr,
-                                  int param_address) {
+                                  const kernel_sched_param_t *param_address) {
     kernel_sched_param_t param;
     task_t *target;
     int policy;
@@ -1336,8 +1227,7 @@ static int sys_sched_setscheduler(int pid, const char *policy_ptr,
     policy = (int)(uintptr_t)policy_ptr;
     target = sched_target(pid);
     if (!target) return -ESRCH;
-    if (copy_from_user(&param, (const void *)(uintptr_t)param_address,
-                       sizeof(param)) < 0) return -EFAULT;
+    if (copy_from_user(&param, param_address, sizeof(param)) < 0) return -EFAULT;
     if (!sched_may_change(target, policy, param.sched_priority)) return -EPERM;
     if (task_set_scheduler(target, policy, param.sched_priority) < 0)
         return -EINVAL;
@@ -1415,7 +1305,7 @@ static int sys_ptsname(int fd, char *buf, int buflen) {
     if (endpoint < 0 || pty_name(endpoint, name, sizeof(name)) < 0)
         return -ENOTTY;
     len = strlen(name);
-    if (len + 1 > (size_t)buflen) len = (size_t)buflen - 1;
+    if (len + 1 > (size_t)buflen) return -ERANGE;
     if (copy_to_user(buf, name, len + 1) != 0) return -EFAULT;
     return 0;
 }

@@ -21,7 +21,7 @@ extern void kstack_reclaim_unused(void);
 extern void heap_reclaim_unused(void);
 extern void pfa_ref_gc(void);
 extern void copy_file_range_release_mount(vfs_node_t *root);
-extern int vfs_check_perm(vfs_node_t *node, int want);
+extern int vfs_check_perm_ids(vfs_node_t *node, int want, int real_ids);
 
 static vfs_node_t *vfs_root = NULL;
 static vfs_fs_type_t *registered_fs = NULL;
@@ -1589,6 +1589,7 @@ static char *vfs_build_symlink_path(const char *base_dir, size_t base_len,
 static vfs_node_t *vfs_namei_once_dynamic(char *resolved,
                                           int follow_final,
                                           int redirected_before,
+                                          int real_ids,
                                           char **redirect,
                                           int *did_redirect, int *error) {
     char *component;
@@ -1681,10 +1682,16 @@ static vfs_node_t *vfs_namei_once_dynamic(char *resolved,
 
         separator = *remaining;
         *remaining = '\0';
-        next = !current_task || !current_task->is_user ||
-               !(node->mask & ~7ULL) ||
-               vfs_check_perm(node, VFS_PERM_EXEC) == 0 ?
-               vfs_finddir(node, component) : NULL;
+        if (current_task && current_task->is_user &&
+            (node->mask & ~7ULL) &&
+            vfs_check_perm_ids(node, VFS_PERM_EXEC, real_ids) < 0) {
+            if (error) *error = -EACCES;
+            if (node_is_transient) vfs_release(node);
+            else vfs_lookup_hazard_clear(node);
+            kfree(resolved);
+            return NULL;
+        }
+        next = vfs_finddir(node, component);
         *remaining = separator;
         if (!next) {
             if (node_is_transient) vfs_release(node);
@@ -1742,7 +1749,8 @@ not_directory:
 
 #define VFS_SYMLOOP_MAX 40
 
-vfs_node_t *vfs_namei_error(const char *path, int follow_final, int *error) {
+vfs_node_t *vfs_namei_access(const char *path, int follow_final,
+                            int real_ids, int *error) {
     char *redirect;
     char *current;
     vfs_node_t *result;
@@ -1757,14 +1765,19 @@ vfs_node_t *vfs_namei_error(const char *path, int follow_final, int *error) {
     did_redirect = 0;
     for (;;) {
         result = vfs_namei_once_dynamic(current, follow_final, did_redirect,
-                                        &redirect, &did_redirect, error);
+                                        real_ids, &redirect, &did_redirect, error);
         if (!did_redirect) return result;
         if (did_redirect == 1 && ++links > VFS_SYMLOOP_MAX) {
+            if (error) *error = -ELOOP;
             kfree(redirect);
             return NULL;
         }
         current = redirect;
     }
+}
+
+vfs_node_t *vfs_namei_error(const char *path, int follow_final, int *error) {
+    return vfs_namei_access(path, follow_final, 0, error);
 }
 
 vfs_node_t *vfs_namei(const char *path) {

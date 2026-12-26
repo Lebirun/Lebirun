@@ -161,7 +161,7 @@ void pipe_release_reference(pipe_t *pipe, int type) {
     }
 }
 
-int vfs_check_perm(vfs_node_t *node, int want) {
+int vfs_check_perm_ids(vfs_node_t *node, int want, int real_ids) {
     uint64_t mode;
     uint64_t uid;
     uint64_t gid;
@@ -172,8 +172,8 @@ int vfs_check_perm(vfs_node_t *node, int want) {
     if (!current_task) return -ESRCH;
     if (!node) return -ENOENT;
 
-    uid = current_task->euid;
-    gid = current_task->egid;
+    uid = real_ids ? current_task->uid : current_task->euid;
+    gid = real_ids ? current_task->gid : current_task->egid;
 
     if (uid == 0) return 0;
 
@@ -192,6 +192,10 @@ int vfs_check_perm(vfs_node_t *node, int want) {
     allowed = (int)((mode >> shift) & 7);
     if ((allowed & want) == want) return 0;
     return -EACCES;
+}
+
+int vfs_check_perm(vfs_node_t *node, int want) {
+    return vfs_check_perm_ids(node, want, 0);
 }
 
 static int task_fd_alloc_from(int start) {
@@ -270,6 +274,7 @@ int syscall_vfs_open_resolved(char *path, int flags, int mode) {
     uint64_t offset;
     uint64_t writer_opens;
     int created;
+    int follow_final;
     int locked;
 
     if (!path) return -EFAULT;
@@ -277,7 +282,15 @@ int syscall_vfs_open_resolved(char *path, int flags, int mode) {
         kfree(path);
         return -ESRCH;
     }
-    if (pty_path_supported(path)) {
+    if ((flags & VFS_O_TMPFILE) == VFS_O_TMPFILE) {
+        kfree(path);
+        return -EOPNOTSUPP;
+    }
+    if ((flags & VFS_O_CREAT) && (flags & VFS_O_DIRECTORY)) {
+        kfree(path);
+        return -EINVAL;
+    }
+    if (pty_path_supported(path) && !(flags & VFS_O_DIRECTORY)) {
         fd = pty_open_path(path, flags);
         if (fd != PTY_OPEN_FALLBACK) {
             kfree(path);
@@ -285,7 +298,10 @@ int syscall_vfs_open_resolved(char *path, int flags, int mode) {
             return fd < 0 ? -ENODEV : fd;
         }
     }
-    node = vfs_namei_error(path, 1, &ret);
+    follow_final = !(flags & VFS_O_NOFOLLOW) &&
+                   (flags & (VFS_O_CREAT | VFS_O_EXCL)) !=
+                   (VFS_O_CREAT | VFS_O_EXCL);
+    node = vfs_namei_error(path, follow_final, &ret);
     if (!node && ret != -ENOENT) {
         kfree(path);
         return ret;
@@ -301,7 +317,7 @@ int syscall_vfs_open_resolved(char *path, int flags, int mode) {
     if (!node && (flags & VFS_O_CREAT)) {
         create_mode = (uint64_t)(mode & 0777);
         create_mode &= ~current_task->creation_mask;
-        if (flags & VFS_O_EXCL) create_mode |= VFS_CREATE_EXCL;
+        create_mode |= VFS_CREATE_EXCL;
 
         ret = split_parent_child_inplace(path, &parent_path, &filename);
         if (ret < 0) {
@@ -330,13 +346,13 @@ int syscall_vfs_open_resolved(char *path, int flags, int mode) {
         vfs_release(parent);
         if (parent_path == path) filename[-1] = '/';
         if (ret == 0) {
-            node = vfs_namei(path);
+            node = vfs_namei_error(path, follow_final, &perm_ret);
             created = 1;
-        } else if (!(flags & VFS_O_EXCL)) {
-            node = vfs_namei(path);
+        } else if (!(flags & VFS_O_EXCL) && ramfs_err_to_errno(ret) == -EEXIST) {
+            node = vfs_namei_error(path, follow_final, &perm_ret);
             if (!node) {
                 kfree(path);
-                return ramfs_err_to_errno(ret);
+                return perm_ret;
             }
         } else {
             kfree(path);
@@ -350,6 +366,10 @@ int syscall_vfs_open_resolved(char *path, int flags, int mode) {
         return -ENOENT;
     }
 
+    if (!follow_final && VFS_GET_TYPE(node->flags) == VFS_SYMLINK) {
+        vfs_release(node);
+        return (flags & VFS_O_EXCL) && (flags & VFS_O_CREAT) ? -EEXIST : -ELOOP;
+    }
     if ((flags & VFS_O_DIRECTORY) &&
         VFS_GET_TYPE(node->flags) != VFS_DIRECTORY) {
         vfs_release(node);
@@ -780,24 +800,17 @@ struct statfs_kernel {
 };
 
 #define RAMFS_MAGIC     0x858458F6
-#define EXT4_MAGIC      0xEF53
 #define PROCFS_MAGIC    0x9FA0
 #define DEVFS_MAGIC     0x1373
 
-static void fill_statfs_for_path(const char *path, struct statfs_kernel *buf) {
-    int mount_count;
-    int i;
-    size_t best_len;
-    size_t mlen;
+static void fill_statfs(vfs_node_t *node, struct statfs_kernel *buf) {
+    vfs_statfs_t st;
     const char *fsname;
     extern int ramfs_get_stats(ramfs_stats_t *stats);
-    vfs_mount_t *mount;
     vfs_mount_t *best;
-    vfs_node_t *root;
-    uint64_t total_blocks;
-    uint64_t free_blocks;
-    uint32_t bsize32;
-    uint64_t bsize;
+    vfs_mount_t *mount;
+    int i;
+    int mount_count;
     uint64_t total_kb;
     uint64_t free_kb;
     ramfs_stats_t rs;
@@ -807,57 +820,32 @@ static void fill_statfs_for_path(const char *path, struct statfs_kernel *buf) {
     memset(buf, 0, sizeof(struct statfs_kernel));
     buf->f_namelen = 255;
 
-    best = NULL;
-    best_len = 0;
-    mount_count = vfs_get_mount_count();
-    for (i = 0; i < mount_count; i++) {
-        mount = vfs_get_mount(i);
-        if (!mount) continue;
-        mlen = strlen(mount->path);
-        if (strncmp(path, mount->path, mlen) == 0 &&
-            (path[mlen] == '\0' || path[mlen] == '/' ||
-             (mlen == 1 && mount->path[0] == '/'))) {
-            if (mlen > best_len) {
+    best = vfs_get_mount_for_node(node);
+    if (!best && node == vfs_get_root()) {
+        mount_count = vfs_get_mount_count();
+        for (i = 0; i < mount_count; i++) {
+            mount = vfs_get_mount(i);
+            if (mount && strcmp(mount->path, "/") == 0) {
                 best = mount;
-                best_len = mlen;
+                break;
             }
         }
     }
+    if (best) buf->f_flags = best->flags;
 
     fsname = (best && best->fs_type && best->fs_type->name) ? best->fs_type->name : "";
 
     if (best && best->fs_type && best->fs_type->statfs) {
-        vfs_statfs_t st;
-
+        memset(&st, 0, sizeof(st));
         if (best->fs_type->statfs(best->root, &st) == 0) {
             buf->f_type = st.type;
             buf->f_bsize = st.bsize;
             buf->f_frsize = st.bsize;
             buf->f_blocks = st.blocks;
             buf->f_bfree = st.bfree;
-            buf->f_bavail = st.bfree;
-            return;
-        }
-    }
-
-    if (!fsname[0] && path && path[0] == '/') {
-        root = vfs_get_root();
-        if (root && root->private_data && ext4_get_stats(NULL, NULL, NULL) == 0) {
-            fsname = "ext4";
-        }
-    }
-
-    if (strcmp(fsname, "ext4") == 0) {
-        if (ext4_get_stats(&total_blocks, &free_blocks, &bsize32) == 0) {
-            bsize = bsize32;
-            buf->f_type = EXT4_MAGIC;
-            buf->f_bsize = bsize;
-            buf->f_frsize = bsize;
-            buf->f_blocks = total_blocks;
-            buf->f_bfree = free_blocks;
-            buf->f_bavail = free_blocks;
-            buf->f_files = 1024;
-            buf->f_ffree = 512;
+            buf->f_bavail = st.bfree > st.reserved ? st.bfree - st.reserved : 0;
+            buf->f_files = st.files;
+            buf->f_ffree = st.ffree;
             return;
         }
     }
@@ -887,7 +875,7 @@ static void fill_statfs_for_path(const char *path, struct statfs_kernel *buf) {
             buf->f_bsize = 4096;
             buf->f_frsize = 4096;
             buf->f_blocks = rs.total_size / 4096;
-            buf->f_bfree = (rs.total_size - used) / 4096;
+            buf->f_bfree = used < rs.total_size ? (rs.total_size - used) / 4096 : 0;
             buf->f_bavail = buf->f_bfree;
             buf->f_files = rs.file_count + rs.dir_count + 1000;
             buf->f_ffree = 1000;
@@ -943,7 +931,9 @@ static int sys_statfs(uint64_t path_ptr, const char *size_ptr,
     uint64_t buf_addr;
     uint64_t arg2_addr;
     char *path;
+    vfs_node_t *node;
     struct statfs_kernel buf;
+    int error;
 
     path_addr = (uint64_t)path_ptr;
     size = (int)(uintptr_t)size_ptr;
@@ -965,10 +955,17 @@ static int sys_statfs(uint64_t path_ptr, const char *size_ptr,
         return -EINVAL;
     }
 
-    path = resolve_cwd_path_alloc((const char *)path_addr);
+    path = copy_string_from_user_alloc((const char *)path_addr);
     if (!path) return -EFAULT;
-    fill_statfs_for_path(path, &buf);
+    if (!*path) {
+        kfree(path);
+        return -ENOENT;
+    }
+    node = vfs_namei_error(path, 1, &error);
     kfree(path);
+    if (!node) return error;
+    fill_statfs(node, &buf);
+    vfs_release(node);
     return copy_to_user((void *)buf_addr, &buf, sizeof(buf)) < 0 ?
            -EFAULT : 0;
 }
@@ -980,7 +977,7 @@ static int sys_fstatfs(int fd, const char *size_ptr, uint64_t buf_ptr_int) {
     struct statfs_kernel buf;
     task_fd_t *tfd;
     vfs_node_t *node;
-    vfs_mount_t *mount;
+    int locked;
 
     size = (int)(uintptr_t)size_ptr;
     buf_addr = (uint64_t)buf_ptr_int;
@@ -993,27 +990,18 @@ static int sys_fstatfs(int fd, const char *size_ptr, uint64_t buf_ptr_int) {
     }
 
     if (!current_task) return -ESRCH;
-    if (fd < 0 || fd >= current_task->fds_capacity) {
-        return -EBADF;
-    }
-    if (!current_task->fds[fd].in_use) {
-        return -EBADF;
-    }
+    if (buf_addr >= KERNEL_VMA || buf_addr < 0x1000) return -EFAULT;
+    if (size < (int)sizeof(struct statfs_kernel)) return -EINVAL;
 
-    if (buf_addr >= KERNEL_VMA || buf_addr < 0x1000) {
-        return -EFAULT;
-    }
-
-    if (size < (int)sizeof(struct statfs_kernel)) {
-        return -EINVAL;
-    }
-
-    tfd = &current_task->fds[fd];
-    if ((tfd->type != FD_TYPE_FILE && !FD_TYPE_IS_PIPE(tfd->type)) ||
-        !tfd->node) return -EBADF;
-    node = (vfs_node_t *)tfd->node;
-    mount = vfs_get_mount_for_node(node);
-    fill_statfs_for_path(mount && mount->path ? mount->path : "/", &buf);
+    locked = task_fd_lock(current_task);
+    tfd = task_fd_get(current_task, fd);
+    node = tfd && (tfd->type == FD_TYPE_FILE || FD_TYPE_IS_PIPE(tfd->type))
+        ? tfd->node : NULL;
+    if (node) vfs_open(node, 0);
+    task_fd_unlock(locked);
+    if (!node) return -EBADF;
+    fill_statfs(node, &buf);
+    vfs_close(node);
     return copy_to_user((void *)buf_addr, &buf, sizeof(buf)) < 0 ?
            -EFAULT : 0;
 }

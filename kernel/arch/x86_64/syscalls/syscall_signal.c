@@ -1,4 +1,5 @@
 #include "syscall_defs.h"
+#include <lebirun/pit.h>
 #include <lebirun/debug.h>
 #include <lebirun/kstack.h>
 
@@ -828,11 +829,15 @@ static int sys_rt_sigtimedwait(const sigset_k *set_ptr, void *info_ptr,
                                size_t sigset_size) {
     sigset_k set;
     struct kernel_timespec timeout;
-    task_signals_t *sigs;
     uint8_t info[128];
     uint64_t timeout_ticks;
     uint64_t seconds;
     uint64_t frequency;
+    uint64_t fraction;
+    uint64_t generation;
+    uint64_t start;
+    uint64_t elapsed;
+    uint64_t wait;
     int signum;
 
     if (!set_ptr) return -EFAULT;
@@ -846,22 +851,29 @@ static int sys_rt_sigtimedwait(const sigset_k *set_ptr, void *info_ptr,
             timeout.tv_nsec >= 1000000000L) return -EINVAL;
         frequency = pit_freq ? pit_freq : 1000;
         seconds = (uint64_t)timeout.tv_sec;
-        if (seconds > UINT64_MAX / frequency) return -EINVAL;
-        timeout_ticks = seconds * frequency;
-        timeout_ticks += ((uint64_t)timeout.tv_nsec * frequency +
-                          999999999ULL) / 1000000000ULL;
-    }
-    sigs = ensure_task_signals(current_task);
-    if (!sigs) return -ENOMEM;
-    signum = signal_take_pending_info(current_task, set.sig[0], info);
-    if (!signum && timeout_ticks != 0) {
-        if (timeout_ptr)
-            sleep_ticks(timeout_ticks);
+        fraction = ((uint64_t)timeout.tv_nsec * frequency + 999999999ULL) /
+                   1000000000ULL;
+        if (seconds > (UINT64_MAX - 1 - fraction) / frequency)
+            timeout_ticks = UINT64_MAX - 1;
         else
-            block_current();
-        signum = signal_take_pending_info(current_task, set.sig[0], info);
+            timeout_ticks = seconds * frequency + fraction;
     }
-    if (!signum) return -EAGAIN;
+    set.sig[0] &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
+    if (info_ptr) {
+        if (!user_access_ok(info_ptr, sizeof(info), UACCESS_WRITE)) return -EFAULT;
+        user_access_end();
+    }
+    start = pit_get_ticks();
+    for (;;) {
+        generation = descriptor_ready_generation();
+        signum = signal_take_pending_info(current_task, set.sig[0], info);
+        if (signum) break;
+        elapsed = pit_get_ticks() - start;
+        if (timeout_ticks != UINT64_MAX && elapsed >= timeout_ticks) return -EAGAIN;
+        if (task_has_pending_signals()) return -EINTR;
+        wait = timeout_ticks == UINT64_MAX ? UINT64_MAX : timeout_ticks - elapsed;
+        descriptor_ready_wait_borrowed_keys(generation, wait, NULL, 0);
+    }
     if (info_ptr && copy_to_user(info_ptr, info, sizeof(info)) < 0)
         return -EFAULT;
     return signum;
@@ -1037,7 +1049,7 @@ static int deliver_signal(task_t *target, int sig,
             pending->info_size = 24;
             memset(pending->info, 0, 24);
             memcpy(pending->info, &sig, sizeof(sig));
-            sender = (uint32_t)getpid();
+            sender = (uint32_t)(current_task->thread ? current_task->ppid : current_task->pid);
             uid = (uint32_t)current_task->uid;
             memcpy(pending->info + 16, &sender, sizeof(sender));
             memcpy(pending->info + 20, &uid, sizeof(uid));
@@ -1062,8 +1074,8 @@ static int deliver_signal(task_t *target, int sig,
     }
     __atomic_add_fetch(&sigs->pending_sequence, 1, __ATOMIC_RELEASE);
 
-    if (target->state == TASK_BLOCKED && !ignored) {
-        wake_task(target);
+    if (!ignored) {
+        if (target->state == TASK_BLOCKED) wake_task(target);
         descriptor_ready_notify();
     }
 
@@ -1146,11 +1158,27 @@ static pid_t signal_find_next_permitted(pid_t after, pid_t self_pid,
     return result;
 }
 
+static int signal_send_pid(int pid, int tgid, int sig) {
+    task_t *target;
+    int result;
+
+    target = task_find_retain((pid_t)pid);
+    if (!target) return -ESRCH;
+    if (tgid && tgid != (target->thread ? target->ppid : target->pid))
+        result = -ESRCH;
+    else if (target->is_kernel_task || (current_task &&
+             !signal_permitted(current_task->uid, current_task->euid, target)))
+        result = -EPERM;
+    else
+        result = sig ? deliver_signal(target, sig, NULL, 1) : 0;
+    task_release_ref(target);
+    return result;
+}
+
 int sys_kill_impl(int pid, const char *sig_ptr, int unused) {
     int sig;
     int sent;
     int result;
-    task_t *t;
     task_t *target;
     pid_t pgid;
     pid_t self_pid;
@@ -1161,114 +1189,40 @@ int sys_kill_impl(int pid, const char *sig_ptr, int unused) {
 
     (void)unused;
     sig = (int)(uintptr_t)sig_ptr;
-    
     if (sig < 0 || sig >= NSIG) return -EINVAL;
-    
-    if (sig == 0) {
-        if (pid > 0) {
-            t = task_find_retain((pid_t)pid);
-            if (!t) return -ESRCH;
-            if (current_task &&
-                !signal_permitted(current_task->uid, current_task->euid, t)) {
-                task_release_ref(t);
-                return -EPERM;
-            }
-            task_release_ref(t);
-            return 0;
-        }
-        if (!current_task) return -ESRCH;
-        pgid = 0;
-        if (pid == 0) pgid = current_task->pgid ? current_task->pgid : current_task->pid;
-        else pgid = (pid_t)(-pid);
-        next_pid = signal_find_next_pgrp(pgid, 0);
-        if (next_pid <= 0) return -ESRCH;
-        if (current_task->euid == 0) return 0;
-        last_pid = 0;
-        for (;;) {
-            next_pid = signal_find_next_pgrp(pgid, last_pid);
-            if (next_pid <= 0) break;
-            last_pid = next_pid;
-            t = task_find_retain(next_pid);
-            if (!t) continue;
-            if (!t->is_kernel_task &&
-                signal_permitted(current_task->uid, current_task->euid, t)) {
-                task_release_ref(t);
-                return 0;
-            }
-            task_release_ref(t);
-        }
-        return -EPERM;
-    }
+    if (pid > 0) return signal_send_pid(pid, 0, sig);
+    if (!current_task || pid == INT32_MIN) return -ESRCH;
 
-    if (pid > 0) {
-        target = task_find_retain((pid_t)pid);
-        if (!target) return -ESRCH;
-        if (target->is_kernel_task) {
-            task_release_ref(target);
-            return -EPERM;
-        }
-        if (current_task &&
-            !signal_permitted(current_task->uid, current_task->euid, target)) {
-            task_release_ref(target);
-            return -EPERM;
-        }
-        result = deliver_signal(target, sig, NULL, 1);
-        task_release_ref(target);
-        return result;
-    }
-
-    if (!current_task) return -ESRCH;
-
-    if (pid == -1) {
-        sent = 0;
-        self_pid = current_task->pid;
-        uid = current_task->uid;
-        euid = current_task->euid;
-        last_pid = 0;
-        for (;;) {
-            next_pid = signal_find_next_permitted(last_pid, self_pid, uid,
-                                                  euid);
-            if (next_pid <= 0) break;
-            last_pid = next_pid;
-            t = task_find_retain(next_pid);
-            if (t) {
-                result = deliver_signal(t, sig, NULL, 1);
-                task_release_ref(t);
-                if (result == 0) sent++;
-            }
-        }
-        return sent > 0 ? 0 : -ESRCH;
-    }
-
-    if (pid == 0) {
-        pgid = current_task->pgid ? current_task->pgid : current_task->pid;
-    } else {
-        pgid = (pid_t)(-pid);
-    }
-    if (pgid <= 0) return -EINVAL;
-
+    uid = current_task->uid;
+    euid = current_task->euid;
     sent = 0;
     last_pid = 0;
-    for (;;) {
-        next_pid = signal_find_next_pgrp(pgid, last_pid);
-        if (next_pid <= 0) break;
-        last_pid = next_pid;
-        t = task_find_retain(next_pid);
-        if (!t) continue;
-        if (t->is_kernel_task) {
-            task_release_ref(t);
-            continue;
+    if (pid == -1) {
+        self_pid = current_task->pid;
+        while ((next_pid = signal_find_next_permitted(last_pid, self_pid, uid, euid)) > 0) {
+            last_pid = next_pid;
+            target = task_find_retain(next_pid);
+            if (!target) continue;
+            result = sig ? deliver_signal(target, sig, NULL, 1) : 0;
+            task_release_ref(target);
+            if (!result) {
+                if (!sig) return 0;
+                sent++;
+            }
         }
-        if (current_task &&
-            !signal_permitted(current_task->uid, current_task->euid, t)) {
-            task_release_ref(t);
-            continue;
-        }
-        result = deliver_signal(t, sig, NULL, 1);
-        if (result == 0) sent++;
-        task_release_ref(t);
+        return sent ? 0 : -ESRCH;
     }
-    if (sent > 0) return 0;
+
+    pgid = pid ? -(pid_t)pid : current_task->pgid ? current_task->pgid : current_task->pid;
+    while ((next_pid = signal_find_next_pgrp(pgid, last_pid)) > 0) {
+        last_pid = next_pid;
+        result = signal_send_pid(next_pid, 0, sig);
+        if (!result) {
+            if (!sig) return 0;
+            sent++;
+        }
+    }
+    if (sent) return 0;
     return signal_find_next_pgrp(pgid, 0) > 0 ? -EPERM : -ESRCH;
 }
 
@@ -1276,8 +1230,8 @@ static int sys_tgkill(int tgid, const char *tid_ptr, int sig) {
     int tid;
 
     tid = (int)(uintptr_t)tid_ptr;
-    if (tgid <= 0 || tid <= 0) return -EINVAL;
-    return sys_kill_impl(tid, (const char *)(uintptr_t)sig, 0);
+    if (tgid <= 0 || tid <= 0 || sig < 0 || sig >= NSIG) return -EINVAL;
+    return signal_send_pid(tid, tgid, sig);
 }
 
 static int sys_tkill(int tid, const char *sig_ptr, int unused) {
@@ -1316,11 +1270,10 @@ static int sys_sigaltstack(uint64_t ss_ptr, const char *old_ss_ptr,
     sp = current_task && current_task->syscall_frame ?
          current_task->syscall_frame->rsp : 0;
 
-    if (new_addr && new_addr < KERNEL_VMA && new_addr >= 0x1000 &&
-        copy_from_user(&new_stack, (void *)new_addr, sizeof(stack_k)) < 0)
+    if (new_addr && copy_from_user(&new_stack, (void *)new_addr, sizeof(stack_k)) < 0)
         return -EFAULT;
 
-    if (old_addr && old_addr < KERNEL_VMA && old_addr >= 0x1000) {
+    if (old_addr) {
         memset(&old_stack, 0, sizeof(old_stack));
         if (signal_altstack_usable(sigs)) old_stack = sigs->altstack;
         else old_stack.ss_flags = SS_DISABLE;
@@ -1329,7 +1282,7 @@ static int sys_sigaltstack(uint64_t ss_ptr, const char *old_ss_ptr,
             return -EFAULT;
     }
 
-    if (new_addr && new_addr < KERNEL_VMA && new_addr >= 0x1000) {
+    if (new_addr) {
         if (signal_on_altstack(sigs, sp)) return -EPERM;
         if (new_stack.ss_flags & ~SS_DISABLE) return -EINVAL;
         if (new_stack.ss_flags & SS_DISABLE)

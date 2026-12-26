@@ -1,4 +1,5 @@
 #include "syscall_defs.h"
+#include <lebirun/inotify.h>
 #include <lebirun/creds.h>
 #include <lebirun/pty.h>
 
@@ -660,6 +661,12 @@ static int sys_ioctl(int fd, const char *request_ptr, uint64_t arg) {
 
     if (!current_task) return -ESRCH;
     if (is_socket_fd(fd)) return socket_ioctl(fd, request, arg);
+    if (request == FIONREAD && inotify_is_fd(fd)) {
+        tmp_int = inotify_pending_bytes(fd);
+        if (tmp_int < 0) return tmp_int;
+        return copy_to_user((void *)(uintptr_t)arg, &tmp_int, sizeof(tmp_int)) < 0 ?
+            -EFAULT : 0;
+    }
     if (fd < 0 || fd >= current_task->fds_capacity) {
         return -EBADF;
     }

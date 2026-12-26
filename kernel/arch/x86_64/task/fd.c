@@ -147,10 +147,12 @@ void task_init_fds(task_t *task) {
     task->fds[1].in_use = 1;
     task->fds[1].type = FD_TYPE_STDOUT;
     task->fds[1].ref_count = 1;
+    task->fds[1].flags = VFS_O_WRONLY;
     task->fds[2].identity = identity + 3;
     task->fds[2].in_use = 1;
     task->fds[2].type = FD_TYPE_STDERR;
     task->fds[2].ref_count = 1;
+    task->fds[2].flags = VFS_O_WRONLY;
 }
 
 int task_fd_lock(task_t *task) {

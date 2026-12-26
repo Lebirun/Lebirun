@@ -1,4 +1,5 @@
 #include "syscall_defs.h"
+#include <lebirun/timekeeping.h>
 
 extern task_t *current_task;
 
@@ -8,6 +9,9 @@ extern task_t *current_task;
 #define IPC_CREAT 01000
 #define IPC_EXCL 02000
 #define IPC_RMID 0
+#define IPC_SET 1
+#define IPC_STAT 2
+#define SHM_DEST 01000
 
 typedef struct {
     int in_use;
@@ -20,7 +24,34 @@ typedef struct {
     uint32_t mode;
     uint64_t uid;
     uint64_t gid;
+    uint64_t requested_size;
+    int64_t atime;
+    int64_t dtime;
+    int64_t ctime;
+    pid_t creator;
+    pid_t last_pid;
+    uint32_t creator_uid;
+    uint32_t creator_gid;
 } shm_seg_t;
+
+struct shm_stat {
+    int key;
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t cuid;
+    uint32_t cgid;
+    uint32_t mode;
+    int seq;
+    unsigned long reserved[2];
+    uint64_t size;
+    int64_t atime;
+    int64_t dtime;
+    int64_t ctime;
+    pid_t creator;
+    pid_t last_pid;
+    unsigned long nattach;
+    unsigned long unused[2];
+};
 
 typedef struct shm_attachment {
     struct shm_attachment *next;
@@ -58,15 +89,23 @@ static void shm_reclaim_storage(void) {
     shm_capacity = 0;
 }
 
-static int shm_permission(shm_seg_t *segment, int write_access) {
+static int shm_permission(shm_seg_t *segment, unsigned int want) {
     uint32_t bits;
+    int i;
 
     if (!segment || !current_task) return 0;
     if (current_task->euid == 0) return 1;
     if (current_task->euid == segment->uid) bits = segment->mode >> 6;
-    else if (current_task->egid == segment->gid) bits = segment->mode >> 3;
-    else bits = segment->mode;
-    return (bits & 4) && (!write_access || (bits & 2));
+    else {
+        bits = segment->mode;
+        if (current_task->egid == segment->gid) bits >>= 3;
+        else for (i = 0; i < current_task->ngroups; i++) {
+            if (current_task->groups[i] != segment->gid) continue;
+            bits >>= 3;
+            break;
+        }
+    }
+    return (bits & want) == want;
 }
 
 static void shm_free_segment(shm_seg_t *segment) {
@@ -235,17 +274,21 @@ static void shm_drop_attachment(shm_attachment_t **link) {
     *link = attachment->next;
     segment = &shm_segs[attachment->shmid];
     if (segment->nattach > 0) segment->nattach--;
+    segment->dtime = (int64_t)(timekeeping_realtime_ns() / 1000000000ULL);
+    if (current_task && current_task->vm == attachment->vm)
+        segment->last_pid = current_task->thread ? current_task->ppid : current_task->pid;
     if (segment->removed && segment->nattach == 0) shm_free_segment(segment);
     kfree(attachment);
 }
 
 static int sys_shmget(int key, const char *size_ptr, int shmflg) {
     uint64_t size;
+    uint64_t requested_size;
     int slot;
     int i;
     shm_seg_t *segment;
 
-    size = (uint64_t)(uintptr_t)size_ptr;
+    requested_size = (uint64_t)(uintptr_t)size_ptr;
     mutex_lock(&shm_lock);
     if (key != 0) {
         for (i = 0; i < shm_capacity; i++) {
@@ -255,7 +298,12 @@ static int sys_shmget(int key, const char *size_ptr, int shmflg) {
                 mutex_unlock(&shm_lock);
                 return -EEXIST;
             }
-            if (size != 0 && size > shm_segs[i].size) {
+            if (!shm_permission(&shm_segs[i],
+                                (shmflg | (shmflg >> 3) | (shmflg >> 6)) & 7)) {
+                mutex_unlock(&shm_lock);
+                return -EACCES;
+            }
+            if (requested_size > shm_segs[i].requested_size) {
                 mutex_unlock(&shm_lock);
                 return -EINVAL;
             }
@@ -267,6 +315,11 @@ static int sys_shmget(int key, const char *size_ptr, int shmflg) {
         mutex_unlock(&shm_lock);
         return -ENOENT;
     }
+    if (!requested_size || requested_size > UINT64_MAX - (PAGE_SIZE - 1)) {
+        mutex_unlock(&shm_lock);
+        return -EINVAL;
+    }
+    size = (requested_size + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
     slot = -1;
     for (i = 0; i < shm_capacity; i++) {
         if (!shm_segs[i].in_use) {
@@ -281,24 +334,24 @@ static int sys_shmget(int key, const char *size_ptr, int shmflg) {
             return -ENOMEM;
         }
     }
-    if (size == 0) size = PAGE_SIZE;
-    size = (size + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
-    if (size == 0) {
-        mutex_unlock(&shm_lock);
-        return -EINVAL;
-    }
     segment = &shm_segs[slot];
     memset(segment, 0, sizeof(*segment));
     if (shm_allocate_pages(segment, size) != 0) {
+        shm_reclaim_storage();
         mutex_unlock(&shm_lock);
         return -ENOMEM;
     }
     segment->in_use = 1;
     segment->key = key;
     segment->size = size;
+    segment->requested_size = requested_size;
     segment->mode = (uint32_t)shmflg & 0777u;
     segment->uid = current_task ? current_task->euid : 0;
     segment->gid = current_task ? current_task->egid : 0;
+    segment->creator_uid = segment->uid;
+    segment->creator_gid = segment->gid;
+    segment->creator = current_task ? (current_task->thread ? current_task->ppid : current_task->pid) : 0;
+    segment->ctime = (int64_t)(timekeeping_realtime_ns() / 1000000000ULL);
     mutex_unlock(&shm_lock);
     return slot;
 }
@@ -313,6 +366,7 @@ static int64_t shmat_locked(int shmid, const char *shmaddr_ptr, int shmflg) {
     uint64_t offset;
 
     if (!current_task) return -ESRCH;
+    if (shmflg & ~(SHM_RDONLY | SHM_RND)) return -EINVAL;
     requested = (uint64_t)(uintptr_t)shmaddr_ptr;
     if (requested != 0 && !(shmflg & SHM_RND) &&
         (requested & (PAGE_SIZE - 1)) != 0) return -EINVAL;
@@ -327,7 +381,7 @@ static int64_t shmat_locked(int shmid, const char *shmaddr_ptr, int shmflg) {
     }
     segment = &shm_segs[shmid];
     readonly = (shmflg & SHM_RDONLY) != 0;
-    if (!shm_permission(segment, !readonly)) {
+    if (!shm_permission(segment, readonly ? 4 : 6)) {
         mutex_unlock(&shm_lock);
         kfree(attachment);
         return -EACCES;
@@ -336,7 +390,7 @@ static int64_t shmat_locked(int shmid, const char *shmaddr_ptr, int shmflg) {
     if (!address || shm_map_segment(segment, address, readonly) != 0) {
         mutex_unlock(&shm_lock);
         kfree(attachment);
-        return -ENOMEM;
+        return !address && requested ? -EINVAL : -ENOMEM;
     }
     flags = VMM_PTE_PRESENT | VMM_PTE_USER | VMM_PTE_NX |
             VMM_PTE_NOFREE | VMM_PTE_SHARED;
@@ -361,6 +415,8 @@ static int64_t shmat_locked(int shmid, const char *shmaddr_ptr, int shmflg) {
     attachment->next = shm_attachments;
     shm_attachments = attachment;
     segment->nattach++;
+    segment->atime = (int64_t)(timekeeping_realtime_ns() / 1000000000ULL);
+    segment->last_pid = current_task->thread ? current_task->ppid : current_task->pid;
     current_task->vm->mmap_next_addr = address;
     mutex_unlock(&shm_lock);
     return (int64_t)address;
@@ -429,29 +485,59 @@ void shm_prune_task(task_t *task) {
 static int sys_shmctl(int shmid, const char *cmd_ptr, uint64_t buf) {
     int cmd;
     shm_seg_t *segment;
+    struct shm_stat value;
 
-    (void)buf;
-    cmd = (int)(uintptr_t)cmd_ptr;
-    cmd &= ~0x100;
+    cmd = (int)(uintptr_t)cmd_ptr & ~0x100;
+    if (cmd == IPC_SET &&
+        copy_from_user(&value, (void *)(uintptr_t)buf, sizeof(value)) < 0)
+        return -EFAULT;
     mutex_lock(&shm_lock);
     if (shmid < 0 || shmid >= shm_capacity || !shm_segs[shmid].in_use) {
         mutex_unlock(&shm_lock);
         return -EINVAL;
     }
     segment = &shm_segs[shmid];
+    if (cmd == IPC_STAT) {
+        if (!shm_permission(segment, 4)) {
+            mutex_unlock(&shm_lock);
+            return -EACCES;
+        }
+        memset(&value, 0, sizeof(value));
+        value.key = segment->removed ? 0 : segment->key;
+        value.uid = segment->uid;
+        value.gid = segment->gid;
+        value.cuid = segment->creator_uid;
+        value.cgid = segment->creator_gid;
+        value.mode = segment->mode | (segment->removed ? SHM_DEST : 0);
+        value.size = segment->requested_size;
+        value.atime = segment->atime;
+        value.dtime = segment->dtime;
+        value.ctime = segment->ctime;
+        value.creator = segment->creator;
+        value.last_pid = segment->last_pid;
+        value.nattach = segment->nattach;
+        mutex_unlock(&shm_lock);
+        return copy_to_user((void *)(uintptr_t)buf, &value, sizeof(value)) < 0 ? -EFAULT : 0;
+    }
     if (!current_task || (current_task->euid != 0 &&
-        current_task->euid != segment->uid)) {
+        current_task->euid != segment->uid && current_task->euid != segment->creator_uid)) {
         mutex_unlock(&shm_lock);
         return -EPERM;
     }
-    if (cmd != IPC_RMID) {
+    if (cmd == IPC_SET) {
+        segment->mode = value.mode & 0777;
+        segment->uid = value.uid;
+        segment->gid = value.gid;
+        segment->ctime = (int64_t)(timekeeping_realtime_ns() / 1000000000ULL);
+    } else if (cmd == IPC_RMID) {
+        segment->removed = 1;
+        segment->key = -1;
+        if (segment->nattach == 0) shm_free_segment(segment);
+        shm_reclaim_storage();
+    } else {
         mutex_unlock(&shm_lock);
         return -EINVAL;
     }
-    segment->removed = 1;
-    segment->key = -1;
-    if (segment->nattach == 0) shm_free_segment(segment);
-    shm_reclaim_storage();
     mutex_unlock(&shm_lock);
     return 0;
 }
@@ -548,7 +634,7 @@ int shm_fork_vm(task_vm_t *parent_vm, task_vm_t *child_vm) {
     mutex_lock(&shm_lock);
     attachment = shm_attachments;
     while (attachment) {
-        if (attachment->vm == parent_vm) {
+        if (attachment->vm == parent_vm && shm_attachment_area(child_vm, attachment)) {
             copy = (shm_attachment_t *)kmalloc(sizeof(*copy));
             if (!copy) {
                 mutex_unlock(&shm_lock);

@@ -5,6 +5,9 @@
 #define INOTIFY_BASE_FD 0x78000000
 #define INOTIFY_NONBLOCK 0x800
 #define INOTIFY_CLOEXEC 0x80000
+#define INOTIFY_ONLYDIR 0x01000000u
+#define INOTIFY_DONT_FOLLOW 0x02000000u
+#define INOTIFY_ALL_EVENTS 0x00000fffu
 #define INOTIFY_MASK_ADD 0x20000000
 #define INOTIFY_MASK_CREATE 0x10000000
 #define INOTIFY_IGNORED 0x00008000
@@ -107,8 +110,9 @@ static inotify_instance_t *inotify_get(int fd) {
     int index;
     inotify_instance_t *instance;
 
+    if (fd < INOTIFY_BASE_FD) return NULL;
     index = fd - INOTIFY_BASE_FD;
-    if (index < 0 || index >= inotify_capacity || !current_task) return NULL;
+    if (index >= inotify_capacity || !current_task) return NULL;
     instance = &inotify_instances[index];
     if (!instance->in_use || instance->owner_pid != current_task->pid)
         return NULL;
@@ -208,12 +212,25 @@ static int sys_inotify_add_watch(int fd, const char *pathname, uint64_t mask) {
     int new_capacity;
     int i;
     int wd;
+    int error;
 
+    if (!(mask & INOTIFY_ALL_EVENTS) ||
+        ((mask & INOTIFY_MASK_ADD) && (mask & INOTIFY_MASK_CREATE)))
+        return -EINVAL;
     path = copy_string_from_user_alloc(pathname);
     if (!path) return -EFAULT;
-    node = vfs_lookup(path);
+    node = vfs_namei_error(path, !(mask & INOTIFY_DONT_FOLLOW), &error);
     kfree(path);
-    if (!node) return -ENOENT;
+    if (!node) return error;
+    if ((mask & INOTIFY_ONLYDIR) && VFS_GET_TYPE(node->flags) != VFS_DIRECTORY) {
+        vfs_release(node);
+        return -ENOTDIR;
+    }
+    error = vfs_check_perm(node, VFS_PERM_READ);
+    if (error < 0) {
+        vfs_release(node);
+        return error;
+    }
     mutex_lock(&inotify_lock);
     instance = inotify_get(fd);
     if (!instance) {
@@ -366,6 +383,7 @@ int inotify_read_fd(int fd, void *buffer, int length) {
     int flags;
     int written;
 
+    if (length < 16) return -EINVAL;
     out = buffer;
     written = 0;
     identity = 0;
@@ -384,7 +402,7 @@ int inotify_read_fd(int fd, void *buffer, int length) {
             mutex_unlock(&inotify_lock);
             if (written) return written;
             if (flags & INOTIFY_NONBLOCK) return -EAGAIN;
-            if (signal_pending_mask(current_task)) return -EINTR;
+            if (task_has_pending_signals()) return -EINTR;
             descriptor_ready_wait_borrowed_keys(generation, UINT64_MAX, NULL, 0);
             continue;
         }
@@ -398,10 +416,8 @@ int inotify_read_fd(int fd, void *buffer, int length) {
             return written ? written : -EFAULT;
         }
         instance->head = event->next;
-        if (!instance->head) {
-            instance->tail = NULL;
-            instance->overflowed = 0;
-        }
+        if (!instance->head) instance->tail = NULL;
+        if (event->mask == INOTIFY_Q_OVERFLOW) instance->overflowed = 0;
         instance->queue_count--;
         mutex_unlock(&inotify_lock);
         if (copy_to_user(out, (uint8_t *)event + offsetof(inotify_queued_event_t, wd),
@@ -414,6 +430,26 @@ int inotify_read_fd(int fd, void *buffer, int length) {
         out += output_size;
         if (length - written < 16) return written;
     }
+}
+
+int inotify_pending_bytes(int fd) {
+    inotify_instance_t *instance;
+    inotify_queued_event_t *event;
+    uint64_t bytes;
+
+    mutex_lock(&inotify_lock);
+    instance = inotify_get(fd);
+    if (!instance) {
+        mutex_unlock(&inotify_lock);
+        return -EBADF;
+    }
+    bytes = 0;
+    for (event = instance->head; event; event = event->next) {
+        bytes += 16 + (uint64_t)event->name_length;
+        if (bytes >= INT32_MAX) break;
+    }
+    mutex_unlock(&inotify_lock);
+    return bytes > INT32_MAX ? INT32_MAX : (int)bytes;
 }
 
 static void inotify_close_locked(inotify_instance_t *instance, int fd) {

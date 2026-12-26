@@ -215,8 +215,8 @@ static int sys_mknodat(int dirfd, const char *pathname, int mode,
     type = mode & S_IFMT;
     if (type == 0 || type == S_IFREG) {
         result = vfs_create(parent, name,
-                            ((uint64_t)mode & 07777) &
-                            ~current_task->creation_mask);
+                            (((uint64_t)mode & 07777) &
+                             ~current_task->creation_mask) | VFS_CREATE_EXCL);
     } else if (type == S_IFIFO) {
         result = vfs_mknod(parent, name,
                            S_IFIFO | (((uint64_t)mode & 07777) &
@@ -235,7 +235,7 @@ static int sys_mknodat(int dirfd, const char *pathname, int mode,
     return ramfs_err_to_errno(result);
 }
 
-static int sys_fchownat(int dirfd, const char *pathname, int owner,
+int syscall_fchownat(int dirfd, const char *pathname, int owner,
                         int group, int flags) {
     char *path;
     vfs_node_t *node;
@@ -245,11 +245,11 @@ static int sys_fchownat(int dirfd, const char *pathname, int owner,
     int result;
 
     if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) return -EINVAL;
-    result = resolve_at_path_alloc(dirfd, pathname, flags & AT_EMPTY_PATH, &path);
-    if (result < 0) return result;
-    if (!current_task) {
-        kfree(path);
-        return -ESRCH;
+    if (!current_task) return -ESRCH;
+    path = NULL;
+    if (pathname || !(flags & AT_EMPTY_PATH)) {
+        result = resolve_at_path_alloc(dirfd, pathname, flags & AT_EMPTY_PATH, &path);
+        if (result < 0) return result;
     }
 
     if (current_task->euid != 0) {
@@ -257,11 +257,11 @@ static int sys_fchownat(int dirfd, const char *pathname, int owner,
         return -EPERM;
     }
 
-    empty_fd = !*path && dirfd != AT_FDCWD;
+    empty_fd = (!path || !*path) && dirfd != AT_FDCWD;
     if (empty_fd)
         node = at_fd_node(dirfd);
     else
-        node = vfs_namei_error(*path ? path : ".",
+        node = vfs_namei_error(path && *path ? path : ".",
                                !(flags & AT_SYMLINK_NOFOLLOW), &result);
     kfree(path);
     if (!node) return empty_fd ? -EBADF : result;
@@ -578,67 +578,82 @@ int syscall_readlinkat(int dirfd, const char *pathname, uint64_t buf_ptr,
     return (int)n;
 }
 
-static int sys_fchmodat(int dirfd, const char *pathname, int mode) {
+int syscall_fchmodat2(int dirfd, const char *pathname, int mode, int flags) {
     char *path;
     vfs_node_t *node;
     int result;
+    int fd_node;
 
-    result = resolve_at_path_alloc(dirfd, pathname, 0, &path);
-    if (result < 0) return result;
-    if (!current_task) {
-        kfree(path);
-        return -ESRCH;
+    if (flags & ~(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW)) return -EINVAL;
+    if (!current_task) return -ESRCH;
+    path = NULL;
+    if (pathname || !(flags & AT_EMPTY_PATH)) {
+        result = resolve_at_path_alloc(dirfd, pathname, flags & AT_EMPTY_PATH, &path);
+        if (result < 0) return result;
     }
-
-    node = vfs_namei(path);
+    fd_node = (!path || !*path) && dirfd != AT_FDCWD;
+    node = fd_node ? at_fd_node(dirfd) :
+        vfs_namei_error(path && *path ? path : ".", !(flags & AT_SYMLINK_NOFOLLOW), &result);
     kfree(path);
-    if (!node) return -ENOENT;
-    if (vfs_get_mount_flags_for_node(node) & VFS_MS_RDONLY) {
-        vfs_release(node);
-        return -EROFS;
-    }
-
-    if (current_task->euid != 0 && current_task->euid != node->uid) {
-        vfs_release(node);
-        return -EPERM;
-    }
-
-    if (node->ops && node->ops->chmod) {
+    if (!node) return fd_node ? -EBADF : result;
+    if (VFS_GET_TYPE(node->flags) == VFS_SYMLINK)
+        result = -EOPNOTSUPP;
+    else if (vfs_get_mount_flags_for_node(node) & VFS_MS_RDONLY)
+        result = -EROFS;
+    else if (current_task->euid != 0 && current_task->euid != node->uid)
+        result = -EPERM;
+    else if (node->ops && node->ops->chmod)
         result = node->ops->chmod(node, (uint64_t)mode & 07777);
-        vfs_release(node);
-        return result;
+    else {
+        node->mask = (uint64_t)mode & 07777;
+        result = 0;
     }
-    node->mask = (uint64_t)mode & 07777;
-    vfs_release(node);
-    return 0;
+    if (fd_node) vfs_close(node);
+    else vfs_release(node);
+    return result;
+}
+
+static int sys_fchmodat(int dirfd, const char *pathname, int mode) {
+    return syscall_fchmodat2(dirfd, pathname, mode, 0);
+}
+
+static int sys_faccessat2(int dirfd, const char *pathname, int mode, int flags) {
+    char *path;
+    vfs_node_t *node;
+    int result;
+    int fd_node;
+    int real_ids;
+    uint64_t uid;
+
+    if ((mode & ~7) || (flags & ~(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_EACCESS)))
+        return -EINVAL;
+    if (!current_task) return -ESRCH;
+    result = resolve_at_path_alloc(dirfd, pathname, flags & AT_EMPTY_PATH, &path);
+    if (result < 0) return result;
+
+    real_ids = !(flags & AT_EACCESS);
+    fd_node = !*path && dirfd != AT_FDCWD;
+    node = fd_node ? at_fd_node(dirfd) :
+        vfs_namei_access(*path ? path : ".", !(flags & AT_SYMLINK_NOFOLLOW),
+                         real_ids, &result);
+    kfree(path);
+    if (!node) return fd_node ? -EBADF : result;
+
+    uid = real_ids ? current_task->uid : current_task->euid;
+    if ((mode & VFS_PERM_WRITE) && (vfs_get_mount_flags_for_node(node) & VFS_MS_RDONLY))
+        result = -EROFS;
+    else if (uid == 0)
+        result = (mode & VFS_PERM_EXEC) && VFS_GET_TYPE(node->flags) != VFS_DIRECTORY &&
+                 !(node->mask & 0111) ? -EACCES : 0;
+    else
+        result = vfs_check_perm_ids(node, mode, real_ids);
+    if (fd_node) vfs_close(node);
+    else vfs_release(node);
+    return result;
 }
 
 int syscall_faccessat(int dirfd, const char *pathname, int mode) {
-    char *path;
-    vfs_node_t *node;
-    int result;
-
-    if (mode & ~7) return -EINVAL;
-    result = resolve_at_path_alloc(dirfd, pathname, 0, &path);
-    if (result < 0) return result;
-    if (!current_task) {
-        kfree(path);
-        return -ESRCH;
-    }
-
-    node = vfs_namei(path);
-    kfree(path);
-    if (!node) return -ENOENT;
-
-    if ((mode & 2) && (vfs_get_mount_flags_for_node(node) & VFS_MS_RDONLY))
-        result = -EROFS;
-    else if (current_task->euid == 0)
-        result = (mode & 1) && VFS_GET_TYPE(node->flags) != VFS_DIRECTORY &&
-                 !(node->mask & 0111) ? -EACCES : 0;
-    else
-        result = vfs_check_perm(node, mode);
-    vfs_release(node);
-    return result;
+    return sys_faccessat2(dirfd, pathname, mode, 0);
 }
 
 int vfs_stat_path(int dirfd, const char *pathname, struct kernel_stat *st,
@@ -695,14 +710,12 @@ int vfs_stat_path(int dirfd, const char *pathname, struct kernel_stat *st,
     }
     
     st->st_mode = mode;
-    st->st_nlink = 1;
     st->st_uid = node->uid;
     st->st_gid = node->gid;
     st->st_rdev = 0;
-    st->st_nlink = ramfs_node_link_count(node);
+    vfs_stat_usage(node, st);
     st->st_size = node->length;
     st->st_blksize = 4096;
-    st->st_blocks = (node->length + 511) / 512;
     st->st_atim.tv_sec = node->atime;
     st->st_mtim.tv_sec = node->mtime;
     st->st_ctim.tv_sec = node->ctime;
@@ -774,17 +787,14 @@ static int sys_utimensat(int dirfd, const char *pathname,
         if (!node) return -EBADF;
     } else if (empty_path) {
         if (!pathname && !(flags & AT_EMPTY_PATH)) return -EFAULT;
-        node = vfs_namei(".");
-        if (!node) return -ENOENT;
+        node = vfs_namei_error(".", 1, &result);
+        if (!node) return result;
     } else {
         result = resolve_at_path_alloc(dirfd, pathname, 0, &path);
         if (result < 0) return result;
-        if (flags & AT_SYMLINK_NOFOLLOW)
-            node = vfs_namei_nofollow(path);
-        else
-            node = vfs_namei(path);
+        node = vfs_namei_error(path, !(flags & AT_SYMLINK_NOFOLLOW), &result);
         kfree(path);
-        if (!node) return -ENOENT;
+        if (!node) return result;
     }
     if (vfs_get_mount_flags_for_node(node) & VFS_MS_RDONLY) {
         result = -EROFS;
@@ -812,7 +822,8 @@ static int sys_utimensat(int dirfd, const char *pathname,
         else if (requested[1].tv_nsec != UTIME_OMIT)
             mtime = (uint64_t)requested[1].tv_sec;
     }
-    result = vfs_set_times(node, atime, mtime, now) == 0 ? 0 : -EIO;
+    result = vfs_set_times(node, atime, mtime, now);
+    if (result == -1) result = -EIO;
 out:
     if (empty_path && dirfd != AT_FDCWD) vfs_close(node);
     else vfs_release(node);
@@ -831,7 +842,7 @@ void syscalls_at_init(void) {
     syscall_table_set(SYSCALL_OPENAT, (void *)(syscall_openat));
     syscall_table_set(SYSCALL_MKDIRAT, (void *)(syscall_mkdirat));
     syscall_table_set(SYSCALL_MKNODAT, (void *)(sys_mknodat));
-    syscall_table_set(SYSCALL_FCHOWNAT, (void *)(sys_fchownat));
+    syscall_table_set(SYSCALL_FCHOWNAT, (void *)(syscall_fchownat));
     syscall_table_set(SYSCALL_UNLINKAT, (void *)(sys_unlinkat));
     syscall_table_set(SYSCALL_RMDIR, (void *)(sys_rmdir));
     syscall_table_set(SYSCALL_RENAMEAT, (void *)(syscall_renameat));
@@ -840,6 +851,8 @@ void syscalls_at_init(void) {
     syscall_table_set(SYSCALL_READLINKAT, (void *)(syscall_readlinkat));
     syscall_table_set(SYSCALL_FCHMODAT, (void *)(sys_fchmodat));
     syscall_table_set(SYSCALL_FACCESSAT, (void *)(syscall_faccessat));
+    syscall_table_set(SYSCALL_FACCESSAT2, (void *)(sys_faccessat2));
+    syscall_table_set(SYSCALL_FCHMODAT2, (void *)(syscall_fchmodat2));
     syscall_table_set(SYSCALL_FSTATAT, (void *)(syscall_fstatat));
     syscall_table_set(SYSCALL_UTIMENSAT, (void *)(sys_utimensat));
     syscall_table_set(SYSCALL_RENAMEAT2, (void *)(sys_renameat2));

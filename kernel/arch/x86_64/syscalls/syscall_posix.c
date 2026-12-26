@@ -750,6 +750,18 @@ static int sys_stat(uint64_t path_ptr, const char *buf_ptr, int unused) {
                            (const char *)(uintptr_t)path_ptr,
                            (uint64_t)(uintptr_t)buf_ptr, 0);
 }
+void vfs_stat_usage(vfs_node_t *node, struct kernel_stat *st) {
+    uint64_t links;
+    uint64_t blocks;
+
+    links = ramfs_node_link_count(node);
+    blocks = node->length / 512 + (node->length % 512 != 0);
+    if (node->ops && node->ops->stat_usage)
+        node->ops->stat_usage(node, &links, &blocks);
+    st->st_nlink = links;
+    st->st_blocks = blocks;
+}
+
 static int fd_stat_locked(int fd, struct kernel_stat *st) {
     int pty_fd;
     vfs_node_t *node;
@@ -817,13 +829,11 @@ static int fd_stat_locked(int fd, struct kernel_stat *st) {
             st->st_ino = node->inode ? node->inode : 1;
 
             st->st_mode = vfs_node_to_unix_mode(node);
-            st->st_nlink = 1;
             st->st_uid = node->uid;
             st->st_gid = node->gid;
-            st->st_nlink = ramfs_node_link_count(node);
+            vfs_stat_usage(node, st);
             st->st_size = node->length;
             st->st_blksize = 4096;
-            st->st_blocks = (node->length + 511) / 512;
             st->st_atim.tv_sec = node->atime;
             st->st_mtim.tv_sec = node->mtime;
             st->st_ctim.tv_sec = node->ctime;
@@ -871,7 +881,7 @@ static int64_t sys_lseek_new(int fd, const char *offset_ptr, int whence) {
     if (!current_task->fds[fd].in_use) return -EBADF;
 
     tfd = &current_task->fds[fd];
-    if (FD_TYPE_IS_PTY(tfd->type)) return -ESPIPE;
+    if (FD_TYPE_IS_PTY(tfd->type) || tfd->type == FD_TYPE_SOCKET) return -ESPIPE;
     if (FD_TYPE_IS_PIPE(tfd->type)) return -ESPIPE;
     if (tfd->type == FD_TYPE_STDIN || tfd->type == FD_TYPE_STDOUT || tfd->type == FD_TYPE_STDERR) return -ESPIPE;
     if (tfd->type != FD_TYPE_FILE || !tfd->node) return -EBADF;
@@ -943,7 +953,8 @@ static int sys_gettimeofday(uint64_t tv_ptr, const char *tz_ptr, int unused) {
     
     (void)tz_ptr; (void)unused;
     tv_addr = (uint64_t)tv_ptr;
-    if (!tv_addr || tv_addr >= KERNEL_VMA || tv_addr < 0x1000)
+    if (!tv_addr) return 0;
+    if (tv_addr >= KERNEL_VMA || tv_addr < 0x1000)
         return -EFAULT;
     tv = (struct kernel_timeval *)tv_addr;
     nanoseconds = timekeeping_realtime_ns();
@@ -1568,7 +1579,9 @@ static int file_lock_range(vfs_node_t *node, task_fd_t *tfd,
 static int sys_fcntl(int fd, const char *cmd_ptr, uint64_t arg_value) {
     int arg;
     int cmd;
+    int access;
     int minfd;
+    uint32_t seals;
     int newfd;
     uint64_t user_addr;
     uint64_t start;
@@ -1669,6 +1682,10 @@ static int sys_fcntl(int fd, const char *cmd_ptr, uint64_t arg_value) {
                     return -EFAULT;
                 return 0;
             }
+            access = task_fd_status_flags(&fd_table[fd]) & 3;
+            if ((flock.l_type == F_RDLCK && access == VFS_O_WRONLY) ||
+                (flock.l_type == F_WRLCK && access == VFS_O_RDONLY))
+                return -EBADF;
             return file_lock_set(node, current_task->pid, start, end,
                                  flock.l_type, FILE_LOCK_POSIX,
                                  cmd == F_SETLKW);
@@ -1678,17 +1695,13 @@ static int sys_fcntl(int fd, const char *cmd_ptr, uint64_t arg_value) {
             return ramfs_node_add_seals(
                 (vfs_node_t *)fd_table[fd].node, (uint32_t)arg);
         }
-        case F_GET_SEALS: {
-            uint32_t seals;
-            int result;
-
+        case F_GET_SEALS:
             if (fd_table[fd].type != FD_TYPE_FILE || !fd_table[fd].node)
                 return -EBADF;
             result = ramfs_node_get_seals(
                 (vfs_node_t *)fd_table[fd].node, &seals);
             if (result != 0) return result;
             return (int)seals;
-        }
         default:
             return -EINVAL;
     }
@@ -2054,43 +2067,13 @@ static int sys_fchdir(int fd) {
 }
 
 static int sys_fchmod(int fd, int mode) {
-    vfs_node_t *node;
-
-    if (!current_task) return -ESRCH;
-    if (fd < 0 || fd >= current_task->fds_capacity || !fd_table[fd].in_use) return -EBADF;
-    node = (vfs_node_t *)fd_table[fd].node;
-    if (!node) return -EBADF;
-
-    if (current_task->euid != 0 && current_task->euid != node->uid)
-        return -EPERM;
-    if (vfs_get_mount_flags_for_node(node) & VFS_MS_RDONLY) return -EROFS;
-
-    if (node->ops && node->ops->chmod) {
-        return node->ops->chmod(node, mode & 07777);
-    }
-    node->mask = mode & 07777;
-    return 0;
+    if (fd < 0) return -EBADF;
+    return syscall_fchmodat2(fd, NULL, mode, 0x1000);
 }
 
 static int sys_fchown(int fd, int uid, int gid) {
-    vfs_node_t *node;
-
-    if (!current_task) return -ESRCH;
-    if (fd < 0 || fd >= current_task->fds_capacity || !fd_table[fd].in_use) return -EBADF;
-    node = (vfs_node_t *)fd_table[fd].node;
-    if (!node) return -EBADF;
-
-    if (current_task->euid != 0)
-        return -EPERM;
-    if (vfs_get_mount_flags_for_node(node) & VFS_MS_RDONLY) return -EROFS;
-
-    if (node->ops && node->ops->chown) {
-        return node->ops->chown(node, uid == -1 ? node->uid : (uint32_t)uid,
-                                gid == -1 ? node->gid : (uint32_t)gid);
-    }
-    if (uid != -1) node->uid = uid;
-    if (gid != -1) node->gid = gid;
-    return 0;
+    if (fd < 0) return -EBADF;
+    return syscall_fchownat(fd, NULL, uid, gid, 0x1000);
 }
 
 static int sync_fd(int fd, int data_only, int allow_fifo) {
@@ -2174,92 +2157,187 @@ static int sys_flock(int fd, int operation) {
     return result;
 }
 
-static int positional_file_io(int fd, void *buffer, size_t count,
-                              long long offset, int write) {
+struct iovec {
+    void *iov_base;
+    size_t iov_len;
+};
+
+#define RWF_NOAPPEND 0x20
+
+static void positional_file_close(vfs_node_t **node) {
+    if (*node) vfs_close(*node);
+}
+
+static int positional_file_io(int fd, const struct iovec *vectors, int count,
+                              int64_t offset, int write, int noappend,
+                              const struct iovec *single) {
+    vfs_node_t *node __attribute__((cleanup(positional_file_close))) = NULL;
     task_fd_io_t append_io __attribute__((cleanup(task_fd_io_end))) = {0};
     uint8_t stack_buffer[512];
     uint8_t *data;
-    vfs_node_t *node;
+    uint8_t *buffer;
     task_fd_t *tfd;
+    struct iovec iov;
     uint64_t position;
     uint64_t transferred;
     size_t total;
+    size_t remaining;
     size_t chunk;
     size_t capacity;
     int append;
     int error;
+    int locked;
+    int i;
 
     if (!current_task) return -ESRCH;
+    if (offset < 0 || count < 0) return -EINVAL;
+    locked = task_fd_lock(current_task);
     tfd = task_fd_get(current_task, fd);
-    if (!tfd) return -EBADF;
+    if (!tfd) {
+        task_fd_unlock(locked);
+        return -EBADF;
+    }
     if (FD_TYPE_IS_PIPE(tfd->type) || FD_TYPE_IS_PTY(tfd->type) ||
         tfd->type == FD_TYPE_STDIN || tfd->type == FD_TYPE_STDOUT ||
-        tfd->type == FD_TYPE_STDERR) return -ESPIPE;
-    if (tfd->type != FD_TYPE_FILE ||
-        (tfd->flags & 3) == (write ? VFS_O_RDONLY : VFS_O_WRONLY)) return -EBADF;
-    if (!buffer) return -EFAULT;
-    if (offset < 0) return -EINVAL;
+        tfd->type == FD_TYPE_STDERR || tfd->type == FD_TYPE_SOCKET) {
+        task_fd_unlock(locked);
+        return -ESPIPE;
+    }
+    if (tfd->type != FD_TYPE_FILE || !tfd->node ||
+        (tfd->flags & 3) == (write ? VFS_O_RDONLY : VFS_O_WRONLY)) {
+        task_fd_unlock(locked);
+        return -EBADF;
+    }
     node = tfd->node;
-    if (!node) return -EBADF;
+    vfs_open(node, 0);
+    append = write && !noappend && (task_fd_status_flags(tfd) & VFS_O_APPEND);
+    task_fd_unlock(locked);
     if (evdev_is_node(node)) return -ESPIPE;
     if (VFS_GET_TYPE(node->flags) == VFS_DIRECTORY) return -EISDIR;
-    if (count > INT32_MAX) count = INT32_MAX;
-    if (!user_access_ok(buffer, count, write ? UACCESS_READ : UACCESS_WRITE))
-        return -EFAULT;
-    user_access_end();
-    append = write && (task_fd_status_flags(tfd) & VFS_O_APPEND);
-    data = stack_buffer;
+    if (!count || (single && !single->iov_len)) return 0;
+    if (!single) {
+        if (!user_access_ok(vectors, (size_t)count * sizeof(iov), UACCESS_READ))
+            return -EFAULT;
+        user_access_end();
+    }
+
     capacity = sizeof(stack_buffer);
-    if (count > capacity) {
+    if (!single || single->iov_len > capacity) {
         data = slab_page_alloc(PAGE_SIZE);
         if (data) capacity = PAGE_SIZE;
-        else data = stack_buffer;
+    } else {
+        data = NULL;
     }
-    if (append) {
-        task_fd_io_begin_node(&append_io, node);
-        offset = (long long)node->length;
-    }
+    if (!data) data = stack_buffer;
+    position = (uint64_t)offset;
+    total = 0;
     error = 0;
-    for (total = 0; total < count; total += transferred) {
-        chunk = count - total;
-        if (chunk > capacity) chunk = capacity;
-        position = (uint64_t)offset + total;
-        if (!write) {
-            transferred = vfs_read(node, position, chunk, data);
-            if (transferred && transferred <= chunk &&
-                copy_to_user((uint8_t *)buffer + total, data, transferred) < 0) {
+
+    if (append) {
+        remaining = INT32_MAX;
+        for (i = 0; i < count && remaining; i++) {
+            if (single) iov = *single;
+            else if (copy_from_user(&iov, &vectors[i], sizeof(iov)) < 0) {
                 error = -EFAULT;
-                break;
+                goto out;
             }
-        } else {
-            error = append ?
-                    copy_from_user_nofault(data, (uint8_t *)buffer + total, chunk) :
-                    copy_from_user(data, (uint8_t *)buffer + total, chunk);
-            if (error < 0) {
+            chunk = iov.iov_len < remaining ? iov.iov_len : remaining;
+            if (!user_access_ok(iov.iov_base, chunk, UACCESS_READ)) {
                 error = -EFAULT;
-                break;
+                goto out;
             }
-            transferred = vfs_write(node, position, chunk, data);
+            user_access_end();
+            remaining -= chunk;
         }
-        if (transferred > chunk) {
-            error = (int64_t)transferred < 0 ? (int)transferred : -EIO;
+        task_fd_io_begin_node(&append_io, node);
+        position = node->length;
+    }
+
+    for (i = 0; i < count && total < INT32_MAX; i++) {
+        if (single) iov = *single;
+        else if ((append ? copy_from_user_nofault(&iov, &vectors[i], sizeof(iov)) :
+                           copy_from_user(&iov, &vectors[i], sizeof(iov))) < 0) {
+            error = -EFAULT;
             break;
         }
-        if (transferred < chunk) {
+        remaining = iov.iov_len;
+        if (remaining > INT32_MAX - total) remaining = INT32_MAX - total;
+        if (!remaining) continue;
+        if (!append) {
+            if (!user_access_ok(iov.iov_base, remaining,
+                                write ? UACCESS_READ : UACCESS_WRITE)) {
+                error = -EFAULT;
+                break;
+            }
+            user_access_end();
+        }
+        buffer = iov.iov_base;
+        while (remaining) {
+            chunk = remaining < capacity ? remaining : capacity;
+            if (write) {
+                error = append ? copy_from_user_nofault(data, buffer, chunk) :
+                                 copy_from_user(data, buffer, chunk);
+                if (error < 0) goto out;
+                transferred = vfs_write(node, position, chunk, data);
+            } else {
+                transferred = vfs_read(node, position, chunk, data);
+                if (transferred && transferred <= chunk &&
+                    copy_to_user(buffer, data, transferred) < 0) {
+                    error = -EFAULT;
+                    goto out;
+                }
+            }
+            if (transferred > chunk) {
+                error = (int64_t)transferred < 0 ? (int)transferred : -EIO;
+                goto out;
+            }
+            position += transferred;
             total += transferred;
-            break;
+            if (transferred < chunk) goto out;
+            remaining -= transferred;
+            buffer += transferred;
         }
     }
+
+out:
     if (data != stack_buffer) slab_page_free(data, PAGE_SIZE);
     return total ? (int)total : error;
 }
 
 static int sys_pread64(int fd, void *buf, size_t count, long long offset) {
-    return positional_file_io(fd, buf, count, offset, 0);
+    struct iovec iov = {buf, count};
+
+    return positional_file_io(fd, NULL, 1, offset, 0, 0, &iov);
 }
 
 static int sys_pwrite64(int fd, const void *buf, size_t count, long long offset) {
-    return positional_file_io(fd, (void *)buf, count, offset, 1);
+    struct iovec iov = {(void *)buf, count};
+
+    return positional_file_io(fd, NULL, 1, offset, 1, 0, &iov);
+}
+
+static int sys_preadv(int fd, const struct iovec *iov, int count,
+                     uint32_t low, uint32_t high) {
+    int64_t offset = (int64_t)((uint64_t)high << 32 | low);
+
+    return positional_file_io(fd, iov, count, offset, 0, 0, NULL);
+}
+
+static int sys_pwritev(int fd, const struct iovec *iov, int count,
+                      uint32_t low, uint32_t high) {
+    int64_t offset = (int64_t)((uint64_t)high << 32 | low);
+
+    return positional_file_io(fd, iov, count, offset, 1, 0, NULL);
+}
+
+static int sys_pwritev2(int fd, const struct iovec *iov, int count,
+                       uint32_t low, uint32_t high, unsigned int flags) {
+    int64_t offset = (int64_t)((uint64_t)high << 32 | low);
+
+    if (flags & ~RWF_NOAPPEND) return -EOPNOTSUPP;
+    if (offset == -1) return -EOPNOTSUPP;
+    return positional_file_io(fd, iov, count, offset, 1,
+                              (flags & RWF_NOAPPEND) != 0, NULL);
 }
 
 static int sys_copy_file_range(int fd_in, uint64_t off_in_ptr, int fd_out,
@@ -2456,10 +2534,6 @@ static int sys_copy_file_range(int fd_in, uint64_t off_in_ptr, int fd_out,
     return 0;
 }
 
-struct iovec {
-    void *iov_base;
-    size_t iov_len;
-};
 
 static int sys_readv(int fd, const struct iovec *iov, int iovcnt) {
     task_fd_io_t io __attribute__((cleanup(task_fd_io_end))) = {0};
@@ -2477,15 +2551,18 @@ static int sys_readv(int fd, const struct iovec *iov, int iovcnt) {
 
     if (!current_task) return -ESRCH;
     if (fd < 0 || fd >= current_task->fds_capacity) return -EBADF;
-    if (!iov || iovcnt <= 0) return -EINVAL;
+    entry = task_fd_get(current_task, fd);
+    if (!entry || entry->type == FD_TYPE_PIPE_W ||
+        (entry->type == FD_TYPE_FILE &&
+         (task_fd_status_flags(entry) & 3) == VFS_O_WRONLY)) return -EBADF;
+    if (iovcnt < 0) return -EINVAL;
+    if (!iovcnt) return 0;
     iov_addr = (uint64_t)iov;
     iov_len = (uint64_t)iovcnt * sizeof(struct iovec);
     if (iov_addr >= KERNEL_VMA || iov_addr < 0x1000) return -EFAULT;
     if (iov_addr + iov_len < iov_addr || iov_addr + iov_len >= KERNEL_VMA) return -EFAULT;
     if (!posix_user_range_mapped(iov_addr, iov_len)) return -EFAULT;
 
-    entry = task_fd_get(current_task, fd);
-    if (!entry) return -EBADF;
     if (FD_TYPE_IS_PIPE(entry->type) || entry->type == FD_TYPE_SOCKET) {
         if (entry->type == FD_TYPE_PIPE_W) return -EBADF;
         limit = FD_TYPE_IS_PIPE(entry->type) ? PIPE_CAPACITY : INT32_MAX;
@@ -2497,7 +2574,7 @@ static int sys_readv(int fd, const struct iovec *iov, int iovcnt) {
             if (len > (uint64_t)(limit - total)) len = limit - total;
             total += (int)len;
         }
-        return syscall_core_read_vectors(fd, iov, i, total);
+        return total ? syscall_core_read_vectors(fd, iov, i, total) : 0;
     }
     task_fd_io_begin(&io, entry, NULL);
     total = 0;
@@ -2561,6 +2638,7 @@ static int sys_getdents64(int fd, void *dirp, unsigned int count) {
     if (!current_task) return -ESRCH;
     if (!dirp_addr || dirp_addr >= KERNEL_VMA || dirp_addr < 0x1000) return -EFAULT;
     if (count == 0) return -EINVAL;
+    if (count > INT32_MAX) count = INT32_MAX;
     if (fd < 0 || fd >= current_task->fds_capacity) return -EBADF;
     if (!current_task->fds[fd].in_use) return -EBADF;
 
@@ -2700,7 +2778,7 @@ static int sys_statx(int dirfd, const char *path, int flags,
     int error;
 
     (void)mask;
-    if (!path || !buf) return -EFAULT;
+    if (!buf) return -EFAULT;
     error = vfs_stat_path(dirfd, path, &kst, flags & ~0x6000);
     if (error < 0) return error;
     memset(&out, 0, sizeof(out));
@@ -2900,6 +2978,9 @@ void syscalls_posix_init(void) {
     syscall_table_set(SYSCALL_FLOCK, (void *)(sys_flock));
     syscall_table_set(SYSCALL_PREAD64, (void *)(sys_pread64));
     syscall_table_set(SYSCALL_PWRITE64, (void *)(sys_pwrite64));
+    syscall_table_set(SYSCALL_PREADV, (void *)(sys_preadv));
+    syscall_table_set(SYSCALL_PWRITEV, (void *)(sys_pwritev));
+    syscall_table_set(SYSCALL_PWRITEV2, (void *)(sys_pwritev2));
     syscall_table_set(SYSCALL_COPY_FILE_RANGE,
                       (void *)(sys_copy_file_range));
     syscall_table_set(SYSCALL_STATX, (void *)(sys_statx));

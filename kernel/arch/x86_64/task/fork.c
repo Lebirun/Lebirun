@@ -82,7 +82,7 @@ static pid_t __attribute__((optimize("Oz"))) task_fork_locked(
         if (child) kfree(child);
         if (kernel_stack_base) kstack_free(kernel_stack_base);
         if (owns_child_pd) vmm_free_pml4(child_pd);
-        return -1;
+        return -KERR_ENOMEM;
     }
     memset(child, 0, sizeof(task_t));
     if (share_address_space) task_vm_share(child, parent);
@@ -270,12 +270,6 @@ static pid_t __attribute__((optimize("Oz"))) task_fork_locked(
         child->regs.entry_cr3 = parent->pml4_phys;
         child->regs.return_cr3 = parent->pml4_phys;
         child->regs.saved_entry_cr3 = parent->pml4_phys;
-        if (parent_tid && copy_to_user(parent_tid, &child->pid,
-                                       sizeof(child->pid)) < 0) {
-            task_fork_child_cleanup(child,
-                                    owns_child_pd, child_pd, kernel_stack_base);
-            return -KERR_EFAULT;
-        }
     } else if (child_stack) {
         child_frame->rsp = child_stack;
     }
@@ -308,6 +302,10 @@ static pid_t __attribute__((optimize("Oz"))) task_fork_locked(
         task_fork_child_cleanup(child,
                                 owns_child_pd, child_pd, kernel_stack_base);
         return -KERR_ENOMEM;
+    }
+    if (parent_tid && copy_to_user(parent_tid, &child->pid, sizeof(child->pid)) < 0) {
+        task_fork_child_cleanup(child, owns_child_pd, child_pd, kernel_stack_base);
+        return -KERR_EFAULT;
     }
     if (share_files) {
         spin_lock(&task_fd_array_lock);
