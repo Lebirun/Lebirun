@@ -1904,6 +1904,21 @@ int ext4_exchange_nodes(vfs_node_t *old_parent, const char *old_name,
     return result;
 }
 
+uint64_t ext4_reclaimable_pages(void) {
+    ext4_fs_t *fs;
+    uint64_t pages;
+
+    if (!mutex_trylock(&ext4_mounts_lock)) return 0;
+    pages = 0;
+    for (fs = ext4_mounts_head; fs; fs = fs->next_mount) {
+        if (!mutex_trylock(&fs->lock)) continue;
+        pages += (uint64_t)fs->reclaimable_blocks * (fs->block_size / PAGE_SIZE);
+        mutex_unlock(&fs->lock);
+    }
+    mutex_unlock(&ext4_mounts_lock);
+    return pages;
+}
+
 void ext4_reclaim_mounted_caches(uint32_t max_blocks) {
     ext4_fs_t *fs;
 

@@ -181,6 +181,10 @@ static void sqfs_cache_ensure(void) {
     }
 }
 
+uint64_t squashfs_reclaimable_pages(void) {
+    return __atomic_load_n(&sqfs_read_block_capacity, __ATOMIC_RELAXED) / PAGE_SIZE;
+}
+
 KERNEL_RESIDENT void squashfs_flush_cache(void) {
     uint64_t i;
     squashfs_vfs_node_t *snode;

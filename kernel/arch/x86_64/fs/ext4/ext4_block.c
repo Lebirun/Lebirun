@@ -54,10 +54,29 @@ static void ext4_cache_insert(ext4_fs_t *fs, uint32_t index) {
     *bucket = index + 1;
 }
 
+static int ext4_cache_entry_reclaimable(const ext4_block_cache_entry_t *entry) {
+    return entry->data && entry->ref_count == 0 && !entry->dirty;
+}
+
+static void ext4_cache_pin(ext4_fs_t *fs, ext4_block_cache_entry_t *entry) {
+    if (ext4_cache_entry_reclaimable(entry)) fs->reclaimable_blocks--;
+    entry->ref_count++;
+    entry->last_access = ++fs->cache_tick;
+}
+
+static void ext4_cache_set_dirty(ext4_fs_t *fs, ext4_block_cache_entry_t *entry,
+                                 bool dirty) {
+    if (entry->dirty == dirty) return;
+    if (ext4_cache_entry_reclaimable(entry)) fs->reclaimable_blocks--;
+    entry->dirty = dirty;
+    if (ext4_cache_entry_reclaimable(entry)) fs->reclaimable_blocks++;
+}
+
 static void ext4_cache_remove(ext4_fs_t *fs, ext4_block_cache_entry_t *entry) {
     uint32_t *link;
     uint32_t index;
 
+    if (ext4_cache_entry_reclaimable(entry)) fs->reclaimable_blocks--;
     if (!entry->data || !fs->block_cache_buckets) return;
     index = (uint32_t)(entry - fs->block_cache) + 1;
     link = ext4_cache_bucket(fs, entry->block_num);
@@ -363,7 +382,7 @@ int ext4_write_block(ext4_fs_t *fs, uint64_t block, const void *buffer) {
     if (idx >= 0 && fs->block_cache[idx].data) {
         if (fs->block_cache[idx].data != (const uint8_t *)buffer)
             memcpy(fs->block_cache[idx].data, buffer, fs->block_size);
-        fs->block_cache[idx].dirty = false;
+        ext4_cache_set_dirty(fs, &fs->block_cache[idx], false);
         fs->block_cache[idx].last_access = ++fs->cache_tick;
     }
 
@@ -412,7 +431,7 @@ int ext4_write_blocks(ext4_fs_t *fs, uint64_t block, uint32_t count, const void 
             memcpy(fs->block_cache[idx].data,
                    (const uint8_t *)buffer + (uint64_t)i * fs->block_size,
                    fs->block_size);
-            fs->block_cache[idx].dirty = false;
+            ext4_cache_set_dirty(fs, &fs->block_cache[idx], false);
             fs->block_cache[idx].last_access = ++fs->cache_tick;
         }
     }
@@ -426,8 +445,7 @@ uint8_t *ext4_get_block(ext4_fs_t *fs, uint64_t block) {
     
     idx = find_cache_entry(fs, block);
     if (idx >= 0) {
-        fs->block_cache[idx].ref_count++;
-        fs->block_cache[idx].last_access = ++fs->cache_tick;
+        ext4_cache_pin(fs, &fs->block_cache[idx]);
         return fs->block_cache[idx].data;
     }
 
@@ -465,8 +483,7 @@ uint8_t *ext4_get_block_overwrite(ext4_fs_t *fs, uint64_t block) {
 
     idx = find_cache_entry(fs, block);
     if (idx >= 0) {
-        fs->block_cache[idx].ref_count++;
-        fs->block_cache[idx].last_access = ++fs->cache_tick;
+        ext4_cache_pin(fs, &fs->block_cache[idx]);
         return fs->block_cache[idx].data;
     }
 
@@ -516,6 +533,8 @@ void ext4_release_block(ext4_fs_t *fs, uint64_t block) {
     idx = find_cache_entry(fs, block);
     if (idx >= 0 && fs->block_cache[idx].ref_count > 0) {
         fs->block_cache[idx].ref_count--;
+        if (ext4_cache_entry_reclaimable(&fs->block_cache[idx]))
+            fs->reclaimable_blocks++;
     }
 }
 
@@ -530,9 +549,7 @@ int ext4_reclaim_clean_blocks(ext4_fs_t *fs, uint32_t max_blocks) {
         if (max_blocks != 0 && reclaimed >= (int)max_blocks) {
             break;
         }
-        if (fs->block_cache[i].data &&
-            fs->block_cache[i].ref_count == 0 &&
-            !fs->block_cache[i].dirty) {
+        if (ext4_cache_entry_reclaimable(&fs->block_cache[i])) {
             ext4_discard_cache_entry(fs, &fs->block_cache[i]);
             reclaimed++;
         }
@@ -570,9 +587,11 @@ void ext4_compact_block_cache(ext4_fs_t *fs) {
 }
 
 void ext4_mark_block_dirty(ext4_fs_t *fs, uint64_t block) {
-    int idx = find_cache_entry(fs, block);
+    int idx;
+
+    idx = find_cache_entry(fs, block);
     if (idx >= 0) {
-        fs->block_cache[idx].dirty = true;
+        ext4_cache_set_dirty(fs, &fs->block_cache[idx], true);
     }
 }
 
@@ -626,7 +645,6 @@ int ext4_write_cached_block(ext4_fs_t *fs, uint64_t block) {
     index = find_cache_entry(fs, block);
     if (index < 0 || !fs->block_cache[index].dirty) return 0;
     if (ext4_write_block(fs, block, fs->block_cache[index].data) < 0) return -1;
-    fs->block_cache[index].dirty = false;
     return 0;
 }
 
@@ -658,8 +676,6 @@ int ext4_sync_blocks(ext4_fs_t *fs) {
             if (fs->block_cache[i].data && fs->block_cache[i].dirty) {
                 if (ext4_write_block(fs, fs->block_cache[i].block_num, fs->block_cache[i].data) != 0) {
                     errors++;
-                } else {
-                    fs->block_cache[i].dirty = false;
                 }
             }
         }
@@ -698,8 +714,6 @@ int ext4_sync_blocks(ext4_fs_t *fs) {
             if (ext4_write_block(fs, fs->block_cache[dirty_idx[i]].block_num,
                                  fs->block_cache[dirty_idx[i]].data) != 0) {
                 errors++;
-            } else {
-                fs->block_cache[dirty_idx[i]].dirty = false;
             }
             i++;
             continue;
@@ -718,7 +732,7 @@ int ext4_sync_blocks(ext4_fs_t *fs) {
             errors++;
         } else {
             for (j = 0; j < run_len; j++) {
-                fs->block_cache[dirty_idx[i + j]].dirty = false;
+                ext4_cache_set_dirty(fs, &fs->block_cache[dirty_idx[i + j]], false);
             }
         }
 

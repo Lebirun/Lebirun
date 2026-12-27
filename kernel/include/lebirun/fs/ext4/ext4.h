@@ -64,6 +64,7 @@ typedef struct ext4_fs {
     uint32_t *block_cache_hash;
     ext4_inode_cache_t *inode_cache;
     uint32_t itable_group;
+    uint32_t reclaimable_blocks;
     uint64_t itable_block;
     mutex_t lock;
     uint32_t cache_tick;
@@ -194,6 +195,7 @@ int ext4_mknod_node(vfs_node_t *parent, const char *name, uint64_t mode);
 int ext4_exchange_nodes(vfs_node_t *old_parent, const char *old_name,
                         vfs_node_t *new_parent, const char *new_name);
 void ext4_reclaim_mounted_caches(uint32_t max_blocks);
+uint64_t ext4_reclaimable_pages(void);
 int ext4_inplace_write_range(vfs_node_t *node, uint64_t offset, uint64_t size);
 uint64_t ext4_transfer_write(vfs_node_t *node, uint64_t offset,
                              uint64_t size, uint8_t *buffer,

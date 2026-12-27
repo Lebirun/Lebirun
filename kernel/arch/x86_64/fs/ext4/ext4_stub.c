@@ -58,6 +58,10 @@ void ext4_reclaim_mounted_caches(uint32_t max_blocks) {
     (void)max_blocks;
 }
 
+uint64_t ext4_reclaimable_pages(void) {
+    return 0;
+}
+
 int ext4_get_stats(uint64_t *total_blocks, uint64_t *free_blocks,
                    uint32_t *block_size) {
     (void)total_blocks;

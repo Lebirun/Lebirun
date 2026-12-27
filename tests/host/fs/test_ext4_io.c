@@ -199,9 +199,16 @@ static void test_block_cache_retries_failed_reads_and_keeps_pins(void)
     assert(second && second != first);
     ext4_release_block(&fs, FIRST_FREE_BLOCK);
     ext4_release_block(&fs, FIRST_FREE_BLOCK + 1);
+    assert(fs.reclaimable_blocks == 1);
     assert(ext4_reclaim_clean_blocks(&fs, 0) == 1);
+    assert(fs.reclaimable_blocks == 0);
+    ext4_release_block(&fs, FIRST_FREE_BLOCK);
+    assert(fs.reclaimable_blocks == 1);
+    assert(ext4_get_block(&fs, FIRST_FREE_BLOCK) == first);
+    assert(fs.reclaimable_blocks == 0);
     ext4_release_block(&fs, FIRST_FREE_BLOCK);
     assert(ext4_reclaim_clean_blocks(&fs, 0) == 1);
+    assert(fs.reclaimable_blocks == 0);
     ext4_compact_block_cache(&fs);
     teardown(&fs);
 }
@@ -222,11 +229,14 @@ static void test_block_cache_retries_dirty_vector_writeback(void)
     ext4_mark_block_dirty(&fs, FIRST_FREE_BLOCK + 1);
     ext4_release_block(&fs, FIRST_FREE_BLOCK);
     ext4_release_block(&fs, FIRST_FREE_BLOCK + 1);
+    assert(fs.reclaimable_blocks == 0);
     write_error = 1;
     assert(ext4_sync_blocks(&fs) == -1 && vector_writes == 1);
+    assert(fs.reclaimable_blocks == 0);
     assert(ext4_reclaim_clean_blocks(&fs, 0) == 0);
     write_error = 0;
     assert(ext4_sync_blocks(&fs) == 0 && vector_writes == 2);
+    assert(fs.reclaimable_blocks == 2);
     assert(disk_bytes[FIRST_FREE_BLOCK * BLOCK_BYTES] == 'a');
     assert(disk_bytes[(FIRST_FREE_BLOCK + 1) * BLOCK_BYTES] == 'b');
     assert(ext4_reclaim_clean_blocks(&fs, 0) == 2);

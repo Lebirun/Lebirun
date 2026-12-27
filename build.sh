@@ -307,6 +307,7 @@ if [ -d "root" ]; then
       find root/boot -type f 2>/dev/null
       find root/usr/include -type f 2>/dev/null
       [ -f root/etc/lke.autostart ] && printf '%s\n' root/etc/lke.autostart
+      [ -f root/etc/lsh/lshrc ] && printf '%s\n' root/etc/lsh/lshrc
       [ -f root/etc/motd ] && printf '%s\n' root/etc/motd
       [ -f root/etc/other/license.txt ] && printf '%s\n' root/etc/other/license.txt
       [ -f root/etc/ssl/certs/ca-certificates.crt ] && printf '%s\n' root/etc/ssl/certs/ca-certificates.crt

@@ -206,6 +206,7 @@ int squashfs_file_identity(vfs_node_t *node, uint64_t *inode);
 squashfs_context_t *squashfs_get_context(void);
 int squashfs_decompress(uint8_t *src, uint64_t src_len, uint8_t *dst, uint64_t dst_len, uint16_t comp_id);
 void squashfs_flush_cache(void);
+uint64_t squashfs_reclaimable_pages(void);
 void squashfs_set_access_blocked(int blocked);
 void squashfs_cache_stats(uint64_t *nodes, uint64_t *capacity, uint64_t *bytes, uint64_t *data_bytes);
 void squashfs_decomp_stats(uint64_t *failures, uint64_t *oversize, uint64_t *padded);

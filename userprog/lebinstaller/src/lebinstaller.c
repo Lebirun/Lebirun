@@ -2916,25 +2916,21 @@ static void wiz_draw_sidebar(int y, int x, int h, int w, const char **names,
     int inner;
     int i;
 
-    lebui_draw_box_shadow(y, x, h, w, title);
+    lebui_draw_frame_shadow(y, x, h, w, title);
     inner = h - 2;
     for (i = 0; i < inner && i < count; i++)
         wiz_side_row(y + 1 + i, x, w, i, names, status, cur, cursor, focused,
                      done, locked);
-    for (; i < inner; i++) {
-        lebui_goto(y + 1 + i, x + 1);
-        printf("%s%-*s", LEBUI_CLR_MENU, w - 2, "");
-    }
     printf("%s", LEBUI_CLR_NORMAL);
 }
 
 static void wiz_draw_rows(int y, int x, int h, int w, char **labels,
                           const int *checks, int count, int sel, int scroll,
-                          int focused)
+                          int focused, int clear_empty)
 {
     int i;
 
-    for (i = 0; i < h; i++)
+    for (i = 0; i < h && (clear_empty || scroll + i < count); i++)
         wiz_content_row(y + i, x, w, labels, checks, scroll + i, count, sel,
                         focused);
     printf("%s", LEBUI_CLR_NORMAL);
@@ -3031,7 +3027,9 @@ static void wiz_content_row(int y, int x, int w, char **labels,
         maxw = 4;
     lebui_goto(y, x + 1);
     if (idx >= count) {
-        printf("%s%-*s%s", LEBUI_CLR_MENU, maxw, "", LEBUI_CLR_NORMAL);
+        printf("%s", LEBUI_CLR_MENU);
+        lebui_erase_chars(maxw);
+        printf("%s", LEBUI_CLR_NORMAL);
         return;
     }
     if (idx == sel && focused == WIZ_FOCUS_CONTENT)
@@ -3552,7 +3550,10 @@ static int run_install_page(void)
             }
             snprintf(ctitle, sizeof(ctitle), "Step %d/%d: %s", cur + 1,
                      INS_COUNT, ins_wiz_names[cur]);
-            lebui_draw_box_shadow(cy, cx, ch, cw, ctitle);
+            if (full)
+                lebui_draw_frame_shadow(cy, cx, ch, cw, ctitle);
+            else
+                lebui_draw_box_shadow(cy, cx, ch, cw, ctitle);
         }
 
         switch (cur) {
@@ -3939,7 +3940,7 @@ static int run_install_page(void)
                 printf("%s%-*s%s", LEBUI_CLR_MENU, cw - 4, "", LEBUI_CLR_NORMAL);
             }
             wiz_draw_rows(row, ix, list_h, iw, draw_items, draw_checks, nitems,
-                          csel[cur], cscr[cur], focus);
+                          csel[cur], cscr[cur], focus, !full && !stepch);
             need_dirty = 0;
             wiz_stained = 0;
         } else if (snap.focus != focus) {
@@ -3957,7 +3958,7 @@ static int run_install_page(void)
         } else if (focus == WIZ_FOCUS_CONTENT) {
             if (snap.scr != cscr[cur]) {
                 wiz_draw_rows(row, ix, list_h, iw, draw_items, draw_checks,
-                              nitems, csel[cur], cscr[cur], focus);
+                              nitems, csel[cur], cscr[cur], focus, 1);
             } else {
                 wiz_content_row(row + snap.sel - cscr[cur], ix, iw, draw_items,
                                 draw_checks, snap.sel, nitems, csel[cur],
@@ -4444,7 +4445,10 @@ static int run_update_page(void)
             }
             snprintf(ctitle, sizeof(ctitle), "Step %d/%d: %s", cur + 1,
                      UW_COUNT, uw_wiz_names[cur]);
-            lebui_draw_box_shadow(cy, cx, ch, cw, ctitle);
+            if (full)
+                lebui_draw_frame_shadow(cy, cx, ch, cw, ctitle);
+            else
+                lebui_draw_box_shadow(cy, cx, ch, cw, ctitle);
         }
 
         switch (cur) {
@@ -4643,7 +4647,7 @@ static int run_update_page(void)
                 printf("%s%-*s%s", LEBUI_CLR_MENU, cw - 4, "", LEBUI_CLR_NORMAL);
             }
             wiz_draw_rows(row, ix, list_h, iw, draw_items, draw_checks, nitems,
-                          csel[cur], cscr[cur], focus);
+                          csel[cur], cscr[cur], focus, !full && !stepch);
             need_dirty = 0;
             wiz_stained = 0;
         } else if (snap.focus != focus) {
@@ -4661,7 +4665,7 @@ static int run_update_page(void)
         } else if (focus == WIZ_FOCUS_CONTENT) {
             if (snap.scr != cscr[cur]) {
                 wiz_draw_rows(row, ix, list_h, iw, draw_items, draw_checks,
-                              nitems, csel[cur], cscr[cur], focus);
+                              nitems, csel[cur], cscr[cur], focus, 1);
             } else {
                 wiz_content_row(row + snap.sel - cscr[cur], ix, iw, draw_items,
                                 draw_checks, snap.sel, nitems, csel[cur],
@@ -4959,7 +4963,6 @@ int main(int argc, char **argv)
     active_page = 0;
 
     for (;;) {
-        lebui_clear();
         if (active_page == 0) {
             ret = run_install_page();
         } else {

@@ -750,7 +750,7 @@ static uint64_t proc_meminfo_read(vfs_node_t *node, uint64_t offset, uint64_t si
     uint64_t total_kb;
     uint64_t free_pages_kb;
     uint64_t used_kb;
-    uint64_t mem_used_kb;
+    uint64_t reclaimable_kb;
     uint64_t heap_total_kb;
     uint64_t heap_used_kb;
     uint64_t slab_kb;
@@ -760,27 +760,16 @@ static uint64_t proc_meminfo_read(vfs_node_t *node, uint64_t offset, uint64_t si
 
     (void)node;
 
-    if (offset == 0) {
-        task_reclaim_blocked_file_exec(64);
-        task_reclaim_current_file_exec(64);
-        console_reclaim_unused();
-        klog_reclaim_unused();
-        sysfs_reclaim_unused();
-        ext4_reclaim_mounted_caches(64);
-        squashfs_flush_cache();
-        heap_reclaim_unused();
-        kstack_reclaim_unused();
-    }
-
+    reclaimable_kb = (ext4_reclaimable_pages() + squashfs_reclaimable_pages()) *
+                     (PAGE_SIZE / 1024);
     total_kb = pfa_get_total_ram_kb();
     free_pages_kb = pfa_count_free() * 4;
     used_kb = total_kb > free_pages_kb ? total_kb - free_pages_kb : 0;
+    if (reclaimable_kb > used_kb) reclaimable_kb = used_kb;
     heap_total_kb = kernel_heap.total_size / 1024;
     heap_used_kb = kernel_heap.used_size / 1024;
     slab_kb = slab_get_total_pages() * 4;
-    avail_kb = free_pages_kb;
-    if (avail_kb > total_kb) avail_kb = total_kb;
-    mem_used_kb = used_kb;
+    avail_kb = total_kb - used_kb + reclaimable_kb;
 
     len = snprintf(buf, sizeof(buf),
         "MemTotal:      %8lu kB\n"
@@ -788,6 +777,7 @@ static uint64_t proc_meminfo_read(vfs_node_t *node, uint64_t offset, uint64_t si
         "MemAvailable:  %8lu kB\n"
         "MemUsed:       %8lu kB\n"
         "MemAllUsed:    %8lu kB\n"
+        "MemReclaimable: %8lu kB\n"
         "Buffers:       %8lu kB\n"
         "Cached:        %8lu kB\n"
         "SwapCached:    %8lu kB\n"
@@ -801,8 +791,9 @@ static uint64_t proc_meminfo_read(vfs_node_t *node, uint64_t offset, uint64_t si
         total_kb,
         free_pages_kb,
         avail_kb,
-        mem_used_kb,
         used_kb,
+        used_kb,
+        reclaimable_kb,
         0UL,
         0UL,
         0UL,

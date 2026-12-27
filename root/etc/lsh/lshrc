@@ -1,0 +1,19 @@
+case ${PS1+x} in
+    '')
+        _lsh_user=$(whoami)
+        _lsh_host=$(hostname)
+        case $_lsh_user in
+            root|0) _lsh_mark='#' ;;
+            *) _lsh_mark='$' ;;
+        esac
+        case "${NO_COLOR-}:${TERM-}" in
+            :linux|:ansi|:xterm*|:screen*|:tmux*|:rxvt*|:*color*)
+                _lsh_esc=$(/bin/echo -ne '\033')
+                PS1="${_lsh_esc}[1;32m\${_lsh_user}@\${_lsh_host}${_lsh_esc}[0m:${_lsh_esc}[1;34m\${PWD}${_lsh_esc}[0m${_lsh_mark} "
+                unset _lsh_esc
+                ;;
+            *) PS1='${_lsh_user}@${_lsh_host}:${PWD}'"${_lsh_mark} " ;;
+        esac
+        unset _lsh_mark
+        ;;
+esac
