@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 set -e
 
 VERBOSE=0
@@ -10,26 +10,14 @@ for arg in "$@"; do
   esac
 done
 
-bar_print() {
-    printf "%s\n" "$1"
-}
-
-progress_bar() {
-    return 0
-}
-
-cleanup_bar() {
-    return 0
-}
-
+. ./build.sh
+build_output_init "$0" "$@"
 ./build.sh $BUILD_ARGS
 
 TOTAL_STEPS=5
 CURRENT_STEP=0
 
-CURRENT_STEP=$((CURRENT_STEP + 1))
-bar_print "$(printf '\033[1;36mPreparing ISO directory...\033[0m')"
-progress_bar "$CURRENT_STEP" "$TOTAL_STEPS" "Preparing ISO directory"
+stage_start "Preparing ISO directory"
 rm -f isodir/boot/initrd.img isodir/boot/lebirun.kernel isodir/boot/rootfs.squashfs
 mkdir -p isodir/boot/grub
 
@@ -39,34 +27,27 @@ fi
 
 KERNEL_BIN="sysroot/boot/lebirun.kernel"
 if [ ! -f "$KERNEL_BIN" ]; then
-    cleanup_bar
     printf "\033[1;31mError: %s not found. Did the build fail?\033[0m\n" "$KERNEL_BIN"
     exit 1
 fi
 
-CURRENT_STEP=$((CURRENT_STEP + 1))
-bar_print "$(printf '\033[1;36mCopying kernel to ISO...\033[0m')"
-progress_bar "$CURRENT_STEP" "$TOTAL_STEPS" "Copying kernel to ISO"
-xz --threads=1 --check=crc32 --lzma2=preset=9e,dict=1MiB -c "$KERNEL_BIN" > isodir/boot/lebirun.kernel
+stage_done
+stage_run "Compressing kernel for ISO" sh -c 'exec xz --threads=1 --check=crc32 --lzma2=preset=9e,dict=1MiB -c "$1" > "$2"' sh "$KERNEL_BIN" isodir/boot/lebirun.kernel
 
-CURRENT_STEP=$((CURRENT_STEP + 1))
+stage_start "Copying rootfs to ISO"
 if [ -f rootfs.squashfs ]; then
     ROOTFS_MAGIC="$(dd if=rootfs.squashfs bs=4 count=1 2>/dev/null | od -An -tx4 | tr -d ' \n')"
     if [ "$ROOTFS_MAGIC" != "73717368" ]; then
         printf "\033[1;31mError: rootfs.squashfs is not SquashFS; remove it and install squashfs-tools.\033[0m\n"
         exit 1
     fi
-    bar_print "$(printf '\033[1;36mCopying rootfs to ISO...\033[0m')"
-    progress_bar "$CURRENT_STEP" "$TOTAL_STEPS" "Copying rootfs to ISO"
-    cp rootfs.squashfs isodir/boot/rootfs.squashfs
+    stage_command cp rootfs.squashfs isodir/boot/rootfs.squashfs
+    stage_done
 else
-    bar_print "$(printf '\033[0;33mSkipping rootfs (not found)\033[0m')"
-    progress_bar "$CURRENT_STEP" "$TOTAL_STEPS" "Skipping rootfs (not found)"
+    stage_done "Skipped (rootfs missing)"
 fi
 
-CURRENT_STEP=$((CURRENT_STEP + 1))
-bar_print "$(printf '\033[1;36mWriting GRUB config...\033[0m')"
-progress_bar "$CURRENT_STEP" "$TOTAL_STEPS" "Writing GRUB config"
+stage_start "Preparing GRUB and boot images"
 
 EFI_SYSTEM_DIR="/usr/lib/grub/x86_64-efi"
 EFI_LOCAL_DIR="${GRUB_EFI_DIRECTORY:-$HOME/.local/share/lebirun/grub/x86_64-efi}"
@@ -80,7 +61,10 @@ fi
 GRUB_DIRECTORY="${GRUB_DIRECTORY:-/usr/lib/grub/i386-pc}"
 GRUB_ISO_DIRECTORY="$(mktemp -d)"
 EFI_WORK_DIRECTORY="$(mktemp -d)"
-trap 'rm -rf -- "$GRUB_ISO_DIRECTORY" "$EFI_WORK_DIRECTORY"' EXIT HUP INT TERM
+trap 'rm -rf -- "$GRUB_ISO_DIRECTORY" "$EFI_WORK_DIRECTORY"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 cp -a "$GRUB_DIRECTORY/." "$GRUB_ISO_DIRECTORY/"
 printf '%s\n' part_msdos > "$GRUB_ISO_DIRECTORY/partmap.lst"
 
@@ -158,16 +142,18 @@ EOF
     fi
 fi
 
-CURRENT_STEP=$((CURRENT_STEP + 1))
-bar_print "$(printf '\033[1;36mCreating ISO image...\033[0m')"
-progress_bar "$CURRENT_STEP" "$TOTAL_STEPS" "Creating ISO image"
-if [ "$VERBOSE" -eq 1 ]; then
-    grub-mkrescue -d "$GRUB_ISO_DIRECTORY" --compress=xz --install-modules="$GRUB_MODULES" --fonts="" --locales="" --themes="" -o lebirun.iso isodir $EXTRA_BOOT_ARGS 2>&1 || \
-    grub-mkrescue -d "$GRUB_ISO_DIRECTORY" --install-modules="$GRUB_MODULES" --fonts="" --locales="" --themes="" -o lebirun.iso isodir $EXTRA_BOOT_ARGS
+stage_done
+stage_start "Creating ISO image"
+if stage_command grub-mkrescue -d "$GRUB_ISO_DIRECTORY" --compress=xz --install-modules="$GRUB_MODULES" --fonts="" --locales="" --themes="" -o lebirun.iso isodir $EXTRA_BOOT_ARGS; then
+    stage_done
 else
-    grub-mkrescue -d "$GRUB_ISO_DIRECTORY" --compress=xz --install-modules="$GRUB_MODULES" --fonts="" --locales="" --themes="" -o lebirun.iso isodir $EXTRA_BOOT_ARGS || \
-    grub-mkrescue -d "$GRUB_ISO_DIRECTORY" --install-modules="$GRUB_MODULES" --fonts="" --locales="" --themes="" -o lebirun.iso isodir $EXTRA_BOOT_ARGS
+    status=$?
+    if [ "$status" -ge 128 ]; then
+        exit "$status"
+    fi
+    printf '  Retrying ISO creation without GRUB compression.\n' >&2
+    stage_command grub-mkrescue -d "$GRUB_ISO_DIRECTORY" --install-modules="$GRUB_MODULES" --fonts="" --locales="" --themes="" -o lebirun.iso isodir $EXTRA_BOOT_ARGS
+    stage_done
 fi
 
-cleanup_bar
-printf "\033[1;32mISO created: lebirun.iso (%s bytes)\033[0m\n" "$(stat -c%s lebirun.iso)"
+printf 'ISO created: lebirun.iso (%s bytes)\n' "$(stat -c%s lebirun.iso)"

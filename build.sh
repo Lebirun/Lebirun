@@ -1,4 +1,254 @@
-#!/bin/sh
+#!/bin/bash
+
+STATUS_TTY=0
+if [ -t 2 ] && [ -n "${TERM:-}" ] && [ "$TERM" != dumb ]; then
+  STATUS_TTY=1
+fi
+
+build_clock() {
+  local stamp=${EPOCHREALTIME:-$SECONDS.000000}
+  stamp=${stamp/,/.}
+  build_tick=$((10#${stamp%.*} * 10 + 10#${stamp#*.} / 100000))
+}
+
+build_draw() {
+  local rows cols cursor_row cursor_col reply tenths percent elapsed detail width fill bar
+  if [[ $build_resized == 1 ]]; then
+    read -r rows cols < <(stty size <&"$build_tty") || true
+    rows=${rows:-0}
+    cols=${cols:-0}
+    if (( rows < 1 )); then rows=24; fi
+    if (( cols < 1 )); then cols=80; fi
+    if (( rows != build_rows )); then
+      printf '\e[6n' >&2
+      cursor_row= cursor_col=
+      if IFS= read -r -t 0.15 -d R -u "$build_tty" reply &&
+          [[ $reply =~ $'\e'\[([0-9]+)\;([0-9]+)$ ]]; then
+        cursor_row=${BASH_REMATCH[1]}
+        cursor_col=${BASH_REMATCH[2]}
+        if (( cursor_row == rows && rows > 1 )); then
+          if (( build_rows == 0 )); then printf '\r\n' >&2; fi
+          cursor_row=$((rows - 1))
+          cursor_col=1
+        fi
+      fi
+      printf '\e7' >&2
+      if (( build_rows > 1 && build_rows <= rows )); then
+        printf '\e[%d;1H\r\e[2K' "$build_rows" >&2
+      fi
+      printf '\e[r' >&2
+      if (( rows > 1 )); then printf '\e[1;%dr' "$((rows - 1))" >&2; fi
+      if [[ -n $cursor_row ]]; then
+        printf '\e[%d;%dH' "$cursor_row" "$cursor_col" >&2
+      else
+        printf '\e8' >&2
+      fi
+    fi
+    build_rows=$rows
+    build_cols=$cols
+    build_resized=0
+  fi
+  if (( build_rows <= 1 )); then return; fi
+
+  tenths=$(((build_completed * 1000 + (build_stage < 1000 ? build_stage : 999)) / build_total))
+  printf -v percent '%3d.%d%%' "$((tenths / 10))" "$((tenths % 10))"
+  elapsed=$((build_tick - build_started))
+  printf -v detail ' %d.%ds' "$((elapsed / 10))" "$((elapsed % 10))"
+  if [[ -n $build_activity ]]; then detail+="  ${build_activity:0:build_cols/4}"; fi
+  width=$((build_cols - ${#percent} - ${#detail} - 4))
+  bar=$percent
+  if (( width > 0 )); then
+    fill=$((tenths * width / 1000))
+    printf -v bar '%*s' "$width" ''
+    bar=${bar// /-}
+    printf -v reply '%*s' "$fill" ''
+    bar="$percent [${reply// /#}${bar:fill}]$detail"
+  fi
+  printf '\e7\e[%d;1H\r\e[2K%s\e8' "$build_rows" "${bar:0:build_cols-1}" >&2
+}
+
+build_line() {
+  local line=$1 event count total title whole fraction
+  [[ -n $line ]] || return 0
+  if [[ $line == $'\036'* ]]; then
+    IFS=$'\t' read -r event count total title <<< "${line:1}"
+    case $event in
+      start)
+        build_completed=$count build_total=$total build_started=$build_tick
+        build_stage=0 build_tool= build_activity=
+        if [[ -z ${NO_COLOR:-} ]]; then
+          printf '\e[1;36m%s...\e[0m\n' "$title" >&2
+        else
+          printf '%s...\n' "$title" >&2
+        fi
+        ;;
+      tool) build_tool=$count build_stage=0 build_activity= ;;
+      done) build_completed=$count build_stage=0 build_tool= build_activity= ;;
+    esac
+    build_force_draw=1
+  elif [[ $build_tool == mksquashfs && $line =~ ^[[:space:]]*([0-9]{1,3})%?[[:space:]]*$ ]]; then
+    build_stage=$((10#${BASH_REMATCH[1]} * 10))
+    build_activity="Compression $((build_stage / 10))%"
+  elif [[ $build_tool == grub-mkrescue && $line =~ UPDATE[[:space:]]*:[[:space:]]*([0-9]+)(\.([0-9]+))?%[[:space:]]done ]]; then
+    whole=${BASH_REMATCH[1]}
+    fraction=${BASH_REMATCH[3]}
+    fraction=${fraction:0:1}
+    build_stage=$((10#$whole * 10 + 10#${fraction:-0}))
+    build_activity="ISO write $((build_stage / 10)).$((build_stage % 10))%"
+  else
+    printf '%s\n' "$line" >&2
+    if [[ $line =~ ^[[:space:]]*(CC|CXX|LD|AR|AS|STRIP|CCLD|HOSTCC)[[:space:]] ]]; then
+      build_activity=${line#"${line%%[![:space:]]*}"}
+      build_activity=${build_activity//[^[:print:]]/ }
+    fi
+  fi
+}
+
+build_restore() {
+  if [[ -n ${build_pid:-} ]]; then
+    kill -TERM -- "-$build_pid" 2>/dev/null || kill -TERM "$build_pid" 2>/dev/null || true
+    wait "$build_pid" 2>/dev/null || true
+  fi
+  if (( build_rows > 1 )); then
+    printf '\e7\e[r\e[%d;1H\r\e[2K\e8' "$build_rows" >&2
+  fi
+  while IFS= read -r -n 1 -t 0.01 -u "$build_tty"; do :; done
+  stty "$build_saved_tty" <&"$build_tty" || true
+  rm -rf -- "$build_output_dir"
+}
+
+build_output_init() {
+  local status flags pending= chunk line eof=0 last_tick=-1
+  if [[ ${BUILD_STATUS_ACTIVE:-0} == 1 || $STATUS_TTY != 1 || ! -t 0 || ! -t 1 ]]; then
+    return 0
+  fi
+  if ! exec {build_tty}<>/dev/tty; then return 0; fi
+  if ! build_saved_tty=$(stty -g <&"$build_tty"); then return 0; fi
+  build_output_dir=$(mktemp -d)
+  if ! mkfifo "$build_output_dir/output"; then
+    rm -rf -- "$build_output_dir"
+    return 1
+  fi
+  build_rows=0 build_cols=80 build_resized=1 build_force_draw=1 build_pid=
+  build_completed=0 build_total=1 build_stage=0 build_activity= build_tool=
+  build_clock
+  build_started=$build_tick
+
+  trap build_restore EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'build_resized=1' WINCH
+  stty -echo -echonl -icanon min 1 time 0 <&"$build_tty"
+
+  flags=$-
+  set -m
+  BUILD_STATUS_ACTIVE=1 "$@" < /dev/null > "$build_output_dir/output" 2>&1 &
+  build_pid=$!
+  if [[ $flags != *m* ]]; then set +m; fi
+  exec {build_pipe}<"$build_output_dir/output"
+
+  while (( !eof )); do
+    if IFS= read -r -t 0.1 -u "$build_pipe" chunk; then
+      pending+="$chunk"$'\n'
+    else
+      status=$?
+      pending+=$chunk
+      if (( status <= 128 )); then eof=1; fi
+    fi
+    build_clock
+    while [[ $pending == *[$'\r\n']* ]]; do
+      line=${pending%%[$'\r\n']*}
+      pending=${pending#*[$'\r\n']}
+      build_line "$line"
+    done
+    if (( build_force_draw || build_resized || build_tick != last_tick )); then
+      build_draw
+      last_tick=$build_tick build_force_draw=0
+    fi
+  done
+  if [[ -n $pending ]]; then build_line "$pending"; fi
+  exec {build_pipe}<&-
+  status=0
+  wait "$build_pid" || status=$?
+  build_pid=
+  exit "$status"
+}
+
+stage_start() {
+  if [ "${BUILD_STATUS_ACTIVE:-0}" -eq 1 ]; then
+    printf '\036start\t%d\t%d\t%s\n' "$CURRENT_STEP" "$TOTAL_STEPS" "$1" >&2
+  elif [ "$STATUS_TTY" -eq 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    printf '\033[1;36m%s...\033[0m\n' "$1" >&2
+  else
+    printf '%s...\n' "$1" >&2
+  fi
+}
+
+stage_done() {
+  CURRENT_STEP=$((CURRENT_STEP + 1))
+  if [ "$#" -gt 0 ]; then
+    printf '  %s\n' "$1" >&2
+  fi
+  if [ "${BUILD_STATUS_ACTIVE:-0}" -eq 1 ]; then
+    printf '\036done\t%d\n' "$CURRENT_STEP" >&2
+  fi
+}
+
+stage_compact() (
+  _stage_dir=$(mktemp -d) || exit 1
+  trap 'rm -rf -- "$_stage_dir"' EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  mkfifo "$_stage_dir/stdout" || exit 1
+  while IFS= read -r _stage_line || [ -n "$_stage_line" ]; do
+    _stage_label=${_stage_line#"${_stage_line%%[![:space:]]*}"}
+    case "$_stage_label" in
+      CC[[:space:]]*|CXX[[:space:]]*|LD[[:space:]]*|AR[[:space:]]*|AS[[:space:]]*|\
+      STRIP[[:space:]]*|CCLD[[:space:]]*|HOSTCC[[:space:]]*|OBJCOPY[[:space:]]*|\
+      GEN[[:space:]]*|INSTALL[[:space:]]*)
+        _stage_action=${_stage_label%%[[:space:]]*}
+        _stage_target=${_stage_label#"$_stage_action"}
+        _stage_target=${_stage_target#"${_stage_target%%[![:space:]]*}"}
+        printf '  %-8s%s\n' "$_stage_action" "$_stage_target"
+        ;;
+      'Installing headers for '*)
+        printf '%s\n' "$_stage_line"
+        ;;
+    esac
+  done < "$_stage_dir/stdout" &
+  _stage_reader=$!
+  _stage_status=0
+  "$@" > "$_stage_dir/stdout" || _stage_status=$?
+  wait "$_stage_reader"
+  exit "$_stage_status"
+)
+
+stage_command() {
+  if [ "${BUILD_STATUS_ACTIVE:-0}" -eq 1 ]; then
+    printf '\036tool\t%s\n' "${1##*/}" >&2
+  fi
+  if [ "${VERBOSE:-0}" -eq 1 ]; then
+    printf '  -> %s\n' "$*" >&2
+    "$@"
+  elif [ "$1" = grub-mkrescue ] ||
+      { [ "$1" = mksquashfs ] && [ "${BUILD_STATUS_ACTIVE:-0}" -eq 1 ]; }; then
+    "$@"
+  else
+    stage_compact "$@"
+  fi
+}
+
+stage_run() {
+  stage_start "$1"
+  shift
+  stage_command "$@" || return "$?"
+  stage_done
+}
+
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return; fi
+
 set -e
 
 if [ ! -r ./VERSION ]; then
@@ -21,190 +271,70 @@ for arg in "$@"; do
   esac
 done
 
-. ./headers.sh
-
-MAKEFLAGS="${MAKEFLAGS:--j$(nproc 2>/dev/null || echo 4) --output-sync=recurse}"
-export MAKEFLAGS
+. ./config.sh
+build_output_init "$0" "$@"
 
 BUILD_START=$(date +%s)
-
-TOTAL_STEPS=0
+TOTAL_STEPS=4
 for PROJECT in $PROJECTS; do
   TOTAL_STEPS=$((TOTAL_STEPS + 1))
 done
-TOTAL_STEPS=$((TOTAL_STEPS + 1))
-TOTAL_STEPS=$((TOTAL_STEPS + 1))
 [ -d "initrd" ] && TOTAL_STEPS=$((TOTAL_STEPS + 1))
 [ -d "root" ] && TOTAL_STEPS=$((TOTAL_STEPS + 1))
 [ -d "modules" ] && TOTAL_STEPS=$((TOTAL_STEPS + 1))
 CURRENT_STEP=0
 
-COLS=$(tput cols 2>/dev/null || echo 80)
-ROWS=$(tput lines 2>/dev/null || echo 24)
+stage_run "Installing system headers" ./headers.sh
 
-_BAR_ACTIVE=0
-_BAR_LAST=""
-setup_bar() {
-  _BAR_ACTIVE=1
-}
-
-cleanup_bar() {
-  if [ "$_BAR_ACTIVE" -eq 1 ]; then
-    printf "\r\033[2K" >&2
-    _BAR_ACTIVE=0
-  fi
-}
-
-trap cleanup_bar EXIT INT TERM HUP
-
-progress_bar() {
-  _step="$1"
-  _total="$2"
-  _msg="$3"
-  COLS=$(tput cols 2>/dev/null || echo 80)
-  _pct=$((_step * 100 / _total))
-  _bar_w=$((COLS - 8))
-  if [ "$_bar_w" -lt 10 ]; then
-    _bar_w=10
-  fi
-  _filled=$((_pct * _bar_w / 100))
-  _empty=$((_bar_w - _filled))
-  _bar=""
-  _i=0
-  while [ "$_i" -lt "$_filled" ]; do
-    _bar="${_bar}#"
-    _i=$((_i + 1))
-  done
-  _i=0
-  while [ "$_i" -lt "$_empty" ]; do
-    _bar="${_bar}."
-    _i=$((_i + 1))
-  done
-  _BAR_LAST=$(printf "%3d%% [%s]" "$_pct" "$_bar")
-  printf "\r\033[2K%s" "$_BAR_LAST" >&2
-}
-
-bar_print() {
-  printf "\r\033[2K" >&2
-  printf "%s\n" "$1"
-  if [ -n "$_BAR_LAST" ]; then
-    printf "\r%s" "$_BAR_LAST" >&2
-  fi
-}
-
-setup_bar
-
-if [ "$VERBOSE" -eq 1 ]; then
-  export V=1
-else
-  export V=0
-fi
-
-ESC=$(printf '\033')
-
-run_cmd() {
-  _desc="$1"
-  shift
-  _step_start=$(date +%s)
-  if [ "$VERBOSE" -eq 1 ]; then
-    printf "  -> %s\n" "$*"
-    "$@"
-  else
-    _outpipe=$(mktemp)
-    rm -f "$_outpipe"
-    mkfifo "$_outpipe"
-    _errfile=$(mktemp)
-    while IFS= read -r _line; do
-      case "$_line" in
-        *'  CC '*|*'  LD '*|*'  AR '*|*'  AS '*|*'  STRIP '*|*'  CCLD '*|*'  HOSTCC '*)
-          printf "\r\033[2K%s\n" "$_line"
-          if [ -n "$_BAR_LAST" ]; then printf "\r%s" "$_BAR_LAST" >&2; fi
-          ;;
-      esac
-    done <"$_outpipe" &
-    _filter_pid=$!
-    if "$@" >"$_outpipe" 2>"$_errfile"; then
-      _status=0
-    else
-      _status=$?
-    fi
-    wait "$_filter_pid"
-    if [ -s "$_errfile" ]; then
-      printf "\r\033[2K" >&2
-      sed \
-        -e "s/\(error:\)/${ESC}[1;31m\1${ESC}[0m/g" \
-        -e "s/\(warning:\)/${ESC}[1;33m\1${ESC}[0m/g" \
-        "$_errfile"
-      if [ -n "$_BAR_LAST" ]; then printf "\r%s" "$_BAR_LAST" >&2; fi
-    fi
-    rm -f "$_outpipe" "$_errfile"
-    if [ "$_status" -ne 0 ]; then
-      return "$_status"
-    fi
-  fi
-  _step_end=$(date +%s)
-  _step_dur=$((_step_end - _step_start))
-  bar_print "$(printf "  \033[0;32mdone in %ds\033[0m" "$_step_dur")"
-  if [ "$_BAR_ACTIVE" -eq 1 ]; then
-    progress_bar "$CURRENT_STEP" "$TOTAL_STEPS" "$_desc"
-  fi
-}
+MAKEFLAGS="${MAKEFLAGS:--j$(nproc 2>/dev/null || echo 4) --output-sync=line}"
+export MAKEFLAGS V="$VERBOSE"
 
 for PROJECT in $PROJECTS; do
-  CURRENT_STEP=$((CURRENT_STEP + 1))
-  bar_print "$(printf '\033[1;36mBuilding %s...\033[0m' "$PROJECT")"
-  progress_bar "$CURRENT_STEP" "$TOTAL_STEPS" "Building $PROJECT"
   if [ "$PROJECT" = "libc/leblibc" ]; then
-    run_cmd "Building $PROJECT" sh -c "cd \"$PROJECT\" && $MAKE DESTDIR=\"$SYSROOT\" ARCH=x86_64 CROSS_COMPILE=x86_64-elf- CC=x86_64-elf-gcc CPPFLAGS=\"-isystem $SYSROOT$INCLUDEDIR\" prefix=\"$PREFIX\" includedir=\"$INCLUDEDIR\" libdir=\"$LIBDIR\" install-libs install-headers"
+    stage_run "Building $PROJECT" sh -c 'cd "$1" && exec $MAKE DESTDIR="$SYSROOT" ARCH=x86_64 CROSS_COMPILE=x86_64-elf- CC=x86_64-elf-gcc CPPFLAGS="-isystem $SYSROOT$INCLUDEDIR" prefix="$PREFIX" includedir="$INCLUDEDIR" libdir="$LIBDIR" install-libs install-headers' sh "$PROJECT"
   else
-    run_cmd "Building $PROJECT" sh -c "cd \"$PROJECT\" && DESTDIR=\"$SYSROOT\" $MAKE install"
+    stage_run "Building $PROJECT" sh -c 'cd "$1" && exec $MAKE DESTDIR="$SYSROOT" install' sh "$PROJECT"
   fi
 done
 
-CURRENT_STEP=$((CURRENT_STEP + 1))
-bar_print "$(printf '\033[1;36mBuilding user programs...\033[0m')"
-progress_bar "$CURRENT_STEP" "$TOTAL_STEPS" "Building user programs"
-run_cmd "Building user programs" sh -c "cd userprog && $MAKE all"
+stage_run "Building user programs" sh -c 'cd userprog && exec $MAKE all'
 
 if [ -d "modules" ]; then
-  CURRENT_STEP=$((CURRENT_STEP + 1))
-  bar_print "$(printf '\033[1;36mBuilding modules...\033[0m')"
-  progress_bar "$CURRENT_STEP" "$TOTAL_STEPS" "Building modules"
-  run_cmd "Building modules" sh -c "cd modules && $MAKE stage"
+  stage_run "Building modules" sh -c 'cd modules && exec $MAKE stage'
 fi
 
 for _required in root/init; do
   if [ ! -f "$_required" ]; then
-    cleanup_bar
     printf "\033[1;31mError: required rootfs file missing: %s\033[0m\n" "$_required"
     exit 1
   fi
 done
 chmod +x mkinitrd.sh
 
-CURRENT_STEP=$((CURRENT_STEP + 1))
+stage_start "Compiling terminfo"
 if [ -f terminfo/linux.ti ] && command -v tic >/dev/null 2>&1; then
-  bar_print "$(printf '\033[1;36mCompiling terminfo database...\033[0m')"
-  progress_bar "$CURRENT_STEP" "$TOTAL_STEPS" "Compiling terminfo database"
   mkdir -p root/usr/share/terminfo
-  run_cmd "Compiling terminfo" sh -c "TERMINFO=root/usr/share/terminfo tic -o root/usr/share/terminfo terminfo/linux.ti 2>/dev/null || true"
+  if stage_command env TERMINFO=root/usr/share/terminfo tic -o root/usr/share/terminfo terminfo/linux.ti; then
+    stage_done
+  else
+    status=$?
+    if [ "$status" -ge 128 ]; then exit "$status"; fi
+    stage_done "Failed (continuing)"
+  fi
 else
-  bar_print "$(printf '\033[0;33mSkipping terminfo (not available)\033[0m')"
-  progress_bar "$CURRENT_STEP" "$TOTAL_STEPS" "Skipping terminfo (not available)"
+  stage_done "Skipped (source or tic unavailable)"
 fi
 
 if [ -d "initrd" ]; then
-  CURRENT_STEP=$((CURRENT_STEP + 1))
   if [ ! -f "initrd.img" ] || [ -n "$(find initrd -newer initrd.img 2>/dev/null | head -1)" ]; then
-    bar_print "$(printf '\033[1;36mBuilding initrd image...\033[0m')"
-    progress_bar "$CURRENT_STEP" "$TOTAL_STEPS" "Building initrd image"
-    run_cmd "Building initrd" ./mkinitrd.sh initrd initrd.img
+    stage_run "Building initrd image" ./mkinitrd.sh initrd initrd.img
   else
-    bar_print "$(printf '\033[0;33mSkipping initrd (up to date)\033[0m')"
-    progress_bar "$CURRENT_STEP" "$TOTAL_STEPS" "Skipping initrd (up to date)"
+    stage_start "Building initrd image"
+    stage_done "Skipped (up to date)"
   fi
 fi
 
+stage_start "Staging system files"
 if command -v grub-mkimage >/dev/null 2>&1; then
   mkdir -p root/boot/grub/i386-pc
   GRUB_EARLY_CFG=$(mktemp)
@@ -345,28 +475,31 @@ if [ -d "root" ]; then
   [ ! -f root/etc/shadow ] || chmod 0600 root/etc/shadow
   [ ! -f root/bin/sudo ] || chmod 4755 root/bin/sudo
   [ ! -f root/bin/su ] || chmod 4755 root/bin/su
-  CURRENT_STEP=$((CURRENT_STEP + 1))
+fi
+stage_done
+
+if [ -d "root" ]; then
+  stage_start "Building SquashFS rootfs"
   if [ ! -f "rootfs.squashfs" ] || [ build.sh -nt rootfs.squashfs ] || [ -n "$(find root -newer rootfs.squashfs 2>/dev/null | head -1)" ]; then
-    bar_print "$(printf '\033[1;36mBuilding SquashFS rootfs...\033[0m')"
-    progress_bar "$CURRENT_STEP" "$TOTAL_STEPS" "Building SquashFS rootfs"
-    if command -v mksquashfs >/dev/null 2>&1; then
-      rm -f rootfs.squashfs
-      run_cmd "Building SquashFS" mksquashfs root rootfs.squashfs -all-root -comp xz -b 131072 -Xbcj x86 -always-use-fragments -no-xattrs -no-exports -noappend -quiet -no-progress \
-        -e usr/include/c++ usr/lib/libstdc++.a usr/lib/libsupc++.a usr/lib/libgcc.a
-    else
-      cleanup_bar
-      printf "\033[1;31mError: mksquashfs not found; install squashfs-tools.\033[0m\n"
+    if ! command -v mksquashfs >/dev/null 2>&1; then
+      printf 'Error: mksquashfs not found; install squashfs-tools.\n' >&2
       exit 1
     fi
+    rm -f rootfs.squashfs
+    SQUASHFS_PROGRESS=-no-progress
+    if [ "${BUILD_STATUS_ACTIVE:-0}" -eq 1 ] && mksquashfs -help 2>&1 | grep -q -- '-percentage'; then
+      SQUASHFS_PROGRESS=-percentage
+    fi
+    stage_command mksquashfs root rootfs.squashfs -all-root -comp xz -b 131072 -Xbcj x86 -always-use-fragments -no-xattrs -no-exports -noappend -quiet "$SQUASHFS_PROGRESS" \
+      -e usr/include/c++ usr/lib/libstdc++.a usr/lib/libsupc++.a usr/lib/libgcc.a
+    stage_done
   else
-    bar_print "$(printf '\033[0;33mSkipping rootfs (up to date)\033[0m')"
-    progress_bar "$CURRENT_STEP" "$TOTAL_STEPS" "Skipping rootfs (up to date)"
+    stage_done "Skipped (up to date)"
   fi
 fi
 
 case "$0" in
   *build.sh)
-    cleanup_bar
     BUILD_END=$(date +%s)
     BUILD_DUR=$((BUILD_END - BUILD_START))
     BUILD_MIN=$((BUILD_DUR / 60))
