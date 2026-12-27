@@ -32,6 +32,16 @@ static void record_datagram(uint8_t protocol, const uint8_t *data, uint64_t leng
     datagram_length = length;
 }
 
+uint64_t pit_ms_to_ticks(uint64_t ms)
+{
+    return ms;
+}
+
+uint64_t timekeeping_realtime_ns(void)
+{
+    return 1000000000;
+}
+
 int __wrap_ipv4_send_frame(netif_t *netif, ipv4_addr_t dest, uint8_t protocol,
                            uint8_t *frame, uint64_t length, uint8_t ttl)
 {

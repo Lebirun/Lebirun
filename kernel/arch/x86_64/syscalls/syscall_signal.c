@@ -126,6 +126,69 @@ typedef struct {
 } task_signals_t;
 
 static void default_signal_action(sigaction_k *act);
+static task_signals_t *ensure_task_signals(task_t *task);
+static sigaction_k *get_signal_action(task_signals_t *slot, int signum, sigaction_k *default_act);
+
+void signal_notify_timer(task_t *task, int signum, int id, uint64_t value,
+                         int overrun) {
+    queued_signal_t *entry;
+    task_signals_t *sigs;
+    sigaction_k *action;
+    sigaction_k default_action;
+    uint64_t flags;
+    uint64_t bit;
+    int code;
+    int queued_id;
+    int queued_overrun;
+
+    sigs = ensure_task_signals(task);
+    if (!sigs) return;
+    action = get_signal_action(sigs, signum, &default_action);
+    if (action->sa_handler == SIG_IGN) return;
+    bit = 1ULL << (signum - 1);
+    __asm__ volatile ("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
+    spin_lock(&signal_queue_lock);
+    for (entry = sigs->queue_head; entry; entry = entry->next) {
+        if (entry->signum != signum || entry->info_size < 32) continue;
+        memcpy(&code, entry->info + 8, sizeof(code));
+        if (code != -2) continue;
+        memcpy(&queued_id, entry->info + 16, sizeof(queued_id));
+        if (queued_id != id) continue;
+        memcpy(&queued_overrun, entry->info + 20, sizeof(queued_overrun));
+        queued_overrun = overrun >= INT32_MAX - queued_overrun ?
+                         INT32_MAX : queued_overrun + overrun + 1;
+        memcpy(entry->info + 20, &queued_overrun, sizeof(queued_overrun));
+        break;
+    }
+    if (!entry) {
+        entry = kmalloc(sizeof(*entry) + 32);
+        if (entry) {
+            entry->next = NULL;
+            entry->signum = signum;
+            entry->info_size = 32;
+            memset(entry->info, 0, 32);
+            code = -2;
+            memcpy(entry->info, &signum, sizeof(signum));
+            memcpy(entry->info + 8, &code, sizeof(code));
+            memcpy(entry->info + 16, &id, sizeof(id));
+            memcpy(entry->info + 20, &overrun, sizeof(overrun));
+            memcpy(entry->info + 24, &value, sizeof(value));
+            if (sigs->queue_tail) sigs->queue_tail->next = entry;
+            else sigs->queue_head = entry;
+            sigs->queue_tail = entry;
+            sigs->queue_count++;
+        }
+    }
+    if (entry) __atomic_fetch_or(&sigs->pending.sig[0], bit, __ATOMIC_ACQ_REL);
+    spin_unlock(&signal_queue_lock);
+    if (flags & (1ULL << 9)) __asm__ volatile ("sti" ::: "memory");
+    if (entry) {
+        __atomic_add_fetch(&sigs->pending_sequence, 1, __ATOMIC_RELEASE);
+        if (task->state == TASK_BLOCKED) wake_task(task);
+        descriptor_ready_notify();
+    }
+}
+
 int deliver_signal_to_task(task_t *target, int sig);
 static int deliver_signal(task_t *target, int sig, queued_signal_t *entry, int from_user);
 extern uint64_t pit_freq;
@@ -303,6 +366,7 @@ int signals_copy_task(task_t *child, task_t *parent) {
     task_signals_t *copy;
     size_t size;
 
+    child->sigchld_reap = __atomic_load_n(&parent->sigchld_reap, __ATOMIC_ACQUIRE);
     source = (task_signals_t *)parent->signal_data;
     if (!source) return 0;
     copy = (task_signals_t *)kmalloc(sizeof(*copy));
@@ -363,6 +427,9 @@ static int take_pending_signal(task_signals_t *sigs, uint64_t mask,
     queued_signal_t *scan;
     int still_pending;
     int signum;
+    int code;
+    int timer_id;
+    int overrun;
     uint64_t bit;
     uint64_t flags;
 
@@ -398,6 +465,14 @@ static int take_pending_signal(task_signals_t *sigs, uint64_t mask,
             spin_unlock(&signal_queue_lock);
             if (flags & (1ULL << 9)) __asm__ volatile ("sti" ::: "memory");
             if (info) memcpy(info, entry->info, entry->info_size);
+            if (entry->info_size >= 24) {
+                memcpy(&code, entry->info + 8, sizeof(code));
+                if (code == -2) {
+                    memcpy(&timer_id, entry->info + 16, sizeof(timer_id));
+                    memcpy(&overrun, entry->info + 20, sizeof(overrun));
+                    task_timer_signal_delivered(timer_id, overrun);
+                }
+            }
             still_pending = entry->signum;
             kfree(entry);
             return still_pending;
@@ -430,6 +505,13 @@ void task_free_signal_data(task_t *task) {
     task->signal_data = NULL;
 }
 
+void signal_rebind_exec(task_t *task, pid_t old_tid) {
+    task_signals_t *sigs;
+
+    sigs = task->signal_data;
+    if (sigs && sigs->owner_pid == old_tid) sigs->owner_pid = task->pid;
+}
+
 void task_reset_signals_on_exec(void) {
     task_signals_t *sigs;
     sigaction_k default_act;
@@ -438,6 +520,9 @@ void task_reset_signals_on_exec(void) {
     int signum;
 
     if (!current_task) return;
+    if (__atomic_load_n(&current_task->sigchld_reap, __ATOMIC_ACQUIRE) !=
+        TASK_SIGCHLD_IGNORE)
+        __atomic_store_n(&current_task->sigchld_reap, 0, __ATOMIC_RELEASE);
     sigs = (task_signals_t *)current_task->signal_data;
     if (!sigs) return;
     if (sigs->owner_pid != current_task->pid) {
@@ -603,12 +688,22 @@ static pid_t signal_find_next_thread(task_vm_t *vm, pid_t after) {
     return result;
 }
 
+static void signal_update_sigchld(task_t *task, int signum, sigaction_k *act) {
+    unsigned char disposition;
+
+    if (signum != SIGCHLD) return;
+    disposition = act->sa_handler == SIG_IGN ? TASK_SIGCHLD_IGNORE :
+                  (act->sa_flags & SA_NOCLDWAIT) ? TASK_SIGCHLD_REAP : 0;
+    __atomic_store_n(&task->sigchld_reap, disposition, __ATOMIC_RELEASE);
+}
+
 static void signal_share_action(int signum, sigaction_k *act) {
     task_t *t;
     task_signals_t *slot;
     pid_t last;
     pid_t next;
 
+    signal_update_sigchld(current_task, signum, act);
     if (!current_task->vm || current_task->sighand_private) return;
     last = 0;
     while ((next = signal_find_next_thread(current_task->vm, last)) > 0) {
@@ -617,7 +712,8 @@ static void signal_share_action(int signum, sigaction_k *act) {
         t = task_find_retain(next);
         if (!t) continue;
         slot = ensure_task_signals(t);
-        if (slot) set_signal_action(slot, signum, act);
+        if (slot && set_signal_action(slot, signum, act) == 0)
+            signal_update_sigchld(t, signum, act);
         task_release_ref(t);
     }
 }
@@ -636,14 +732,17 @@ static int sys_rt_sigaction(int signum, const char *act_ptr,
 
     act_addr = (uint64_t)(uintptr_t)act_ptr;
     old_addr = (uint64_t)oldact_ptr;
+    if ((act_addr && (act_addr < 0x1000 || act_addr >= KERNEL_VMA)) ||
+        (old_addr && (old_addr < 0x1000 || old_addr >= KERNEL_VMA)))
+        return -EFAULT;
 
     default_signal_action(&default_act);
     sigs = (current_task ? (task_signals_t *)current_task->signal_data : NULL);
-    if (act_addr && act_addr < KERNEL_VMA && act_addr >= 0x1000 &&
+    if (act_addr &&
         copy_from_user(&local_act, (void *)act_addr, sizeof(sigaction_k)) < 0)
         return -EFAULT;
 
-    if (old_addr && old_addr < KERNEL_VMA && old_addr >= 0x1000) {
+    if (old_addr) {
         old_action = &default_act;
         if (sigs && sigs->owner_pid == current_task->pid)
             old_action = get_signal_action(sigs, signum, &default_act);
@@ -651,7 +750,7 @@ static int sys_rt_sigaction(int signum, const char *act_ptr,
             return -EFAULT;
     }
 
-    if (act_addr && act_addr < KERNEL_VMA && act_addr >= 0x1000) {
+    if (act_addr) {
         if (local_act.sa_handler == SIG_DFL && local_act.sa_flags == 0 &&
             local_act.sa_restorer == NULL && local_act.sa_mask[0] == 0 &&
             local_act.sa_mask[1] == 0 && (!sigs || sigs->owner_pid != current_task->pid)) {
@@ -682,21 +781,24 @@ static int sys_rt_sigprocmask(int how, const char *set_ptr,
     sigs = (current_task ? (task_signals_t *)current_task->signal_data : NULL);
     memset(&empty_set, 0, sizeof(empty_set));
 
-    if (old_addr && old_addr < KERNEL_VMA && old_addr >= 0x1000) {
+    if (set_addr) {
+        if (how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK)
+            return -EINVAL;
+        if (copy_from_user(&local_set, (const void *)set_addr,
+                           sizeof(sigset_k)) < 0)
+            return -EFAULT;
+    }
+
+    if (old_addr) {
         if (copy_to_user((void *)old_addr,
                          sigs && sigs->owner_pid == current_task->pid ?
                          &sigs->blocked : &empty_set, sizeof(sigset_k)) < 0)
             return -EFAULT;
     }
 
-    if (set_addr && set_addr < KERNEL_VMA && set_addr >= 0x1000) {
-        if (copy_from_user(&local_set, (const void *)set_addr,
-                           sizeof(sigset_k)) < 0)
-            return -EFAULT;
-
+    if (set_addr) {
         local_set.sig[0] &= ~((1UL << (SIGKILL - 1)) | (1UL << (SIGSTOP - 1)));
 
-        if (how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK) return -EINVAL;
         if ((!sigs || sigs->owner_pid != current_task->pid) &&
             (local_set.sig[0] == 0 || how == SIG_UNBLOCK)) {
             return 0;
@@ -738,7 +840,8 @@ static int sys_rt_sigpending(uint64_t set_ptr, const char *sigsetsize_ptr,
     memset(&pending_set, 0, sizeof(pending_set));
     if (sigs && sigs->owner_pid == current_task->pid) {
         pending_set.sig[0] = __atomic_load_n(&sigs->pending.sig[0],
-                                             __ATOMIC_ACQUIRE);
+                                             __ATOMIC_ACQUIRE) &
+                             sigs->blocked.sig[0];
     }
     return copy_to_user((void *)addr, &pending_set, sizeof(sigset_k)) < 0 ?
            -EFAULT : 0;
@@ -936,9 +1039,51 @@ static int sys_rt_sigqueueinfo(int pid, const char *sig_ptr, void *info_ptr) {
     }
     entry->signum = sig;
     memcpy(entry->info, &sig, sizeof(sig));
-    code = deliver_signal(target, sig, entry, 0);
+    code = deliver_signal(target, sig, entry, 1);
     task_release_ref(target);
     return code;
+}
+
+static void signal_queue_child(task_t *parent, task_t *child, int signum, int code,
+                               int status) {
+    queued_signal_t *entry;
+    uint32_t uid;
+    uint64_t utime;
+    uint64_t stime;
+    uint64_t frequency;
+
+    if (signum == SIGCHLD && __atomic_load_n(&parent->sigchld_reap, __ATOMIC_ACQUIRE) ==
+        TASK_SIGCHLD_IGNORE) return;
+    entry = kmalloc(sizeof(*entry) + 48);
+    if (!entry) {
+        deliver_signal_to_task(parent, signum);
+        return;
+    }
+    uid = (uint32_t)child->uid;
+    frequency = pit_freq ? pit_freq : 1000;
+    utime = child->utime / frequency * 100 + child->utime % frequency * 100 / frequency;
+    stime = child->stime / frequency * 100 + child->stime % frequency * 100 / frequency;
+    entry->next = NULL;
+    entry->signum = signum;
+    entry->info_size = 48;
+    memset(entry->info, 0, 48);
+    memcpy(entry->info, &signum, sizeof(signum));
+    memcpy(entry->info + 8, &code, sizeof(code));
+    memcpy(entry->info + 16, &child->pid, sizeof(child->pid));
+    memcpy(entry->info + 20, &uid, sizeof(uid));
+    memcpy(entry->info + 24, &status, sizeof(status));
+    memcpy(entry->info + 32, &utime, sizeof(utime));
+    memcpy(entry->info + 40, &stime, sizeof(stime));
+    deliver_signal(parent, signum, entry, 0);
+}
+
+void signal_notify_child(task_t *parent, task_t *child) {
+    int code;
+    int signum;
+
+    code = child->exit_code & TASK_EXIT_SIGNAL ? 2 : 1;
+    signum = child->clone_exit_signal ? child->clone_exit_signal : SIGCHLD;
+    signal_queue_child(parent, child, signum, code, (int)(child->exit_code & 0xff));
 }
 
 static void signal_notify_parent_job(task_t *child) {
@@ -952,7 +1097,8 @@ static void signal_notify_parent_job(task_t *child) {
     if (!psigs || psigs->owner_pid != parent->pid ||
         !(get_signal_action(psigs, SIGCHLD, &default_act)->sa_flags &
           SA_NOCLDSTOP))
-        deliver_signal_to_task(parent, SIGCHLD);
+        signal_queue_child(parent, child, SIGCHLD, child->job_event == 2 ? 6 : 5,
+                           child->job_event == 2 ? SIGCONT : child->job_stop_signal);
     task_release_ref(parent);
 }
 
@@ -965,6 +1111,7 @@ static int deliver_signal(task_t *target, int sig,
     queued_signal_t *pending __attribute__((cleanup(free_pending_signal))) = entry;
     uint64_t flags;
     uint64_t bit;
+    unsigned long queue_limit;
     uint32_t sender;
     uint32_t uid;
     task_signals_t *sigs;
@@ -1041,7 +1188,8 @@ static int deliver_signal(task_t *target, int sig,
 
     bit = 1ULL << (sig - 1);
     if (!pending && from_user && current_task && !ignored &&
-        !(__atomic_load_n(&sigs->pending.sig[0], __ATOMIC_ACQUIRE) & bit)) {
+        (sig >= 32 ||
+         !(__atomic_load_n(&sigs->pending.sig[0], __ATOMIC_ACQUIRE) & bit))) {
         pending = kmalloc(sizeof(*pending) + 24);
         if (pending) {
             pending->next = NULL;
@@ -1053,11 +1201,19 @@ static int deliver_signal(task_t *target, int sig,
             uid = (uint32_t)current_task->uid;
             memcpy(pending->info + 16, &sender, sizeof(sender));
             memcpy(pending->info + 20, &uid, sizeof(uid));
+        } else if (sig >= 32) {
+            return -EAGAIN;
         }
     }
     if (pending) {
+        queue_limit = from_user || sig >= 32 ? task_rlimit_get(target, 11, 0) : UINT32_MAX;
         __asm__ volatile ("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
         spin_lock(&signal_queue_lock);
+        if ((sig >= 32 || entry) && sigs->queue_count >= queue_limit) {
+            spin_unlock(&signal_queue_lock);
+            if (flags & (1ULL << 9)) __asm__ volatile ("sti" ::: "memory");
+            return -EAGAIN;
+        }
         if ((__atomic_load_n(&sigs->pending.sig[0], __ATOMIC_RELAXED) & bit) == 0 ||
             sig >= 32) {
             if (sigs->queue_tail) sigs->queue_tail->next = pending;
@@ -1409,7 +1565,7 @@ static uint64_t signal_frame_layout(registers_t *regs, task_signals_t *sigs,
     return sp;
 }
 
-void signal_deliver_pending(registers_t *regs) {
+void signal_deliver_syscall(registers_t *regs, uint64_t number, int restartable) {
     task_signals_t *sigs;
     int sig;
     sigaction_k *act;
@@ -1508,6 +1664,10 @@ void signal_deliver_pending(registers_t *regs) {
         g[UC_RCX] = regs->rcx;
         g[UC_RSP] = regs->rsp;
         g[UC_RIP] = regs->rip;
+        if (restartable && (act->sa_flags & SA_RESTART)) {
+            g[UC_RAX] = number;
+            g[UC_RIP] -= 2;
+        }
         g[UC_EFL] = regs->rflags;
         uc.uc_sigmask = sigs->blocked;
         uc.uc_stack = sigs->altstack;
@@ -1547,6 +1707,10 @@ void signal_deliver_pending(registers_t *regs) {
 
         return;
     }
+}
+
+void signal_deliver_pending(registers_t *regs) {
+    signal_deliver_syscall(regs, 0, 0);
 }
 
 void signals_init_task(task_t *task) {

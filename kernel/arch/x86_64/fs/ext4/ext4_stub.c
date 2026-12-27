@@ -23,12 +23,18 @@ uint64_t ext4_transfer_write(vfs_node_t *node, uint64_t offset,
     return UINT64_MAX;
 }
 
-int ext4_set_times_node(vfs_node_t *node, uint64_t atime, uint64_t mtime,
-                        uint64_t ctime) {
+int ext4_sync_file_range(vfs_node_t *node, uint64_t start, uint64_t end,
+                          unsigned int flags) {
     (void)node;
-    (void)atime;
-    (void)mtime;
-    (void)ctime;
+    (void)start;
+    (void)end;
+    (void)flags;
+    return -95;
+}
+
+int ext4_set_times_node(vfs_node_t *node, const vfs_time_t times[3]) {
+    (void)node;
+    (void)times;
     return -1;
 }
 
@@ -60,12 +66,11 @@ int ext4_get_stats(uint64_t *total_blocks, uint64_t *free_blocks,
     return -1;
 }
 
-int ext4_vfs_symlink_node(const char *target, const char *linkpath,
-                          uint64_t flags) {
+int ext4_vfs_symlink_node(vfs_node_t *parent, const char *name, const char *target) {
+    (void)parent;
+    (void)name;
     (void)target;
-    (void)linkpath;
-    (void)flags;
-    return -1;
+    return -95;
 }
 
 int ext4_vfs_link_node(vfs_node_t *source, vfs_node_t *parent,

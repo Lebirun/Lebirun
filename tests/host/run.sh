@@ -145,14 +145,14 @@ run_test exfat tests/host/fs/test_exfat.c tests/host/support/host_alloc.c \
 run_test iso9660 tests/host/fs/test_iso9660.c tests/host/support/host_alloc.c kernel/arch/x86_64/fs/iso9660.c
 run_test ipv4 tests/host/net/test_ipv4.c kernel/arch/x86_64/drivers/net/ipv4.c
 run_test ipv6 tests/host/net/test_ipv6.c kernel/arch/x86_64/drivers/net/ipv6.c
-run_test udp -Wl,--wrap=ipv4_send_frame -Wl,--wrap=ipv6_send \
+run_test udp -include tests/host/support/host_irq.h -Wl,--wrap=ipv4_send_frame -Wl,--wrap=ipv6_send \
     tests/host/net/test_udp.c tests/host/support/host_alloc.c \
     kernel/arch/x86_64/drivers/net/udp.c kernel/arch/x86_64/drivers/net/ipv4.c \
     kernel/arch/x86_64/drivers/net/ipv6.c
 run_test network_link tests/host/net/test_link.c tests/host/support/host_alloc.c \
     kernel/arch/x86_64/drivers/net/netif.c kernel/arch/x86_64/drivers/net/ethernet.c \
     kernel/arch/x86_64/drivers/net/arp.c kernel/arch/x86_64/drivers/net/net.c
-run_test icmp -Wl,--wrap=ipv4_send -Wl,--wrap=ipv6_send \
+run_test icmp -include tests/host/support/host_irq.h -Wl,--wrap=ipv4_send -Wl,--wrap=ipv6_send \
     tests/host/net/test_icmp.c tests/host/support/host_alloc.c \
     kernel/arch/x86_64/drivers/net/icmp.c kernel/arch/x86_64/drivers/net/icmpv6.c \
     kernel/arch/x86_64/drivers/net/ipv4.c kernel/arch/x86_64/drivers/net/ipv6.c \

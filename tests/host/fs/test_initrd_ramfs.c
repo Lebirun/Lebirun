@@ -239,14 +239,14 @@ static void test_initrd_descriptor_growth_and_failed_copy(void)
     }
     assert(initrd_read(fds[0], output, 3) == 3 && memcmp(output, payload, 3) == 0);
     copy_fails = 1;
-    assert(initrd_read(fds[0], output, sizeof(output)) == -1);
+    assert(initrd_read(fds[0], output, sizeof(output)) == -EFAULT);
     copy_fails = 0;
     assert(initrd_read(fds[0], output, sizeof(output)) == sizeof(archive.data) - 3);
     assert(memcmp(output, payload + 3, sizeof(archive.data) - 3) == 0);
     assert(initrd_read(fds[0], output, sizeof(output)) == 0);
     assert(initrd_read(fds[DESCRIPTORS - 1], output, 1) == 1 && output[0] == payload[0]);
     for (i = 0; i < DESCRIPTORS; i++) assert(initrd_close(fds[i]) == 0);
-    assert(initrd_read(fds[0], output, 1) == -1);
+    assert(initrd_read(fds[0], output, 1) == -EBADF);
     assert(initrd_open("/docs/hello", 0) == fds[0]);
     assert(initrd_close(fds[0]) == 0);
 }

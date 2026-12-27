@@ -101,6 +101,8 @@ void ext4_release_block(ext4_fs_t *fs, uint64_t block);
 int ext4_reclaim_clean_blocks(ext4_fs_t *fs, uint32_t max_blocks);
 void ext4_compact_block_cache(ext4_fs_t *fs);
 void ext4_drop_block_cache(ext4_fs_t *fs);
+void ext4_wait_file_blocks(ext4_fs_t *fs, uint64_t block, uint64_t count);
+int ext4_write_cached_block(ext4_fs_t *fs, uint64_t block);
 int ext4_sync_blocks(ext4_fs_t *fs);
 int ext4_read_group_desc(ext4_fs_t *fs, uint64_t group, ext4_group_desc_t *desc);
 int ext4_write_group_desc(ext4_fs_t *fs, uint64_t group, ext4_group_desc_t *desc);
@@ -114,6 +116,11 @@ int ext4_read_inode(ext4_fs_t *fs, uint32_t ino, ext4_inode_t *inode);
 int ext4_write_inode(ext4_fs_t *fs, uint32_t ino, ext4_inode_t *inode);
 int64_t ext4_inode_get_time(const ext4_fs_t *fs, const ext4_inode_t *inode,
                             uint32_t seconds, size_t extra_offset);
+uint32_t ext4_inode_get_nsec(const ext4_fs_t *fs, const ext4_inode_t *inode,
+                             size_t offset);
+int64_t ext4_inode_set_time_nsec(const ext4_fs_t *fs, ext4_inode_t *inode,
+                                 int64_t seconds, uint32_t nsec, size_t offset,
+                                 size_t extra_offset);
 int64_t ext4_inode_set_time(const ext4_fs_t *fs, ext4_inode_t *inode,
                             int64_t seconds, size_t offset, size_t extra_offset);
 #define EXT4_INODE_GET_TIME(fs, inode, field) \
@@ -179,9 +186,10 @@ int ext4_unmount(ext4_fs_t *fs);
 int ext4_sync(ext4_fs_t *fs);
 int ext4_sync_data(ext4_fs_t *fs);
 int ext4_sync_mounted(void);
+int ext4_sync_file_range(vfs_node_t *node, uint64_t start, uint64_t end,
+                          unsigned int flags);
 int ext4_sync_node(vfs_node_t *node, int data_only);
-int ext4_set_times_node(vfs_node_t *node, uint64_t atime, uint64_t mtime,
-                        uint64_t ctime);
+int ext4_set_times_node(vfs_node_t *node, const vfs_time_t times[3]);
 int ext4_mknod_node(vfs_node_t *parent, const char *name, uint64_t mode);
 int ext4_exchange_nodes(vfs_node_t *old_parent, const char *old_name,
                         vfs_node_t *new_parent, const char *new_name);
@@ -195,7 +203,7 @@ uint64_t ext4_transfer_write(vfs_node_t *node, uint64_t offset,
 uint8_t ext4_type_to_vfs(uint8_t ext4_type);
 uint8_t ext4_mode_to_type(uint16_t mode);
 int ext4_get_stats(uint64_t *total_blocks, uint64_t *free_blocks, uint32_t *block_size);
-int ext4_vfs_symlink_node(const char *target, const char *linkpath, uint64_t flags);
+int ext4_vfs_symlink_node(vfs_node_t *parent, const char *name, const char *target);
 int ext4_vfs_link_node(vfs_node_t *source, vfs_node_t *parent,
                        const char *name);
 int ext4_journal_replay(ext4_fs_t *fs);

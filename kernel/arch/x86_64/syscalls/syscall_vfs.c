@@ -12,8 +12,6 @@ extern int is_socket_fd(int fd);
 extern int socket_close_fd(int fd);
 extern void socket_close_range(unsigned int first, unsigned int last,
                                int cloexec);
-extern void event_descriptors_close_range(unsigned int first,
-                                          unsigned int last, int cloexec);
 extern void file_locks_release_process_node(pid_t owner, vfs_node_t *node);
 
 #define VFS_BLOCK_IO_CHUNK 65536
@@ -258,7 +256,7 @@ int ramfs_err_to_errno(int r) {
     return r < -11 ? r : -EIO;
 }
 
-int syscall_vfs_open_resolved(char *path, int flags, int mode) {
+int syscall_vfs_open_resolved(vfs_node_t *base, char *path, int flags, int mode) {
     uint64_t create_mode;
     char *parent_path;
     char *filename;
@@ -282,6 +280,8 @@ int syscall_vfs_open_resolved(char *path, int flags, int mode) {
         kfree(path);
         return -ESRCH;
     }
+    if (flags & VFS_O_PATH)
+        flags &= VFS_O_PATH | VFS_O_NOFOLLOW | VFS_O_DIRECTORY | VFS_O_CLOEXEC;
     if ((flags & VFS_O_TMPFILE) == VFS_O_TMPFILE) {
         kfree(path);
         return -EOPNOTSUPP;
@@ -290,7 +290,7 @@ int syscall_vfs_open_resolved(char *path, int flags, int mode) {
         kfree(path);
         return -EINVAL;
     }
-    if (pty_path_supported(path) && !(flags & VFS_O_DIRECTORY)) {
+    if (!base && pty_path_supported(path) && !(flags & (VFS_O_DIRECTORY | VFS_O_PATH))) {
         fd = pty_open_path(path, flags);
         if (fd != PTY_OPEN_FALLBACK) {
             kfree(path);
@@ -301,7 +301,7 @@ int syscall_vfs_open_resolved(char *path, int flags, int mode) {
     follow_final = !(flags & VFS_O_NOFOLLOW) &&
                    (flags & (VFS_O_CREAT | VFS_O_EXCL)) !=
                    (VFS_O_CREAT | VFS_O_EXCL);
-    node = vfs_namei_error(path, follow_final, &ret);
+    node = vfs_resolve_at(base, path, follow_final, 0, &ret);
     if (!node && ret != -ENOENT) {
         kfree(path);
         return ret;
@@ -309,7 +309,7 @@ int syscall_vfs_open_resolved(char *path, int flags, int mode) {
     created = 0;
 
     if (node && (flags & VFS_O_CREAT) && (flags & VFS_O_EXCL)) {
-        vfs_release(node);
+        vfs_unpin(node);
         kfree(path);
         return -EEXIST;
     }
@@ -325,31 +325,32 @@ int syscall_vfs_open_resolved(char *path, int flags, int mode) {
             return ret;
         }
 
-        parent = vfs_namei(parent_path);
+        if (base && filename == path) parent_path = ".";
+        parent = vfs_resolve_at(base, parent_path, 1, 0, &ret);
         if (!parent) {
             kfree(path);
-            return -ENOENT;
+            return ret;
         }
         if (vfs_get_mount_flags_for_node(parent) & VFS_MS_RDONLY) {
-            vfs_release(parent);
+            vfs_unpin(parent);
             kfree(path);
             return -EROFS;
         }
         perm_ret = vfs_check_perm(parent, VFS_PERM_WRITE | VFS_PERM_EXEC);
         if (perm_ret < 0) {
-            vfs_release(parent);
+            vfs_unpin(parent);
             kfree(path);
             return perm_ret;
         }
 
         ret = vfs_create(parent, filename, create_mode);
-        vfs_release(parent);
+        vfs_unpin(parent);
         if (parent_path == path) filename[-1] = '/';
         if (ret == 0) {
-            node = vfs_namei_error(path, follow_final, &perm_ret);
+            node = vfs_resolve_at(base, path, follow_final, 0, &perm_ret);
             created = 1;
         } else if (!(flags & VFS_O_EXCL) && ramfs_err_to_errno(ret) == -EEXIST) {
-            node = vfs_namei_error(path, follow_final, &perm_ret);
+            node = vfs_resolve_at(base, path, follow_final, 0, &perm_ret);
             if (!node) {
                 kfree(path);
                 return perm_ret;
@@ -366,32 +367,44 @@ int syscall_vfs_open_resolved(char *path, int flags, int mode) {
         return -ENOENT;
     }
 
-    if (!follow_final && VFS_GET_TYPE(node->flags) == VFS_SYMLINK) {
-        vfs_release(node);
+    if (!follow_final && !(flags & VFS_O_PATH) && VFS_GET_TYPE(node->flags) == VFS_SYMLINK) {
+        vfs_unpin(node);
         return (flags & VFS_O_EXCL) && (flags & VFS_O_CREAT) ? -EEXIST : -ELOOP;
     }
     if ((flags & VFS_O_DIRECTORY) &&
         VFS_GET_TYPE(node->flags) != VFS_DIRECTORY) {
-        vfs_release(node);
+        vfs_unpin(node);
         return -ENOTDIR;
     }
     if (VFS_GET_TYPE(node->flags) == VFS_DIRECTORY &&
         ((flags & 0x3) != VFS_O_RDONLY || (flags & VFS_O_TRUNC))) {
-        vfs_release(node);
+        vfs_unpin(node);
         return -EISDIR;
+    }
+
+    if (flags & VFS_O_PATH) {
+        locked = task_fd_lock(current_task);
+        fd = task_fd_reserve(current_task);
+        if (fd >= 0) task_fd_install_file(current_task, fd, node, (uint64_t)flags, 0);
+        task_fd_unlock(locked);
+        if (fd < 0) {
+            vfs_unpin(node);
+            return -EMFILE;
+        }
+        return fd;
     }
 
     mount_flags = vfs_get_mount_flags_for_node(node);
     if (((flags & VFS_O_WRONLY) || (flags & VFS_O_RDWR) ||
          (flags & VFS_O_TRUNC)) &&
         (mount_flags & VFS_MS_RDONLY)) {
-        vfs_release(node);
+        vfs_unpin(node);
         return -EROFS;
     }
     if ((VFS_GET_TYPE(node->flags) == VFS_CHARDEVICE ||
          VFS_GET_TYPE(node->flags) == VFS_BLOCKDEVICE) &&
         (mount_flags & VFS_MS_NODEV)) {
-        vfs_release(node);
+        vfs_unpin(node);
         return -EACCES;
     }
 
@@ -403,7 +416,7 @@ int syscall_vfs_open_resolved(char *path, int flags, int mode) {
     perm_ret = created && node->uid == current_task->euid ? 0 :
                vfs_check_perm(node, want);
     if (perm_ret < 0) {
-        vfs_release(node);
+        vfs_unpin(node);
         return perm_ret;
     }
 
@@ -411,7 +424,7 @@ int syscall_vfs_open_resolved(char *path, int flags, int mode) {
     fd = task_fd_reserve(current_task);
     task_fd_unlock(locked);
     if (fd < 0) {
-        vfs_release(node);
+        vfs_unpin(node);
         return -EMFILE;
     }
 
@@ -419,10 +432,9 @@ int syscall_vfs_open_resolved(char *path, int flags, int mode) {
         if ((flags & 0x3) == VFS_O_WRONLY) pipe_type = FD_TYPE_PIPE_W;
         else if ((flags & 0x3) == VFS_O_RDWR) pipe_type = FD_TYPE_PIPE_RW;
         else pipe_type = FD_TYPE_PIPE_R;
-        vfs_open(node, 0);
         ret = pipe_named_open(node, pipe_type, flags & VFS_O_NONBLOCK,
                               &pipe, &writer_opens);
-        vfs_close(node);
+        vfs_unpin(node);
         if (ret < 0) goto discard_fd;
         locked = task_fd_lock(current_task);
         current_task->fds[fd].type = pipe_type;
@@ -438,12 +450,13 @@ int syscall_vfs_open_resolved(char *path, int flags, int mode) {
     if ((flags & VFS_O_TRUNC) && node->ops && node->ops->truncate) {
         ret = vfs_truncate(node, 0);
         if (ret != 0) {
-            vfs_release(node);
+            vfs_unpin(node);
             goto discard_fd;
         }
         flags &= ~VFS_O_TRUNC;
     }
     vfs_open(node, flags);
+    vfs_unpin(node);
     offset = 0;
     if (evdev_is_node(node)) {
         ret = evdev_open_cursor(node, &offset);
@@ -455,6 +468,7 @@ int syscall_vfs_open_resolved(char *path, int flags, int mode) {
 
     locked = task_fd_lock(current_task);
     task_fd_install_file(current_task, fd, node, (uint64_t)flags, offset);
+    inotify_notify(node, 0x00000020U, NULL);
     task_fd_unlock(locked);
     return fd;
 
@@ -480,8 +494,6 @@ static int vfs_close_fd(int fd) {
     int pty_type;
 
     if (is_socket_fd(fd)) return socket_close_fd(fd);
-    if (inotify_is_fd(fd)) return inotify_close_fd(fd);
-    if (pidfd_is_fd(fd)) return pidfd_close_fd(fd);
     if (!current_task) return -ESRCH;
     if (fd < 0 || fd >= current_task->fds_capacity) return -EBADF;
     if (!current_task->fds[fd].in_use) return -EBADF;
@@ -516,10 +528,21 @@ static int vfs_close_fd(int fd) {
         return 0;
     }
 
+    if (tfd->type == FD_TYPE_PATH) {
+        node = tfd->node;
+        memset(tfd, 0, sizeof(*tfd));
+        vfs_unpin(node);
+        task_fd_reclaim_unused(current_task);
+        return 0;
+    }
+
     if (tfd->type == FD_TYPE_FILE && tfd->node) {
         node = (vfs_node_t *)tfd->node;
-        file_locks_release_process_node(current_task->pid, node);
-        if (last) file_flock_release(tfd->identity, node);
+        file_locks_release_process_node(getpid(), node);
+        if (last) {
+            file_flock_release(tfd->identity, node);
+            inotify_notify(node, (tfd->flags & 3) == VFS_O_RDONLY ? 0x10U : 0x08U, NULL);
+        }
         memset(tfd, 0, sizeof(*tfd));
         vfs_close(node);
         task_fd_reclaim_unused(current_task);
@@ -549,12 +572,12 @@ static int sys_close_range(unsigned int first, const char *last_ptr,
     int locked;
 
     if (!current_task) return -ESRCH;
-    if (flags & ~4u) return -EINVAL;
+    if (flags & ~6u) return -EINVAL;
     last = (unsigned int)(uintptr_t)last_ptr;
     if (first > last) return -EINVAL;
+    if ((flags & 2u) && task_fd_unshare(current_task) < 0) return -ENOMEM;
     locked = task_fd_lock(current_task);
     socket_close_range(first, last, (flags & 4u) != 0);
-    event_descriptors_close_range(first, last, (flags & 4u) != 0);
     if (first >= (unsigned int)current_task->fds_capacity) {
         task_fd_unlock(locked);
         return 0;
@@ -812,7 +835,6 @@ static void fill_statfs(vfs_node_t *node, struct statfs_kernel *buf) {
     int i;
     int mount_count;
     uint64_t total_kb;
-    uint64_t free_kb;
     ramfs_stats_t rs;
     uint64_t used;
     squashfs_context_t *sqctx;
@@ -831,7 +853,11 @@ static void fill_statfs(vfs_node_t *node, struct statfs_kernel *buf) {
             }
         }
     }
-    if (best) buf->f_flags = best->flags;
+    if (best) {
+        buf->f_flags = best->flags;
+        buf->f_fsid[0] = (uint32_t)best->device_id;
+        buf->f_fsid[1] = (uint32_t)(best->device_id >> 32);
+    }
 
     fsname = (best && best->fs_type && best->fs_type->name) ? best->fs_type->name : "";
 
@@ -848,21 +874,6 @@ static void fill_statfs(vfs_node_t *node, struct statfs_kernel *buf) {
             buf->f_ffree = st.ffree;
             return;
         }
-    }
-
-    if (strcmp(fsname, "tmpfs") == 0) {
-        total_kb = pfa_get_usable_ram_kb() / 2;
-        free_kb = pfa_count_free() * 4;
-        if (free_kb > total_kb) free_kb = total_kb;
-        buf->f_type = RAMFS_MAGIC;
-        buf->f_bsize = 4096;
-        buf->f_frsize = 4096;
-        buf->f_blocks = (uint64_t)total_kb * 1024 / 4096;
-        buf->f_bfree = (uint64_t)free_kb * 1024 / 4096;
-        buf->f_bavail = buf->f_bfree;
-        buf->f_files = 1024;
-        buf->f_ffree = 1024;
-        return;
     }
 
     if (strcmp(fsname, "ramfs") == 0 || strcmp(fsname, "overlayfs") == 0) {
@@ -978,6 +989,7 @@ static int sys_fstatfs(int fd, const char *size_ptr, uint64_t buf_ptr_int) {
     task_fd_t *tfd;
     vfs_node_t *node;
     int locked;
+    unsigned long type;
 
     size = (int)(uintptr_t)size_ptr;
     buf_addr = (uint64_t)buf_ptr_int;
@@ -995,13 +1007,29 @@ static int sys_fstatfs(int fd, const char *size_ptr, uint64_t buf_ptr_int) {
 
     locked = task_fd_lock(current_task);
     tfd = task_fd_get(current_task, fd);
-    node = tfd && (tfd->type == FD_TYPE_FILE || FD_TYPE_IS_PIPE(tfd->type))
+    type = 0;
+    if (tfd) {
+        if (FD_TYPE_IS_PIPE(tfd->type)) type = 0x50495045;
+        else if (tfd->type == FD_TYPE_SOCKET) type = 0x534f434b;
+        else if (event_descriptor_is_entry(tfd)) type = 0x09041934;
+        else if (tfd->type != FD_TYPE_FILE && tfd->type != FD_TYPE_PATH) type = DEVFS_MAGIC;
+    }
+    node = tfd && (tfd->type == FD_TYPE_FILE || tfd->type == FD_TYPE_PATH ||
+                   FD_TYPE_IS_PIPE(tfd->type))
         ? tfd->node : NULL;
-    if (node) vfs_open(node, 0);
+    if (node) vfs_pin(node);
     task_fd_unlock(locked);
-    if (!node) return -EBADF;
-    fill_statfs(node, &buf);
-    vfs_close(node);
+    if (node) {
+        fill_statfs(node, &buf);
+        vfs_unpin(node);
+    } else {
+        if (!type) return -EBADF;
+        memset(&buf, 0, sizeof(buf));
+        buf.f_type = type;
+        buf.f_bsize = PAGE_SIZE;
+        buf.f_frsize = PAGE_SIZE;
+        buf.f_namelen = 255;
+    }
     return copy_to_user((void *)buf_addr, &buf, sizeof(buf)) < 0 ?
            -EFAULT : 0;
 }
@@ -1042,20 +1070,28 @@ out:
     return ret;
 }
 
-static int sys_vfs_umount_user(uint64_t target_ptr, const char *unused1,
-                               int unused2) {
+static int sys_vfs_umount2(uint64_t target_ptr, unsigned int flags, int unused) {
     char *target;
     int ret;
 
-    (void)unused1;
-    (void)unused2;
+    (void)unused;
     if (!current_task) return -ESRCH;
     if (!creds_has_capability(current_task, 21)) return -EPERM;
+    if (flags & ~15u) return -EINVAL;
+    if ((flags & VFS_MNT_EXPIRE) && (flags & (VFS_MNT_FORCE | VFS_MNT_DETACH)))
+        return -EINVAL;
     target = copy_string_from_user_alloc((const char *)(uintptr_t)target_ptr);
     if (!target) return -EFAULT;
-    ret = vfs_unmount(target);
+    ret = vfs_unmount_path(target, flags);
     kfree(target);
     return ret;
+}
+
+static int sys_vfs_umount_user(uint64_t target_ptr, const char *unused1,
+                               int unused2) {
+    (void)unused1;
+    (void)unused2;
+    return sys_vfs_umount2(target_ptr, 0, 0);
 }
 
 static int sys_memfd_create(const char *name_ptr, const char *flags_ptr,
@@ -1074,7 +1110,7 @@ static int sys_memfd_create(const char *name_ptr, const char *flags_ptr,
     if (flags & 0x0004) return -EOPNOTSUPP;
     name = copy_string_from_user_alloc(name_ptr);
     if (!name) return -EFAULT;
-    node = ramfs_create_memfd(name);
+    node = ramfs_create_memfd(name, flags & 0x0002);
     kfree(name);
     if (!node) return -ENOMEM;
     locked = task_fd_lock(current_task);
@@ -1113,6 +1149,7 @@ void syscalls_vfs_init(void) {
     syscall_table_set(SYSCALL_FSTATFS, (void *)(sys_fstatfs));
     syscall_table_set(SYSCALL_VFS_MOUNT, (void *)(sys_vfs_mount_user));
     syscall_table_set(SYSCALL_VFS_UMOUNT, (void *)(sys_vfs_umount_user));
+    syscall_table_set(SYSCALL_VFS_UMOUNT2, (void *)(sys_vfs_umount2));
     syscall_table_set(SYSCALL_CLOSE_RANGE, (void *)(sys_close_range));
     syscall_table_set(SYSCALL_MEMFD_CREATE, (void *)(sys_memfd_create));
 }

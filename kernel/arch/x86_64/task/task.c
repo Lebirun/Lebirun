@@ -1,6 +1,6 @@
 #include "task_priv.h"
 
-_Static_assert(sizeof(task_t) == 936, "task size changed");
+_Static_assert(sizeof(task_t) == 976, "task size changed");
 
 task_ext_t *task_ext_get(task_t *task, int create) {
     task_ext_t *e;

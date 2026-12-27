@@ -17,6 +17,10 @@
 #define VFS_NAME_DYNAMIC 0x40
 #define VFS_USER_READ   0x80
 #define VFS_MMAP        0x100
+#define VFS_UNLINKED    0x200
+#define VFS_LINGER_PARENT 0x400
+#define VFS_DETACHED_ROOT 0x800
+#define VFS_DETACHED_FLAGS_SHIFT 12
 
 #define VFS_TYPE_MASK   0x07
 #define VFS_GET_TYPE(flags) ((flags) & VFS_TYPE_MASK)
@@ -36,6 +40,7 @@
 #define VFS_O_NOFOLLOW  0x20000
 #define VFS_O_TMPFILE   0x410000
 #define VFS_O_CLOEXEC   0x80000
+#define VFS_O_PATH      0x200000
 
 #define VFS_CREATE_EXCL   (1ULL << 32)
 #define VFS_CREATE_SOCKET (1ULL << 33)
@@ -88,8 +93,14 @@ typedef int (*rename_type_t)(struct vfs_node *old_parent, const char *old_name, 
 typedef int (*chmod_type_t)(struct vfs_node *, uint64_t mode);
 typedef int (*chown_type_t)(struct vfs_node *, uint64_t uid, uint64_t gid);
 typedef int (*ioctl_type_t)(struct vfs_node *, unsigned long request, void *arg);
-typedef int (*set_times_type_t)(struct vfs_node *, uint64_t atime,
-                                uint64_t mtime, uint64_t ctime);
+typedef struct {
+    int64_t sec;
+    uint32_t nsec;
+} vfs_time_t;
+
+#define VFS_TIME_OMIT UINT32_MAX
+
+typedef int (*set_times_type_t)(struct vfs_node *, const vfs_time_t times[3]);
 
 typedef struct vfs_node_ops {
     create_type_t create;
@@ -118,6 +129,9 @@ typedef struct vfs_node {
     uint64_t atime;
     uint64_t mtime;
     uint64_t ctime;
+    uint32_t atime_nsec;
+    uint32_t mtime_nsec;
+    uint32_t ctime_nsec;
     uint32_t mask;
     uint32_t uid;
     uint32_t gid;
@@ -177,7 +191,9 @@ typedef struct {
     vfs_node_t *covered;
     vfs_fs_type_t *fs_type;
     int in_use;
+    int expiry_marked;
     uint64_t flags;
+    uint64_t device_id;
 } vfs_mount_t;
 
 typedef struct vfs_mnt_ns vfs_mnt_ns_t;
@@ -192,6 +208,10 @@ void vfs_mnt_ns_release(struct task *task);
 #define VFS_MS_NODEV    4
 #define VFS_MS_NOEXEC   8
 #define VFS_MS_REMOUNT  32
+#define VFS_MNT_FORCE   1
+#define VFS_MNT_DETACH  2
+#define VFS_MNT_EXPIRE  4
+#define VFS_UMOUNT_NOFOLLOW 8
 
 void vfs_init(void);
 
@@ -203,6 +223,7 @@ vfs_fs_type_t *vfs_find_fs(const char *name);
 int vfs_mount(const char *device, const char *mountpoint, const char *fs_type);
 int vfs_mount_flags(const char *device, const char *mountpoint, const char *fs_type, uint64_t flags, const char *data);
 int vfs_unmount(const char *mountpoint);
+int vfs_unmount_path(const char *path, unsigned int flags);
 int vfs_remove_mount(const char *mountpoint);
 
 uint64_t vfs_read(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buffer);
@@ -226,6 +247,8 @@ uint64_t vfs_transfer_read_view(vfs_node_t *node, uint64_t offset,
 uint64_t vfs_transfer_write(vfs_node_t *node, uint64_t offset, uint64_t size,
                             uint8_t *buffer, uint8_t *scratch,
                             uint64_t scratch_capacity);
+void vfs_pin(vfs_node_t *node);
+void vfs_unpin(vfs_node_t *node);
 void vfs_open(vfs_node_t *node, uint64_t flags);
 void vfs_close(vfs_node_t *node);
 void vfs_lookup_hazard_set(vfs_node_t *node);
@@ -246,6 +269,8 @@ int vfs_rename(vfs_node_t *old_parent, const char *old_name,
 
 vfs_node_t *vfs_namei(const char *path);
 vfs_node_t *vfs_namei_nofollow(const char *path);
+vfs_node_t *vfs_resolve_at(vfs_node_t *base, const char *path, int follow_final,
+                           int real_ids, int *error);
 vfs_node_t *vfs_namei_error(const char *path, int follow_final, int *error);
 vfs_node_t *vfs_namei_access(const char *path, int follow_final,
                             int real_ids, int *error);
@@ -259,8 +284,7 @@ int vfs_split_path_alloc(const char *path, char **parent_out,
 
 int vfs_sync_node(vfs_node_t *node, int data_only);
 int vfs_sync_all(int data_only);
-int vfs_set_times(vfs_node_t *node, uint64_t atime, uint64_t mtime,
-                  uint64_t ctime);
+int vfs_set_times(vfs_node_t *node, const vfs_time_t times[3]);
 int vfs_mknod(vfs_node_t *parent, const char *name, uint64_t mode);
 int vfs_exchange(vfs_node_t *old_parent, const char *old_name,
                  vfs_node_t *new_parent, const char *new_name);

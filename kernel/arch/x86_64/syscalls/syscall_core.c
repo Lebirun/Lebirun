@@ -1,5 +1,5 @@
 #include "syscall_defs.h"
-#include <lebirun/inotify.h>
+#include <lebirun/ring_copy.h>
 #include <lebirun/common.h>
 #include <lebirun/mem_map.h>
 #include <lebirun/cmdline.h>
@@ -12,7 +12,6 @@
 extern mutex_t print_lock;
 extern void serial_write_direct(const char *buf, size_t len);
 extern int task_has_pending_signals(void);
-extern int socket_write(int fd, const void *buf, int len);
 extern int socket_read(int fd, void *buf, int len);
 extern int event_descriptor_write(int fd, const void *buffer, int length);
 extern int event_descriptor_read(int fd, void *buffer, int length);
@@ -525,6 +524,11 @@ static int sys_exit(int code, const char *unused1, int unused2) {
     return 0;
 }
 
+static int sys_exit_group(int code) {
+    task_exit_group((uint8_t)code);
+    return 0;
+}
+
 static int syscall_core_console_write_user(const char *buf, int len) {
     uint64_t buf_addr;
     uint64_t active_cr3;
@@ -655,6 +659,170 @@ static int sys_rw_copy_vectors(const struct iovec *vectors, int count,
     return (int)done;
 }
 
+int syscall_pipe_write_kernel(pipe_t *pipe, const uint8_t *buffer, uint64_t chunk,
+                              uint64_t atomic_size, int nonblocking) {
+    uint64_t done;
+    uint64_t space;
+    uint64_t bytes;
+    uint64_t first;
+    uint64_t pipe_flags;
+
+    done = 0;
+    while (done < chunk) {
+        pipe_flags = pipe_lock_irqsave(pipe);
+        if (pipe->readers <= 0) {
+            pipe_unlock_irqrestore(pipe, pipe_flags);
+            return done ? (int)done : -EPIPE;
+        }
+        bytes = chunk - done;
+        bytes = bytes > PIPE_CAPACITY - pipe->count ? PIPE_CAPACITY :
+                pipe->count + bytes;
+        if (bytes > pipe->buf_size &&
+            pipe_resize_buffer(pipe, bytes) < 0 &&
+            (!pipe->buf_size || (atomic_size && pipe->buf_size < atomic_size))) {
+            pipe_unlock_irqrestore(pipe, pipe_flags);
+            return done ? (int)done : -ENOMEM;
+        }
+        if (!pipe->buffer || pipe->buf_size == 0) {
+            pipe_unlock_irqrestore(pipe, pipe_flags);
+            return done ? (int)done : -EIO;
+        }
+        space = pipe->buf_size - pipe->count;
+        if (space == 0 || space < atomic_size) {
+            if (nonblocking) {
+                pipe_unlock_irqrestore(pipe, pipe_flags);
+                return done ? (int)done : -EAGAIN;
+            }
+            lock_scheduler();
+            waitq_add(&pipe->write_waitq, current_task);
+            if (syscall_core_interrupted()) wake_task(current_task);
+            unlock_scheduler();
+            pipe_unlock_irqrestore(pipe, pipe_flags);
+            schedule();
+            if (syscall_core_interrupted()) return done ? (int)done : -EINTR;
+            continue;
+        }
+        bytes = chunk - done;
+        if (bytes > space) bytes = space;
+        first = pipe->buf_size - pipe->write_pos;
+        if (first > bytes) first = bytes;
+        memcpy(pipe->buffer + pipe->write_pos, buffer + done, first);
+        memcpy(pipe->buffer, buffer + done + first, bytes - first);
+        if (first == pipe->buf_size - pipe->write_pos)
+            pipe->write_pos = bytes - first;
+        else
+            pipe->write_pos += bytes;
+        pipe->count += bytes;
+        pipe->read_sequence++;
+        done += bytes;
+        if (pipe->read_waitq.head) waitq_wake_all(&pipe->read_waitq);
+        pipe_unlock_irqrestore(pipe, pipe_flags);
+        descriptor_ready_notify_key((uint64_t)(uintptr_t)pipe);
+    }
+    return (int)done;
+}
+
+static void pipe_consume_locked(pipe_t *pipe, size_t count) {
+    pipe->read_pos = (pipe->read_pos + count) % pipe->buf_size;
+    pipe->count -= count;
+    pipe_shrink_after_read(pipe);
+    pipe->write_sequence++;
+    waitq_wake_all(&pipe->write_waitq);
+}
+
+int syscall_pipe_peek_kernel(pipe_t *pipe, void *buffer, size_t count, int nonblock) {
+    uint64_t flags;
+    uint64_t generation;
+
+    for (;;) {
+        generation = descriptor_ready_generation();
+        flags = pipe_lock_irqsave(pipe);
+        if (!pipe->read_reserved && pipe->count) {
+            if (count > pipe->count) count = pipe->count;
+            ring_copy_out(buffer, pipe->buffer, pipe->buf_size, pipe->read_pos, count);
+            pipe->read_reserved = 1;
+            pipe_unlock_irqrestore(pipe, flags);
+            return (int)count;
+        }
+        if (!pipe->count && !pipe->writers) {
+            pipe_unlock_irqrestore(pipe, flags);
+            return 0;
+        }
+        pipe_unlock_irqrestore(pipe, flags);
+        if (nonblock) return -EAGAIN;
+        if (syscall_core_interrupted()) return -EINTR;
+        descriptor_ready_wait_key(generation, UINT64_MAX, (uint64_t)(uintptr_t)pipe);
+    }
+}
+
+void syscall_pipe_finish_read(pipe_t *pipe, size_t count) {
+    uint64_t flags;
+
+    flags = pipe_lock_irqsave(pipe);
+    if (count) pipe_consume_locked(pipe, count);
+    pipe->read_reserved = 0;
+    waitq_wake_all(&pipe->read_waitq);
+    pipe_unlock_irqrestore(pipe, flags);
+    descriptor_ready_notify_key((uint64_t)(uintptr_t)pipe);
+}
+
+int syscall_pipe_transfer(pipe_t *in, pipe_t *out, size_t len, int nonblock,
+                          int consume) {
+    pipe_t *first;
+    pipe_t *second;
+    uint64_t first_flags;
+    uint64_t second_flags;
+    uint64_t generation;
+    uint64_t count;
+    uint64_t part;
+    int result;
+
+    first = (uintptr_t)in < (uintptr_t)out ? in : out;
+    second = first == in ? out : in;
+    for (;;) {
+        generation = descriptor_ready_generation();
+        first_flags = pipe_lock_irqsave(first);
+        second_flags = pipe_lock_irqsave(second);
+        result = -EAGAIN;
+        if (!out->readers) {
+            result = -EPIPE;
+        } else if (!in->count && !in->writers) {
+            result = 0;
+        } else if (!in->read_reserved && in->count && out->count < PIPE_CAPACITY) {
+            count = len < in->count ? len : in->count;
+            if (count > PIPE_CAPACITY - out->count) count = PIPE_CAPACITY - out->count;
+            if (out->buf_size < out->count + count)
+                pipe_resize_buffer(out, out->count + count);
+            if (count > out->buf_size - out->count) count = out->buf_size - out->count;
+            if (count) {
+                part = in->buf_size - in->read_pos;
+                if (part > count) part = count;
+                ring_copy_in(out->buffer, out->buf_size, out->write_pos,
+                             in->buffer + in->read_pos, part);
+                ring_copy_in(out->buffer, out->buf_size, out->write_pos + part,
+                             in->buffer, count - part);
+                out->write_pos = (out->write_pos + count) % out->buf_size;
+                out->count += count;
+                out->read_sequence++;
+                waitq_wake_all(&out->read_waitq);
+                if (consume) pipe_consume_locked(in, count);
+                result = (int)count;
+            } else if (!out->buf_size) {
+                result = -ENOMEM;
+            }
+        }
+        pipe_unlock_irqrestore(second, second_flags);
+        pipe_unlock_irqrestore(first, first_flags);
+        if (result > 0) {
+            descriptor_ready_notify_key((uint64_t)(uintptr_t)out);
+            if (consume) descriptor_ready_notify_key((uint64_t)(uintptr_t)in);
+        }
+        if (result != -EAGAIN || nonblock) return result;
+        if (syscall_core_interrupted()) return -EINTR;
+        descriptor_ready_wait_borrowed_keys(generation, UINT64_MAX, NULL, 0);
+    }
+}
+
 static int __attribute__((optimize("Oz"))) sys_write_impl(
         int fd, const char *buf, int len, const task_fd_t *append_fd,
         const struct iovec *vectors, int vector_count) {
@@ -663,10 +831,7 @@ static int __attribute__((optimize("Oz"))) sys_write_impl(
     uint64_t remaining;
     uint64_t total;
     uint64_t chunk;
-    uint64_t done;
-    uint64_t space;
     uint64_t bytes;
-    uint64_t first;
     task_fd_io_t append_io __attribute__((cleanup(task_fd_io_end))) = {0};
     uint64_t generation;
     uint64_t position;
@@ -676,7 +841,6 @@ static int __attribute__((optimize("Oz"))) sys_write_impl(
     int heap_buf;
     int result;
     int console_output;
-    uint64_t pipe_flags;
     task_fd_t *tfd;
     vfs_node_t *node;
     pipe_t *p;
@@ -691,11 +855,12 @@ static int __attribute__((optimize("Oz"))) sys_write_impl(
         buf_addr + (uint64_t)len < buf_addr || buf_addr + (uint64_t)len >= KERNEL_VMA))
         return -EFAULT;
     tfd = task_fd_get(current_task, fd);
+    if (tfd && tfd->type == FD_TYPE_PATH) return -EBADF;
     if (vectors && (!tfd || tfd->type == FD_TYPE_PIPE_R ||
                     !FD_TYPE_IS_PIPE(tfd->type))) return -EBADF;
     if (append_fd && (!tfd || tfd->identity != append_fd->identity ||
                       tfd->node != append_fd->node)) return -EBADF;
-    if (event_descriptor_is_entry(tfd) || inotify_is_fd(fd))
+    if (event_descriptor_is_entry(tfd))
         return event_descriptor_write(fd, buf, len);
     console_output = syscall_core_fd_is_console_output(fd, tfd);
 
@@ -809,71 +974,15 @@ static int __attribute__((optimize("Oz"))) sys_write_impl(
                     if (total > 0) return (int)total;
                     return -EFAULT;
                 }
-                done = 0;
-                while (done < chunk) {
-                    pipe_flags = pipe_lock_irqsave(p);
-                    if (p->readers <= 0) {
-                        pipe_unlock_irqrestore(p, pipe_flags);
-                        if (heap_buf) sys_rw_free(kbuf, work_size);
-                        if (total > 0 || done > 0) return (int)(total + done);
-                        deliver_signal_to_task(current_task, 13);
-                        return -EPIPE;
-                    }
-                    bytes = chunk - done;
-                    bytes = bytes > PIPE_CAPACITY - p->count ? PIPE_CAPACITY :
-                            p->count + bytes;
-                    if (bytes > p->buf_size &&
-                        pipe_resize_buffer(p, bytes) < 0 &&
-                        (!p->buf_size || ((uint64_t)len <= PIPE_BUF_SIZE && p->buf_size < (uint64_t)len))) {
-                        pipe_unlock_irqrestore(p, pipe_flags);
-                        if (heap_buf) sys_rw_free(kbuf, work_size);
-                        if (total > 0 || done > 0) return (int)(total + done);
-                        return -ENOMEM;
-                    }
-                    if (!p->buffer || p->buf_size == 0) {
-                        pipe_unlock_irqrestore(p, pipe_flags);
-                        if (heap_buf) sys_rw_free(kbuf, work_size);
-                        if (total > 0 || done > 0) return (int)(total + done);
-                        return -EIO;
-                    }
-                    space = p->buf_size - p->count;
-                    if (space == 0 || ((uint64_t)len <= PIPE_BUF_SIZE &&
-                                       space < (uint64_t)len)) {
-                        if (task_fd_status_flags(tfd) & VFS_O_NONBLOCK) {
-                            pipe_unlock_irqrestore(p, pipe_flags);
-                            if (heap_buf) sys_rw_free(kbuf, work_size);
-                            if (total > 0 || done > 0) return (int)(total + done);
-                            return -EAGAIN;
-                        }
-                        lock_scheduler();
-                        waitq_add(&p->write_waitq, current_task);
-                        if (syscall_core_interrupted()) wake_task(current_task);
-                        unlock_scheduler();
-                        pipe_unlock_irqrestore(p, pipe_flags);
-                        schedule();
-                        if (syscall_core_interrupted()) {
-                            if (heap_buf) sys_rw_free(kbuf, work_size);
-                            if (total > 0 || done > 0) return (int)(total + done);
-                            return -EINTR;
-                        }
-                        continue;
-                    }
-                    bytes = chunk - done;
-                    if (bytes > space) bytes = space;
-                    first = p->buf_size - p->write_pos;
-                    if (first > bytes) first = bytes;
-                    memcpy(p->buffer + p->write_pos, kbuf + done, first);
-                    memcpy(p->buffer, kbuf + done + first, bytes - first);
-                    if (first == p->buf_size - p->write_pos)
-                        p->write_pos = bytes - first;
-                    else
-                        p->write_pos += bytes;
-                    p->count += bytes;
-                    p->read_sequence++;
-                    done += bytes;
-                    if (p->read_waitq.head) waitq_wake_all(&p->read_waitq);
-                    pipe_unlock_irqrestore(p, pipe_flags);
-                    descriptor_ready_notify_key((uint64_t)(uintptr_t)p);
+                result = syscall_pipe_write_kernel(p, kbuf, chunk,
+                    (uint64_t)len <= PIPE_BUF_SIZE ? (uint64_t)len : 0,
+                    (task_fd_status_flags(tfd) & VFS_O_NONBLOCK) != 0);
+                if (result < 0 || (uint64_t)result < chunk) {
+                    if (heap_buf) sys_rw_free(kbuf, work_size);
+                    if (result > 0) return (int)(total + (uint64_t)result);
+                    if (total) return (int)total;
+                    if (result == -EPIPE) deliver_signal_to_task(current_task, 13);
+                    return result;
                 }
                 total += chunk;
                 remaining -= chunk;
@@ -1061,9 +1170,10 @@ static int __attribute__((optimize("Oz"))) sys_read_impl(
         buf_addr + (uint64_t)len < buf_addr || buf_addr + (uint64_t)len >= KERNEL_VMA))
         return -EFAULT;
     tfd = task_fd_get(current_task, fd);
+    if (tfd && tfd->type == FD_TYPE_PATH) return -EBADF;
     if (vectors && (!tfd || (tfd->type != FD_TYPE_SOCKET &&
         tfd->type != FD_TYPE_PIPE_R && tfd->type != FD_TYPE_PIPE_RW))) return -EBADF;
-    if (event_descriptor_is_entry(tfd) || inotify_is_fd(fd))
+    if (event_descriptor_is_entry(tfd))
         return event_descriptor_read(fd, buf, len);
 
     if (tfd) {
@@ -1178,8 +1288,8 @@ static int __attribute__((optimize("Oz"))) sys_read_impl(
             }
             pipe_flags = pipe_lock_irqsave(p);
 pipe_wait:
-            while (p->count == 0) {
-                if (p->writers <= 0) {
+            while (!p->count || p->read_reserved) {
+                if (!p->count && p->writers <= 0) {
                     pipe_unlock_irqrestore(p, pipe_flags);
                     if (heap_buf) sys_rw_free(kbuf, work_size);
                     return 0;
@@ -1860,6 +1970,7 @@ void syscalls_core_init(void) {
     uint8_t *state;
 
     syscall_table_set(SYSCALL_EXIT, (void *)(sys_exit));
+    syscall_table_set(SYSCALL_EXIT_GROUP, (void *)(sys_exit_group));
     syscall_table_set(SYSCALL_WRITE, (void *)(syscall_fd_write));
     syscall_table_set(SYSCALL_READ, (void *)(syscall_fd_read));
     syscall_table_set(SYSCALL_READ_NB, (void *)(sys_read_nb));

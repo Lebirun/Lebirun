@@ -5,6 +5,7 @@
 #include <lebirun/vfs.h>
 #include <lebirun/ramfs.h>
 #include <lebirun/squashfs.h>
+#include <errno.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdbool.h>
@@ -454,13 +455,12 @@ int initrd_read(int fd, void *buf, uint64_t count) {
     uint64_t to_read;
     initrd_file_t *f;
 
-    if (fd < 0 || fd >= fd_table_capacity) return -1;
-    if (!fd_table) return -1;
-    if (!fd_table[fd].in_use) return -1;
+    if (fd < 0 || fd >= fd_table_capacity || !fd_table || !fd_table[fd].in_use)
+        return -EBADF;
     if (!buf || count == 0) return 0;
 
     idx = fd_table[fd].file_index;
-    if (idx >= file_count) return -1;
+    if (idx >= file_count) return -EBADF;
 
     f = &files[idx];
     off = fd_table[fd].offset;
@@ -470,7 +470,7 @@ int initrd_read(int fd, void *buf, uint64_t count) {
     avail = f->length - off;
     to_read = (count < avail) ? count : avail;
 
-    if (copy_to_user(buf, f->data + off, to_read) < 0) return -1;
+    if (copy_to_user(buf, f->data + off, to_read) < 0) return -EFAULT;
     fd_table[fd].offset += to_read;
 
     return (int)to_read;

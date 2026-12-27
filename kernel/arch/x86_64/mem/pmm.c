@@ -5,6 +5,7 @@
 #include <lebirun/vring.h>
 #include <lebirun/vfs.h>
 #include <string.h>
+#include <errno.h>
 
 extern uint64_t total_pages_managed;
 extern uint64_t kernel_reserved_frames;
@@ -1252,6 +1253,20 @@ uint64_t pfa_shared_file_page(vfs_node_t *node, uint64_t offset,
                              new_phys, node);
 }
 
+int pfa_file_page_resident(vfs_node_t *node, uint64_t inode, uint64_t offset) {
+    uint64_t flags;
+    int resident;
+
+    if (node) {
+        inode = (uint64_t)(uintptr_t)node;
+        offset |= 1;
+    }
+    refht_lock_acquire(&flags);
+    resident = file_page_capacity && *file_page_link(inode, offset) != NULL;
+    refht_lock_release(flags);
+    return resident;
+}
+
 int pfa_has_mapped_files(void) {
     return __atomic_load_n(&mapped_file_pages, __ATOMIC_RELAXED) != 0;
 }
@@ -1359,6 +1374,46 @@ uint64_t pfa_find_dirty_file_data(vfs_node_t *node, uint64_t start,
     }
     refht_lock_release(flags);
     return end;
+}
+
+int pfa_writeback_file_range(vfs_node_t *node, uint64_t start, uint64_t end) {
+    uint8_t *buffer;
+    uint8_t *page;
+    uint64_t offset;
+    uint64_t within;
+    uint64_t length;
+    uint64_t physical;
+    uint64_t flags;
+    uint64_t written;
+    int result;
+
+    buffer = NULL;
+    result = 0;
+    while ((offset = pfa_find_dirty_file_data(node, start, end)) < end) {
+        within = offset & (PAGE_SIZE - 1);
+        length = PAGE_SIZE - within;
+        if (length > end - offset) length = end - offset;
+        start = offset + length;
+        physical = pfa_shared_file_page(node, offset - within, 0);
+        if (!physical) continue;
+        if (!buffer) buffer = slab_page_alloc(PAGE_SIZE);
+        if (!buffer) {
+            pfa_cow_release64(physical);
+            return -ENOMEM;
+        }
+        page = pmm_map_page(physical, &flags);
+        memcpy(buffer, page + within, length);
+        pmm_unmap_page(page, flags);
+        pfa_cow_release64(physical);
+        written = vfs_writeback(node, offset, length, buffer);
+        if (written != length && offset < node->length &&
+            length <= node->length - offset) {
+            result = -EIO;
+            break;
+        }
+    }
+    if (buffer) slab_page_free(buffer, PAGE_SIZE);
+    return result;
 }
 
 void pfa_collect_file_pages(void) {

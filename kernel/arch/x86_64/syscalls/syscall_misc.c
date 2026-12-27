@@ -80,111 +80,95 @@ static struct rlimit default_rlimits[RLIM_NLIMITS] = {
     [RLIMIT_RTTIME]     = { RLIM_INFINITY, RLIM_INFINITY },
 };
 
-typedef struct {
-    int resource;
+static spinlock_t rlimit_lock;
+
+static uint64_t rlimit_lock_irqsave(void) {
+    uint64_t flags;
+
+    __asm__ volatile ("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
+    spin_lock(&rlimit_lock);
+    return flags;
+}
+
+static void rlimit_unlock_irqrestore(uint64_t flags) {
+    spin_unlock(&rlimit_lock);
+    if (flags & (1ULL << 9)) __asm__ volatile ("sti" ::: "memory");
+}
+
+static int task_rlimit_exchange(task_t *task, int resource,
+                                const struct rlimit *requested,
+                                struct rlimit *previous) {
+    struct rlimit *limits;
+    struct rlimit *allocated;
     struct rlimit value;
-} task_rlimit_entry_t;
+    int result;
+    uint64_t flags;
 
-typedef struct {
-    task_rlimit_entry_t *entries;
-    int count;
-    int capacity;
-} task_rlimit_data_t;
-
-static task_rlimit_entry_t *task_rlimit_find(task_t *task, int resource) {
-    task_rlimit_data_t *data;
-    int i;
-
-    if (!task || !task->limits_data) return NULL;
-    data = (task_rlimit_data_t *)task->limits_data;
-    for (i = 0; i < data->count; i++) {
-        if (data->entries[i].resource == resource) return &data->entries[i];
+    allocated = NULL;
+    if (requested && !task) return -ESRCH;
+    if (requested && !__atomic_load_n(&task->limits_data, __ATOMIC_ACQUIRE)) {
+        allocated = kmalloc(sizeof(default_rlimits));
+        if (!allocated) return -ENOMEM;
+        memcpy(allocated, default_rlimits, sizeof(default_rlimits));
     }
-    return NULL;
+    flags = rlimit_lock_irqsave();
+    limits = task ? task->limits_data : NULL;
+    value = limits ? limits[resource] : default_rlimits[resource];
+    result = 0;
+    if (requested) {
+        if (requested->rlim_max > value.rlim_max && current_task->euid != 0) {
+            result = -EPERM;
+        } else if (limits || allocated) {
+            if (!limits) {
+                limits = allocated;
+                __atomic_store_n(&task->limits_data, limits, __ATOMIC_RELEASE);
+                allocated = NULL;
+            }
+            limits[resource] = *requested;
+        } else {
+            result = -ESRCH;
+        }
+    }
+    rlimit_unlock_irqrestore(flags);
+    kfree(allocated);
+    if (previous) *previous = value;
+    return result;
 }
 
 unsigned long task_rlimit_get(task_t *task, int resource, int maximum) {
-    task_rlimit_entry_t *entry;
+    struct rlimit value;
 
     if (resource < 0 || resource >= RLIM_NLIMITS) return RLIM_INFINITY;
-    entry = task_rlimit_find(task, resource);
-    if (!entry) {
-        return maximum ? default_rlimits[resource].rlim_max :
-                         default_rlimits[resource].rlim_cur;
-    }
-    return maximum ? entry->value.rlim_max : entry->value.rlim_cur;
-}
-
-int task_rlimit_set(task_t *task, int resource, unsigned long current,
-                    unsigned long maximum) {
-    task_rlimit_data_t *data;
-    task_rlimit_entry_t *entry;
-    task_rlimit_entry_t *new_entries;
-    int new_capacity;
-
-    if (!task || resource < 0 || resource >= RLIM_NLIMITS) return -1;
-    if (current > maximum) return -1;
-    entry = task_rlimit_find(task, resource);
-    if (entry) {
-        entry->value.rlim_cur = current;
-        entry->value.rlim_max = maximum;
-        return 0;
-    }
-    data = (task_rlimit_data_t *)task->limits_data;
-    if (!data) {
-        data = (task_rlimit_data_t *)kmalloc(sizeof(task_rlimit_data_t));
-        if (!data) return -1;
-        memset(data, 0, sizeof(task_rlimit_data_t));
-        task->limits_data = data;
-    }
-    if (data->count == data->capacity) {
-        new_capacity = data->capacity ? data->capacity * 2 : 1;
-        new_entries = (task_rlimit_entry_t *)krealloc(
-            data->entries, new_capacity * sizeof(task_rlimit_entry_t));
-        if (!new_entries) return -1;
-        data->entries = new_entries;
-        data->capacity = new_capacity;
-    }
-    entry = &data->entries[data->count++];
-    entry->resource = resource;
-    entry->value.rlim_cur = current;
-    entry->value.rlim_max = maximum;
-    return 0;
+    task_rlimit_exchange(task, resource, NULL, &value);
+    return maximum ? value.rlim_max : value.rlim_cur;
 }
 
 int task_rlimit_copy(task_t *dest, task_t *src) {
-    task_rlimit_data_t *src_data;
-    task_rlimit_data_t *dest_data;
-    size_t size;
+    struct rlimit *copy;
+    uint64_t flags;
 
-    if (!dest || !src || !src->limits_data) return 0;
-    src_data = (task_rlimit_data_t *)src->limits_data;
-    dest_data = (task_rlimit_data_t *)kmalloc(sizeof(task_rlimit_data_t));
-    if (!dest_data) return -1;
-    memset(dest_data, 0, sizeof(task_rlimit_data_t));
-    if (src_data->count != 0) {
-        size = (size_t)src_data->count * sizeof(task_rlimit_entry_t);
-        dest_data->entries = (task_rlimit_entry_t *)kmalloc(size);
-        if (!dest_data->entries) {
-            kfree(dest_data);
-            return -1;
-        }
-        memcpy(dest_data->entries, src_data->entries, size);
-        dest_data->count = src_data->count;
-        dest_data->capacity = src_data->count;
-    }
-    dest->limits_data = dest_data;
+    if (!dest || !src || !__atomic_load_n(&src->limits_data, __ATOMIC_ACQUIRE))
+        return 0;
+    copy = kmalloc(sizeof(default_rlimits));
+    if (!copy) return -1;
+    flags = rlimit_lock_irqsave();
+    memcpy(copy, src->limits_data ? src->limits_data : default_rlimits,
+           sizeof(default_rlimits));
+    dest->limits_data = copy;
+    rlimit_unlock_irqrestore(flags);
     return 0;
 }
 
 void task_rlimit_free(task_t *task) {
-    task_rlimit_data_t *data;
+    void *limits;
+    uint64_t flags;
 
-    if (!task || !task->limits_data) return;
-    data = (task_rlimit_data_t *)task->limits_data;
-    kfree(data->entries);
-    kfree(data);
-    task->limits_data = NULL;
+    if (!task) return;
+    flags = rlimit_lock_irqsave();
+    limits = task->limits_data;
+    __atomic_store_n(&task->limits_data, NULL, __ATOMIC_RELEASE);
+    rlimit_unlock_irqrestore(flags);
+    kfree(limits);
 }
 
 uint64_t task_user_memory_bytes(task_t *task) {
@@ -328,32 +312,23 @@ static int sys_getrlimit(int resource, struct rlimit *rlim) {
 
     if (!rlim) return -EFAULT;
     if (resource < 0 || resource >= RLIM_NLIMITS) return -EINVAL;
-    value.rlim_cur = task_rlimit_get(current_task, resource, 0);
-    value.rlim_max = task_rlimit_get(current_task, resource, 1);
-    if (copy_to_user(rlim, &value, sizeof(value)) < 0) return -EFAULT;
-    return 0;
+    task_rlimit_exchange(current_task, resource, NULL, &value);
+    return copy_to_user(rlim, &value, sizeof(value)) < 0 ? -EFAULT : 0;
 }
 
 static int sys_setrlimit(int resource, const struct rlimit *rlim) {
     struct rlimit value;
-    unsigned long old_maximum;
 
-    if (!rlim) return -EFAULT;
     if (resource < 0 || resource >= RLIM_NLIMITS) return -EINVAL;
     if (copy_from_user(&value, rlim, sizeof(value)) < 0) return -EFAULT;
     if (value.rlim_cur > value.rlim_max) return -EINVAL;
-    old_maximum = task_rlimit_get(current_task, resource, 1);
-    if (value.rlim_max > old_maximum && current_task->euid != 0) return -EPERM;
-    if (task_rlimit_set(current_task, resource, value.rlim_cur,
-                        value.rlim_max) < 0) return -ENOMEM;
-    return 0;
+    return task_rlimit_exchange(current_task, resource, &value, NULL);
 }
 
 static int sys_getrusage(int who, struct rusage *usage) {
     struct rusage value;
     uint64_t frequency;
-    uint64_t user_ticks;
-    uint64_t system_ticks;
+    task_usage_t accounting;
 
     if (!usage) return -EFAULT;
     if (who != RUSAGE_SELF && who != RUSAGE_THREAD &&
@@ -361,62 +336,59 @@ static int sys_getrusage(int who, struct rusage *usage) {
         return -EINVAL;
     }
     memset(&value, 0, sizeof(value));
-    if (current_task) {
+    if (task_get_usage(0, who == RUSAGE_THREAD, who == RUSAGE_CHILDREN,
+                       &accounting) == 0) {
         frequency = pit_freq ? pit_freq : 1000;
-        if (who == RUSAGE_CHILDREN) {
-            user_ticks = current_task->child_utime;
-            system_ticks = current_task->child_stime;
-            value.ru_maxrss = (long)current_task->child_maxrss_kb;
-        } else {
-            user_ticks = current_task->utime;
-            system_ticks = current_task->stime;
-            value.ru_maxrss = (long)current_task->maxrss_kb;
-            value.ru_minflt = (long)current_task->minor_faults;
-            value.ru_majflt = (long)current_task->major_faults;
-            value.ru_nvcsw =
-                (long)current_task->voluntary_context_switches;
-            value.ru_nivcsw =
-                (long)current_task->involuntary_context_switches;
-        }
-        value.ru_utime.tv_sec = (long)(user_ticks / frequency);
-        value.ru_utime.tv_usec = (long)((user_ticks % frequency) * 1000000ULL / frequency);
-        value.ru_stime.tv_sec = (long)(system_ticks / frequency);
-        value.ru_stime.tv_usec = (long)((system_ticks % frequency) * 1000000ULL / frequency);
+        value.ru_maxrss = (long)accounting.maxrss;
+        value.ru_minflt = (long)accounting.minflt;
+        value.ru_majflt = (long)accounting.majflt;
+        value.ru_nvcsw = (long)accounting.nvcsw;
+        value.ru_nivcsw = (long)accounting.nivcsw;
+        value.ru_utime.tv_sec = (long)(accounting.utime / frequency);
+        value.ru_utime.tv_usec = (long)((accounting.utime % frequency) * 1000000ULL / frequency);
+        value.ru_stime.tv_sec = (long)(accounting.stime / frequency);
+        value.ru_stime.tv_usec = (long)((accounting.stime % frequency) * 1000000ULL / frequency);
     }
     if (copy_to_user(usage, &value, sizeof(value)) < 0) return -EFAULT;
     return 0;
 }
 
-static int sys_prlimit64(int pid, int resource, const struct rlimit *new_limit, struct rlimit *old_limit) {
+static int sys_prlimit64(int pid, int resource, const struct rlimit *new_limit,
+                         struct rlimit *old_limit) {
     struct rlimit old_value;
     struct rlimit new_value;
-    unsigned long old_maximum;
+    task_t *target;
+    int result;
 
     if (resource < 0 || resource >= RLIM_NLIMITS) return -EINVAL;
-    
-    if (pid != 0 && (!current_task || (pid_t)pid != current_task->pid)) {
-        return -ESRCH;
-    }
-    
+    if (!current_task || pid < 0) return -ESRCH;
     if (new_limit) {
         if (copy_from_user(&new_value, new_limit, sizeof(new_value)) < 0)
             return -EFAULT;
         if (new_value.rlim_cur > new_value.rlim_max) return -EINVAL;
-        old_maximum = task_rlimit_get(current_task, resource, 1);
-        if (new_value.rlim_max > old_maximum && current_task->euid != 0)
-            return -EPERM;
     }
     if (old_limit) {
-        old_value.rlim_cur = task_rlimit_get(current_task, resource, 0);
-        old_value.rlim_max = task_rlimit_get(current_task, resource, 1);
-        if (copy_to_user(old_limit, &old_value, sizeof(old_value)) < 0)
+        if (!user_access_ok(old_limit, sizeof(old_value), UACCESS_WRITE))
             return -EFAULT;
+        user_access_end();
     }
-    if (new_limit) {
-        if (task_rlimit_set(current_task, resource, new_value.rlim_cur,
-                            new_value.rlim_max) < 0) return -ENOMEM;
+    target = pid ? task_find_retain((pid_t)pid) : current_task;
+    if (!target) return -ESRCH;
+    if (target->state == TASK_DEAD) {
+        result = -ESRCH;
+    } else if (target != current_task && current_task->euid != 0 &&
+               (current_task->uid != target->uid || current_task->uid != target->euid ||
+                current_task->uid != target->suid || current_task->gid != target->gid ||
+                current_task->gid != target->egid || current_task->gid != target->sgid)) {
+        result = -EPERM;
+    } else {
+        result = task_rlimit_exchange(target, resource, new_limit ? &new_value : NULL,
+                                      &old_value);
     }
-    return 0;
+    if (pid) task_release_ref(target);
+    if (result < 0) return result;
+    return old_limit && copy_to_user(old_limit, &old_value, sizeof(old_value)) < 0 ?
+           -EFAULT : 0;
 }
 
 static int sys_getrandom(void *buf, size_t buflen, unsigned int flags) {
@@ -669,24 +641,29 @@ static void timer_earliest_recompute(uint64_t next) {
     }
 }
 
-static task_timer_data_t *get_task_timer_data(int create) {
+static task_t *timer_owner(void);
+static task_t *timer_signal_target(task_t *owner, int signo);
+
+static task_timer_data_t *get_task_timer_data(task_t *owner, int create) {
     task_timer_data_t *timers;
 
-    if (!current_task) return NULL;
-    timers = (task_timer_data_t *)current_task->timer_data;
+    if (!owner) return NULL;
+    timers = (task_timer_data_t *)owner->timer_data;
     if (!timers && create) {
         timers = (task_timer_data_t *)kmalloc(sizeof(task_timer_data_t));
         if (!timers) return NULL;
         memset(timers, 0, sizeof(task_timer_data_t));
-        current_task->timer_data = timers;
+        owner->timer_data = timers;
     }
     return timers;
 }
 
 static uint64_t itimer_now(task_t *task, int which, uint64_t now) {
+    task_usage_t usage;
+
     if (which == ITIMER_REAL) return now;
-    return __atomic_load_n(&task->utime, __ATOMIC_RELAXED) +
-           (which == ITIMER_PROF ? __atomic_load_n(&task->stime, __ATOMIC_RELAXED) : 0);
+    if (task_get_usage(task->pid, 0, 0, &usage) < 0) return 0;
+    return usage.utime + (which == ITIMER_PROF ? usage.stime : 0);
 }
 
 static uint64_t itimer_deadline(uint64_t now, uint64_t ticks) {
@@ -721,6 +698,7 @@ static void itimer_release_idle(task_t *task, task_timer_data_t *timers) {
 static int sys_setitimer(int which, const struct itimerval_k *new_value,
                           struct itimerval_k *old_value) {
     task_timer_data_t *timers;
+    task_t *owner;
     struct itimerval_k value;
     struct itimerval_k previous;
     uint64_t first;
@@ -745,11 +723,18 @@ static int sys_setitimer(int which, const struct itimerval_k *new_value,
 
     lock_scheduler();
     now = tick_count;
-    timers = get_task_timer_data(0);
-    if (old_value) itimer_get(current_task, timers, which, now, &previous);
+    owner = timer_owner();
+    timers = get_task_timer_data(owner, 0);
+    if (old_value) {
+        itimer_get(owner, timers, which, now, &previous);
+        if (copy_to_user_nofault(old_value, &previous, sizeof(previous)) < 0) {
+            unlock_scheduler();
+            return -EFAULT;
+        }
+    }
     if (new_value) {
         if (!timers && (repeat || (first && which != ITIMER_REAL))) {
-            timers = get_task_timer_data(1);
+            timers = get_task_timer_data(owner, 1);
             if (!timers) {
                 unlock_scheduler();
                 return -ENOMEM;
@@ -757,26 +742,26 @@ static int sys_setitimer(int which, const struct itimerval_k *new_value,
         }
         if (timers) timers->interval[which] = repeat;
         if (which == ITIMER_REAL)
-            current_task->alarm_tick = itimer_deadline(now, first);
+            owner->alarm_tick = itimer_deadline(now, first);
         else if (timers)
-            timers->cpu_expiry[which - 1] = itimer_deadline(itimer_now(current_task, which, now), first);
+            timers->cpu_expiry[which - 1] = itimer_deadline(itimer_now(owner, which, now), first);
         if (first) timer_earliest_update(itimer_deadline(now, first));
-        itimer_release_idle(current_task, timers);
+        itimer_release_idle(owner, timers);
     }
     unlock_scheduler();
 
-    if (old_value && copy_to_user(old_value, &previous, sizeof(previous)) < 0)
-        return -EFAULT;
     return 0;
 }
 
 static int sys_getitimer(int which, struct itimerval_k *curr_value) {
+    task_t *owner;
     struct itimerval_k value;
 
     if (which < ITIMER_REAL || which > ITIMER_PROF) return -EINVAL;
     if (!current_task) return -ESRCH;
     lock_scheduler();
-    itimer_get(current_task, get_task_timer_data(0), which, tick_count, &value);
+    owner = timer_owner();
+    itimer_get(owner, get_task_timer_data(owner, 0), which, tick_count, &value);
     unlock_scheduler();
     return copy_to_user(curr_value, &value, sizeof(value)) < 0 ? -EFAULT : 0;
 }
@@ -789,6 +774,7 @@ uint64_t task_timer_next_tick(void) {
 
 void task_timer_check(void) {
     task_t *t;
+    task_t *target;
     task_timer_data_t *timers;
     uint64_t now;
     uint64_t next;
@@ -803,7 +789,7 @@ void task_timer_check(void) {
     lock_scheduler();
     now = tick_count;
     for (t = all_tasks_head; t && task_ptr_valid(t); t = t->all_next) {
-        if (t->state == TASK_DEAD) continue;
+        if (t->thread || task_process_exited(t)) continue;
         timers = t->timer_data;
         for (which = ITIMER_REAL; which <= ITIMER_PROF; which++) {
             if (which != ITIMER_REAL && !timers) break;
@@ -815,7 +801,8 @@ void task_timer_check(void) {
                 interval = timers ? timers->interval[which] : 0;
                 if (interval) interval -= (current - *expiry) % interval;
                 *expiry = itimer_deadline(current, interval);
-                deliver_signal_to_task(t, timer_which_signal(which));
+                target = timer_signal_target(t, timer_which_signal(which));
+                if (target) deliver_signal_to_task(target, timer_which_signal(which));
             }
             if (*expiry > current) {
                 candidate = itimer_deadline(now, *expiry - current);
@@ -831,6 +818,7 @@ void task_timer_check(void) {
 }
 
 static int64_t sys_alarm(unsigned int seconds, const char *unused1, int unused2) {
+    task_t *owner;
     task_timer_data_t *timers;
     uint64_t now;
     uint64_t left;
@@ -839,12 +827,13 @@ static int64_t sys_alarm(unsigned int seconds, const char *unused1, int unused2)
     if (!current_task || !pit_freq) return 0;
     lock_scheduler();
     now = tick_count;
-    left = current_task->alarm_tick > now ? current_task->alarm_tick - now : 0;
-    timers = current_task->timer_data;
+    owner = timer_owner();
+    left = owner->alarm_tick > now ? owner->alarm_tick - now : 0;
+    timers = owner->timer_data;
     if (timers) timers->interval[ITIMER_REAL] = 0;
-    current_task->alarm_tick = itimer_deadline(now, (uint64_t)seconds * pit_freq);
-    timer_earliest_update(current_task->alarm_tick);
-    itimer_release_idle(current_task, timers);
+    owner->alarm_tick = itimer_deadline(now, (uint64_t)seconds * pit_freq);
+    timer_earliest_update(owner->alarm_tick);
+    itimer_release_idle(owner, timers);
     unlock_scheduler();
     return (int64_t)(left / pit_freq + (left % pit_freq != 0));
 }
@@ -1141,30 +1130,62 @@ char **get_environ(void) {
 
 static int sys_getpriority(int which, int who) {
     task_t *target;
+    int result;
+    int nice;
 
-    if (which < 0 || which > 2) return -EINVAL;
-    if (which != 0) return -EINVAL;
-    target = who == 0 ? current_task : task_find((pid_t)who);
-    if (!target) return -ESRCH;
-    return 20 - task_get_nice(target);
+    if (!current_task || which < 0 || which > 2 || who < 0) return -EINVAL;
+    if (!who) {
+        if (which == 0) who = current_task->pid;
+        if (which == 1) who = current_task->pgid;
+        if (which == 2) who = (int)current_task->uid;
+    }
+    result = -ESRCH;
+    lock_scheduler();
+    for (target = all_tasks_head; target && task_ptr_valid(target);
+         target = target->all_next) {
+        if (!target->is_user || target->state == TASK_DEAD) continue;
+        if ((which == 0 && target->pid != (pid_t)who) ||
+            (which == 1 && target->pgid != (pid_t)who) ||
+            (which == 2 && target->uid != (uint64_t)(uint32_t)who)) continue;
+        nice = 20 - task_get_nice(target);
+        if (nice > result) result = nice;
+    }
+    unlock_scheduler();
+    return result;
 }
 
 static int sys_setpriority(int which, int who, int prio) {
     task_t *target;
-    int current_nice;
+    int result;
 
-    if (which < 0 || which > 2) return -EINVAL;
-    if (which != 0) return -EINVAL;
+    if (!current_task || which < 0 || which > 2 || who < 0) return -EINVAL;
+    if (!who) {
+        if (which == 0) who = current_task->pid;
+        if (which == 1) who = current_task->pgid;
+        if (which == 2) who = (int)current_task->uid;
+    }
     if (prio < -20) prio = -20;
     if (prio > 19) prio = 19;
-    target = who == 0 ? current_task : task_find((pid_t)who);
-    if (!target) return -ESRCH;
-    if (target != current_task && current_task->euid != 0 &&
-        target->euid != current_task->euid) return -EPERM;
-    current_nice = task_get_nice(target);
-    if (prio < current_nice && current_task->euid != 0) return -EACCES;
-    if (task_set_nice(target, prio) < 0) return -EINVAL;
-    return 0;
+    result = -ESRCH;
+    lock_scheduler();
+    for (target = all_tasks_head; target && task_ptr_valid(target);
+         target = target->all_next) {
+        if (!target->is_user || target->state == TASK_DEAD) continue;
+        if ((which == 0 && target->pid != (pid_t)who) ||
+            (which == 1 && target->pgid != (pid_t)who) ||
+            (which == 2 && target->uid != (uint64_t)(uint32_t)who)) continue;
+        if (current_task->euid != 0 &&
+            current_task->euid != target->uid && current_task->euid != target->euid) {
+            result = -EPERM;
+        } else if (current_task->euid != 0 && prio < task_get_nice(target)) {
+            if (result != -EPERM) result = -EACCES;
+        } else {
+            task_set_nice(target, prio);
+            if (result == -ESRCH) result = 0;
+        }
+    }
+    unlock_scheduler();
+    return result;
 }
 
 typedef struct {
@@ -1570,192 +1591,424 @@ static int64_t sys_times(struct tms *buf) {
 
 #define MEMBARRIER_CMD_QUERY 0
 #define MEMBARRIER_CMD_GLOBAL 1
-#define MEMBARRIER_CMD_PRIVATE 8
-#define MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED 16
-#define MEMBARRIER_CMD_PRIVATE_EXPEDITED 32
 
 static int sys_membarrier(int cmd, unsigned int flags) {
     if (flags != 0) return -EINVAL;
     if (cmd == MEMBARRIER_CMD_QUERY)
-        return MEMBARRIER_CMD_GLOBAL | MEMBARRIER_CMD_PRIVATE |
-            MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED |
-            MEMBARRIER_CMD_PRIVATE_EXPEDITED;
-    if (cmd == MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED) return 0;
-    if (cmd == MEMBARRIER_CMD_GLOBAL || cmd == MEMBARRIER_CMD_PRIVATE ||
-        cmd == MEMBARRIER_CMD_PRIVATE_EXPEDITED) {
+        return MEMBARRIER_CMD_GLOBAL;
+    if (cmd == MEMBARRIER_CMD_GLOBAL) {
         __sync_synchronize();
-        return 0;
+        return smp_tlb_flush_all_sync() ? -EAGAIN : 0;
     }
     return -EINVAL;
 }
 
 typedef struct posix_timer_node {
-    int id;
+    struct posix_timer_node *next;
     uint64_t expiry;
     uint64_t interval;
-    uint64_t overrun;
+    uint64_t value;
+    int id;
+    int clock;
+    int active_clock;
+    int overrun;
     int signo;
-    struct posix_timer_node *next;
+    pid_t tid;
 } posix_timer_node_t;
 
-static int posix_timer_seq = 1;
+typedef struct {
+    uint64_t value;
+    int signo;
+    int notify;
+    pid_t tid;
+} timer_sigevent_t;
+
+typedef struct {
+    struct kernel_timespec interval;
+    struct kernel_timespec value;
+} timer_spec_t;
+
+static unsigned int posix_timer_seq = 1;
+
+static task_t *timer_owner(void) {
+    return current_task && current_task->thread ? task_find(getpid()) : current_task;
+}
+
+static uint64_t posix_clock_now(task_t *task, int clock, int *valid) {
+    task_usage_t usage;
+    uint64_t ns;
+    uint64_t ticks;
+    uint64_t frequency;
+    pid_t pid;
+    int thread;
+    int mode;
+
+    *valid = 1;
+    if (clock == 0 || clock == 1 || clock == 7) {
+        if (timekeeping_get_ns(clock, &ns) < 0) {
+            *valid = 0;
+            return 0;
+        }
+        return ns;
+    }
+    pid = task->pid;
+    thread = 0;
+    mode = 2;
+    if (clock < 0) {
+        pid = ~(clock >> 3);
+        thread = (clock & 4) != 0;
+        mode = clock & 3;
+        if (!pid) pid = thread ? task->pid : task->thread ? task->ppid : task->pid;
+    }
+    if ((clock >= 0 && clock != 2 && clock != 3) || mode == 3 ||
+        task_get_usage(pid, thread, 0, &usage) < 0) {
+        *valid = 0;
+        return 0;
+    }
+    ticks = usage.utime + (mode == 1 ? 0 : usage.stime);
+    frequency = pit_freq ? pit_freq : 1000;
+    return ticks / frequency * 1000000000ULL +
+           ticks % frequency * 1000000000ULL / frequency;
+}
+
+static posix_timer_node_t *posix_timer_find(task_t *task, int id) {
+    task_ext_t *ext;
+    posix_timer_node_t *timer;
+
+    ext = task_ext_get(task, 0);
+    for (timer = ext ? ext->posix_timers : NULL; timer; timer = timer->next) {
+        if (timer->id == id) return timer;
+    }
+    return NULL;
+}
 
 void posix_timers_release_task(task_t *task) {
-    task_ext_t *e;
-    posix_timer_node_t *t;
+    task_ext_t *ext;
+    posix_timer_node_t *timer;
+    posix_timer_node_t *next;
+
     if (!task) return;
-    e = task_ext_get(task, 0);
-    if (!e) return;
-    t = (posix_timer_node_t *)e->posix_timers;
-    while (t) {
-        posix_timer_node_t *n = t->next;
-        kfree(t);
-        t = n;
+    lock_scheduler();
+    ext = task_ext_get(task, 0);
+    timer = ext ? ext->posix_timers : NULL;
+    if (ext) ext->posix_timers = NULL;
+    unlock_scheduler();
+    while (timer) {
+        next = timer->next;
+        kfree(timer);
+        timer = next;
     }
-    e->posix_timers = NULL;
+}
+
+static int posix_timer_create(int clock, const timer_sigevent_t *notification,
+                              int *user_id) {
+    task_t *owner;
+    task_t *target;
+    task_ext_t *ext;
+    posix_timer_node_t *timer;
+    timer_sigevent_t event;
+    int valid;
+    int id;
+
+    if (!current_task) return -ESRCH;
+    memset(&event, 0, sizeof(event));
+    event.signo = 14;
+    if (notification && copy_from_user(&event, notification, sizeof(event)) < 0)
+        return -EFAULT;
+    if (event.notify != 0 && event.notify != 1 && event.notify != 4) return -EINVAL;
+    if (event.notify != 1 && (event.signo <= 0 || event.signo >= 65 ||
+        event.signo == 9 || event.signo == 19)) return -EINVAL;
+    if (user_id) {
+        if (!user_access_ok(user_id, sizeof(id), UACCESS_WRITE)) return -EFAULT;
+        user_access_end();
+    }
+    if (clock == 3) clock = (int)((~(uint32_t)current_task->pid << 3) | 6u);
+    timer = kmalloc(sizeof(*timer));
+    if (!timer) return -ENOMEM;
+    memset(timer, 0, sizeof(*timer));
+    lock_scheduler();
+    owner = timer_owner();
+    posix_clock_now(owner, clock, &valid);
+    target = event.notify == 4 ? task_find(event.tid) : owner;
+    if (!valid || !target || target->state == TASK_DEAD ||
+        (target->thread ? target->ppid : target->pid) != owner->pid) {
+        unlock_scheduler();
+        kfree(timer);
+        return -EINVAL;
+    }
+    ext = task_ext_get(owner, 1);
+    if (!ext || posix_timer_seq > INT32_MAX) {
+        unlock_scheduler();
+        kfree(timer);
+        return -EAGAIN;
+    }
+    id = (int)posix_timer_seq++;
+    if (user_id && copy_to_user_nofault(user_id, &id, sizeof(id)) < 0) {
+        unlock_scheduler();
+        kfree(timer);
+        return -EFAULT;
+    }
+    timer->id = id;
+    timer->clock = clock;
+    timer->active_clock = clock;
+    timer->tid = event.notify == 4 ? event.tid : 0;
+    timer->signo = event.notify == 1 ? 0 : event.signo;
+    timer->value = notification ? event.value : (uint64_t)id;
+    timer->next = ext->posix_timers;
+    ext->posix_timers = timer;
+    unlock_scheduler();
+    return id;
+}
+
+static int sys_timer_create_abi(int clock, const timer_sigevent_t *event, int *id) {
+    int result;
+
+    if (!id) return -EFAULT;
+    result = posix_timer_create(clock, event, id);
+    return result < 0 ? result : 0;
 }
 
 static int sys_timer_create(int unused, const char *unused2, int unused3) {
-    posix_timer_node_t *t;
-    task_ext_t *e;
     (void)unused; (void)unused2; (void)unused3;
-    if (!current_task) return -ESRCH;
-    e = task_ext_get(current_task, 1);
-    if (!e) return -ENOMEM;
-    t = (posix_timer_node_t *)kmalloc(sizeof(posix_timer_node_t));
-    if (!t) return -ENOMEM;
-    memset(t, 0, sizeof(*t));
-    t->id = posix_timer_seq++;
-    if (posix_timer_seq <= 0) posix_timer_seq = 1;
-    t->next = (posix_timer_node_t *)e->posix_timers;
-    e->posix_timers = t;
-    return t->id;
+    return posix_timer_create(1, NULL, NULL);
 }
 
-static int sys_timer_settime(int id, const char *ms_ptr, int interval_ms) {
-    posix_timer_node_t *t;
-    task_ext_t *e;
-    uint64_t ms;
-    if (!current_task) return -ESRCH;
-    ms = (uint64_t)(uintptr_t)ms_ptr;
-    e = task_ext_get(current_task, 0);
-    if (!e) return -EINVAL;
-    t = (posix_timer_node_t *)e->posix_timers;
-    while (t) {
-        if (t->id == id) break;
-        t = t->next;
-    }
-    if (!t) return -EINVAL;
-    if (ms == 0 && interval_ms <= 0) {
-        t->expiry = 0;
-        t->interval = 0;
-        t->overrun = 0;
-        return 0;
-    }
+static uint64_t timer_spec_ns(const struct kernel_timespec *time) {
+    if (time->tv_sec < 0 || time->tv_nsec < 0 || time->tv_nsec >= 1000000000L ||
+        (uint64_t)time->tv_sec > (UINT64_MAX - time->tv_nsec) / 1000000000ULL)
+        return UINT64_MAX;
+    return (uint64_t)time->tv_sec * 1000000000ULL + time->tv_nsec;
+}
+
+static uint64_t posix_timer_left(task_t *owner, posix_timer_node_t *timer) {
+    uint64_t now;
+    int valid;
+
+    if (!timer->expiry) return 0;
+    now = posix_clock_now(owner, timer->active_clock, &valid);
+    return valid && now < timer->expiry ? timer->expiry - now : 0;
+}
+
+static void posix_timer_value(task_t *owner, posix_timer_node_t *timer,
+                              timer_spec_t *value) {
+    uint64_t remaining;
+
+    remaining = posix_timer_left(owner, timer);
+    value->value.tv_sec = remaining / 1000000000ULL;
+    value->value.tv_nsec = remaining % 1000000000ULL;
+    value->interval.tv_sec = timer->interval / 1000000000ULL;
+    value->interval.tv_nsec = timer->interval % 1000000000ULL;
+}
+
+static int posix_timer_set(int id, int absolute, uint64_t expiry, uint64_t interval,
+                           timer_spec_t *old) {
+    task_t *owner;
+    posix_timer_node_t *timer;
+    timer_spec_t previous;
+    uint64_t now;
+    int clock;
+    int valid;
+
     lock_scheduler();
-    t->expiry = pit_get_ticks() + pit_ms_to_ticks(ms);
-    if (!t->expiry) t->expiry = 1;
-    t->interval = pit_ms_to_ticks((uint64_t)(interval_ms < 0 ? 0 : interval_ms));
-    t->overrun = 0;
-    if (t->signo == 0) t->signo = 14;
-    timer_earliest_update(t->expiry);
+    owner = timer_owner();
+    timer = posix_timer_find(owner, id);
+    if (!timer) {
+        unlock_scheduler();
+        return -EINVAL;
+    }
+    clock = !absolute && timer->clock == 0 ? 1 : timer->clock;
+    now = posix_clock_now(owner, clock, &valid);
+    if (!valid || (!absolute && expiry > UINT64_MAX - now)) {
+        unlock_scheduler();
+        return -EINVAL;
+    }
+    if (old) {
+        posix_timer_value(owner, timer, &previous);
+        if (copy_to_user_nofault(old, &previous, sizeof(previous)) < 0) {
+            unlock_scheduler();
+            return -EFAULT;
+        }
+    }
+    timer->active_clock = clock;
+    timer->expiry = !absolute && expiry ? now + expiry : expiry;
+    timer->interval = interval;
+    if (expiry) timer_earliest_update(tick_count ? tick_count : 1);
     unlock_scheduler();
     return 0;
 }
 
+static int sys_timer_settime_abi(int id, int flags, const timer_spec_t *value,
+                                 timer_spec_t *old) {
+    timer_spec_t requested;
+    uint64_t expiry;
+    uint64_t interval;
+
+    if (flags & ~1) return -EINVAL;
+    if (copy_from_user(&requested, value, sizeof(requested)) < 0) return -EFAULT;
+    expiry = timer_spec_ns(&requested.value);
+    interval = timer_spec_ns(&requested.interval);
+    if (expiry == UINT64_MAX || interval == UINT64_MAX) return -EINVAL;
+    if (old) {
+        if (!user_access_ok(old, sizeof(*old), UACCESS_WRITE)) return -EFAULT;
+        user_access_end();
+    }
+    return posix_timer_set(id, flags, expiry, interval, old);
+}
+
+static int sys_timer_settime(int id, const char *ms_ptr, int interval_ms) {
+    uint64_t ms;
+
+    ms = (uint64_t)(uintptr_t)ms_ptr;
+    if (ms > UINT64_MAX / 1000000ULL || interval_ms < 0) return -EINVAL;
+    return posix_timer_set(id, 0, ms * 1000000ULL,
+                           (uint64_t)interval_ms * 1000000ULL, NULL);
+}
+
+static int posix_timer_get(int id, timer_spec_t *value) {
+    task_t *owner;
+    posix_timer_node_t *timer;
+
+    lock_scheduler();
+    owner = timer_owner();
+    timer = posix_timer_find(owner, id);
+    if (timer) posix_timer_value(owner, timer, value);
+    unlock_scheduler();
+    return timer ? 0 : -EINVAL;
+}
+
+static int sys_timer_gettime_abi(int id, timer_spec_t *value) {
+    timer_spec_t current;
+    int result;
+
+    result = posix_timer_get(id, &current);
+    if (result < 0) return result;
+    return copy_to_user(value, &current, sizeof(current)) < 0 ? -EFAULT : 0;
+}
+
 static int sys_timer_gettime(int id, const char *ms_ptr, int unused) {
-    posix_timer_node_t *t;
-    task_ext_t *e;
-    uint64_t *out;
-    uint64_t now;
+    timer_spec_t current;
     uint64_t left[2];
+    int result;
+
     (void)unused;
-    if (!current_task) return -ESRCH;
-    if (!ms_ptr) return -EFAULT;
-    out = (uint64_t *)(uintptr_t)ms_ptr;
-    e = task_ext_get(current_task, 0);
-    if (!e) return -EINVAL;
-    t = (posix_timer_node_t *)e->posix_timers;
-    while (t) {
-        if (t->id == id) break;
-        t = t->next;
-    }
-    if (!t) return -EINVAL;
-    now = pit_get_ticks();
-    if (!t->expiry || t->expiry <= now) {
-        left[0] = 0;
-    } else {
-        left[0] = pit_ticks_to_ms(t->expiry - now);
-    }
-    left[1] = pit_ticks_to_ms(t->interval);
-    if (copy_to_user(out, left, sizeof(left)) != 0) return -EFAULT;
-    return 0;
+    result = posix_timer_get(id, &current);
+    if (result < 0) return result;
+    left[0] = timer_spec_ns(&current.value) / 1000000ULL;
+    left[1] = timer_spec_ns(&current.interval) / 1000000ULL;
+    return copy_to_user((void *)ms_ptr, left, sizeof(left)) < 0 ? -EFAULT : 0;
 }
 
 static int sys_timer_getoverrun(int id, const char *unused2, int unused3) {
-    posix_timer_node_t *t;
-    task_ext_t *e;
-    uint64_t v;
+    posix_timer_node_t *timer;
+    int result;
+
     (void)unused2; (void)unused3;
-    if (!current_task) return -ESRCH;
-    e = task_ext_get(current_task, 0);
-    if (!e) return -EINVAL;
-    t = (posix_timer_node_t *)e->posix_timers;
-    while (t) {
-        if (t->id == id) break;
-        t = t->next;
-    }
-    if (!t) return -EINVAL;
-    v = t->overrun;
-    t->overrun = 0;
-    if (v > 99) v = 99;
-    return (int)v;
+    lock_scheduler();
+    timer = posix_timer_find(timer_owner(), id);
+    result = timer ? timer->overrun : -EINVAL;
+    unlock_scheduler();
+    return result;
 }
 
-static uint64_t posix_timers_check(task_t *t, uint64_t now) {
-    task_ext_t *e;
-    posix_timer_node_t *n;
+void task_timer_signal_delivered(int id, int overrun) {
+    posix_timer_node_t *timer;
+
+    lock_scheduler();
+    timer = posix_timer_find(timer_owner(), id);
+    if (timer) timer->overrun = overrun;
+    unlock_scheduler();
+}
+
+static task_t *timer_signal_target(task_t *owner, int signo) {
+    task_t *task;
+    task_t *fallback;
+    uint64_t bit;
+
+    bit = 1ULL << (signo - 1);
+    fallback = owner->state != TASK_DEAD ? owner : NULL;
+    for (task = all_tasks_head; task && task_ptr_valid(task); task = task->all_next) {
+        if (task->state == TASK_DEAD ||
+            (task->thread ? task->ppid : task->pid) != owner->pid) continue;
+        if (!(signal_blocked_mask(task) & bit)) return task;
+        if (!fallback) fallback = task;
+    }
+    return fallback;
+}
+
+static uint64_t posix_timers_check(task_t *task, uint64_t now) {
+    task_ext_t *ext;
+    posix_timer_node_t *timer;
+    task_t *target;
+    uint64_t clock_now;
+    uint64_t missed;
+    uint64_t delay;
+    uint64_t hint;
     uint64_t next;
+    uint64_t freq;
+    int valid;
 
     next = 0;
-    e = task_ext_get(t, 0);
-    for (n = e ? (posix_timer_node_t *)e->posix_timers : NULL; n; n = n->next) {
-        if (n->expiry && now >= n->expiry) {
-            if (n->interval) {
-                uint64_t missed = (now - n->expiry) / n->interval;
-                n->overrun += missed + 1;
-                if (n->overrun > 99) n->overrun = 99;
-                n->expiry += (missed + 1) * n->interval;
-                if (n->expiry <= now || !n->expiry)
-                    n->expiry = now + n->interval;
-            } else {
-                n->expiry = 0;
-                n->overrun++;
-            }
-            deliver_signal_to_task(t, n->signo ? n->signo : 14);
+    freq = pit_freq ? pit_freq : 1000;
+    ext = task_ext_get(task, 0);
+    for (timer = ext ? ext->posix_timers : NULL; timer; timer = timer->next) {
+        if (!timer->expiry) continue;
+        clock_now = posix_clock_now(task, timer->active_clock, &valid);
+        if (!valid) {
+            timer->expiry = 0;
+            continue;
         }
-        if (n->expiry && (!next || n->expiry < next)) next = n->expiry;
+        if (clock_now >= timer->expiry) {
+            missed = 0;
+            if (timer->interval) {
+                missed = (clock_now - timer->expiry) / timer->interval;
+                delay = timer->interval - (clock_now - timer->expiry) % timer->interval;
+                timer->expiry = itimer_deadline(clock_now, delay);
+            } else {
+                timer->expiry = 0;
+            }
+            if (timer->signo) {
+                target = timer->tid ? task_find(timer->tid) :
+                         timer_signal_target(task, timer->signo);
+                if (target && target->state != TASK_DEAD)
+                    signal_notify_timer(target, timer->signo, timer->id, timer->value,
+                                        missed > INT32_MAX ? INT32_MAX : (int)missed);
+            }
+        }
+        if (!timer->expiry) continue;
+        delay = timer->expiry - clock_now;
+        hint = delay / 1000000000ULL * freq +
+            ((delay % 1000000000ULL) * freq + 999999999ULL) / 1000000000ULL;
+        hint = itimer_deadline(now, hint ? hint : 1);
+        if (!next || hint < next) next = hint;
     }
     return next;
 }
 
+void task_timers_realtime_changed(void) {
+    if (timer_earliest_tick) timer_earliest_update(tick_count ? tick_count : 1);
+}
+
 static int sys_timer_delete(int id, const char *unused2, int unused3) {
-    posix_timer_node_t **pp;
-    task_ext_t *e;
+    posix_timer_node_t **link;
+    posix_timer_node_t *timer;
+    task_ext_t *ext;
+
     (void)unused2; (void)unused3;
-    if (!current_task) return -ESRCH;
-    e = task_ext_get(current_task, 0);
-    if (!e) return -EINVAL;
-    pp = (posix_timer_node_t **)&e->posix_timers;
-    while (*pp) {
-        if ((*pp)->id == id) {
-            posix_timer_node_t *dead = *pp;
-            *pp = dead->next;
-            kfree(dead);
-            return 0;
+    lock_scheduler();
+    ext = task_ext_get(timer_owner(), 0);
+    if (ext) {
+        link = (posix_timer_node_t **)&ext->posix_timers;
+        while ((timer = *link)) {
+            if (timer->id == id) {
+                *link = timer->next;
+                unlock_scheduler();
+                kfree(timer);
+                return 0;
+            }
+            link = &timer->next;
         }
-        pp = &(*pp)->next;
     }
+    unlock_scheduler();
     return -EINVAL;
 }
 
@@ -1944,100 +2197,137 @@ static int sys_seccomp(int op, int flags, const void *prog) {
     return seccomp_install(current_task, prog);
 }
 
-static int splice_copy(int fd_in, int64_t *off_in, int fd_out,
-                       int64_t *off_out, size_t len, int advance_in) {
-    task_fd_io_t io __attribute__((cleanup(task_fd_io_end))) = {0};
-    task_fd_io_t append_io __attribute__((cleanup(task_fd_io_end))) = {0};
-    task_fd_t *a;
-    task_fd_t *b;
-    vfs_node_t *na;
-    vfs_node_t *nb;
-    uint8_t buf[4096];
-    int64_t off;
-    uint64_t in_pos;
-    uint64_t out_pos;
-    uint64_t total;
-    uint64_t want;
-    uint64_t got;
-    uint64_t put;
-    int append;
+static void splice_release_end(task_fd_t *entry) {
+    if (!entry->in_use) return;
+    if (FD_TYPE_IS_PIPE(entry->type))
+        pipe_release_reference(entry->private_data, entry->type);
+    if (entry->type == FD_TYPE_SOCKET)
+        socket_release_task_fd(entry);
+    if (entry->type == FD_TYPE_FILE) {
+        if (task_fd_position_release(entry))
+            file_flock_release(entry->identity, entry->node);
+        vfs_close(entry->node);
+    }
+}
 
-    if (!current_task) return -ESRCH;
-    if (len == 0) return 0;
-    if (len > INT32_MAX) len = INT32_MAX;
-    if (fd_in < 0 || fd_in >= current_task->fds_capacity) return -EBADF;
-    if (fd_out < 0 || fd_out >= current_task->fds_capacity) return -EBADF;
-    a = &current_task->fds[fd_in];
-    b = &current_task->fds[fd_out];
-    if (!a->in_use || !b->in_use) return -EBADF;
-    if (a->type != FD_TYPE_FILE || b->type != FD_TYPE_FILE ||
-        !a->node || !b->node) return -EBADF;
-    if ((a->flags & 3) == VFS_O_WRONLY || (b->flags & 3) == VFS_O_RDONLY)
-        return -EBADF;
-    na = (vfs_node_t *)a->node;
-    nb = (vfs_node_t *)b->node;
-    if (VFS_GET_TYPE(na->flags) == VFS_DIRECTORY ||
-        VFS_GET_TYPE(nb->flags) == VFS_DIRECTORY) return -EISDIR;
-    if (vfs_get_mount_flags_for_node(nb) & VFS_MS_RDONLY) return -EROFS;
-    task_fd_io_begin(&io, advance_in && !off_in ? a : NULL,
-                     off_out ? NULL : b);
-    in_pos = task_fd_position_get(a);
-    if (off_in) {
-        if (copy_from_user(&off, off_in, sizeof(off)) < 0) return -EFAULT;
-        if (off < 0) return -EINVAL;
-        in_pos = (uint64_t)off;
-    }
-    append = !off_out && (task_fd_status_flags(b) & VFS_O_APPEND);
-    out_pos = task_fd_position_get(b);
-    if (off_out) {
-        if (copy_from_user(&off, off_out, sizeof(off)) < 0) return -EFAULT;
-        if (off < 0) return -EINVAL;
-        out_pos = (uint64_t)off;
-    }
-    if (append) {
-        task_fd_io_begin_node(&append_io, nb);
-        out_pos = nb->length;
-    }
-    total = 0;
-    while (total < len) {
-        want = len - total;
-        if (want > sizeof(buf)) want = sizeof(buf);
-        got = vfs_read(na, in_pos + total, want, buf);
-        if (got > want) got = want;
-        if (got == 0) break;
-        put = vfs_write(nb, out_pos + total, got, buf);
-        if (put == 0 || put > got) {
-            if (total > 0) break;
-            return (int64_t)put < 0 ? (int)put : -EIO;
+static int splice_hold_end(int fd, task_fd_t *held, int output) {
+    task_fd_t *entry;
+    int locked;
+    int result;
+
+    locked = task_fd_lock(current_task);
+    entry = task_fd_get(current_task, fd);
+    result = -EBADF;
+    if (entry && entry->type != (output ? FD_TYPE_PIPE_R : FD_TYPE_PIPE_W) &&
+        (entry->type == FD_TYPE_SOCKET ||
+         (entry->flags & 3) != (output ? VFS_O_RDONLY : VFS_O_WRONLY))) {
+        *held = *entry;
+        result = 0;
+        if (FD_TYPE_IS_PIPE(entry->type)) {
+            pipe_retain_reference(entry->private_data, entry->type);
+        } else if (entry->type == FD_TYPE_SOCKET) {
+            socket_retain_task_fd(held);
+        } else if (entry->type == FD_TYPE_FILE) {
+            result = task_fd_position_share(entry, held) < 0 ? -ENOMEM : 0;
+            if (!result) vfs_open(entry->node, 0);
         }
-        total += put;
-        if (put < got) break;
+        if (result) held->in_use = 0;
     }
-    task_fd_io_end(&append_io);
-    if (off_in) {
-        off = (int64_t)(in_pos + total);
-        if (copy_to_user(off_in, &off, sizeof(off)) < 0) return -EFAULT;
-    } else if (advance_in) {
-        task_fd_position_set(a, in_pos + total);
+    task_fd_unlock(locked);
+    return result;
+}
+
+static int splice_copy(int fd_in, int64_t *off_in, int fd_out,
+                       int64_t *off_out, size_t len, unsigned int flags, int consume) {
+    task_fd_t in __attribute__((cleanup(splice_release_end))) = {0};
+    task_fd_t out __attribute__((cleanup(splice_release_end))) = {0};
+    task_fd_io_t io __attribute__((cleanup(task_fd_io_end))) = {0};
+    pipe_t *in_pipe;
+    pipe_t *out_pipe;
+    vfs_node_t *node;
+    task_fd_t *file;
+    int64_t *offset;
+    int64_t pos;
+    int64_t got;
+    int64_t put;
+    int result;
+    int nonblock;
+    int socket_output;
+    size_t count;
+    uint8_t buffer[4096];
+
+    if (flags & ~15u) return -EINVAL;
+    if (!current_task) return -ESRCH;
+    if (!len) return 0;
+    result = splice_hold_end(fd_in, &in, 0);
+    if (result < 0) return result;
+    result = splice_hold_end(fd_out, &out, 1);
+    if (result < 0) return result;
+    in_pipe = FD_TYPE_IS_PIPE(in.type) ? in.private_data : NULL;
+    out_pipe = FD_TYPE_IS_PIPE(out.type) ? out.private_data : NULL;
+    if ((in_pipe && off_in) || (out_pipe && off_out)) return -ESPIPE;
+    nonblock = (flags & 2) ||
+               ((task_fd_status_flags(&in) | task_fd_status_flags(&out)) & VFS_O_NONBLOCK);
+    if (in_pipe && out_pipe) {
+        if (in_pipe == out_pipe) return -EINVAL;
+        result = syscall_pipe_transfer(in_pipe, out_pipe, len, nonblock, consume);
+        if (result == -EPIPE) deliver_signal_to_task(current_task, 13);
+        return result;
     }
-    if (off_out) {
-        off = (int64_t)(out_pos + total);
-        if (copy_to_user(off_out, &off, sizeof(off)) < 0) return -EFAULT;
+    if (!consume || (!in_pipe && !out_pipe)) return -EINVAL;
+    file = in_pipe ? &out : &in;
+    socket_output = in_pipe && out.type == FD_TYPE_SOCKET;
+    if (socket_output && off_out) return -ESPIPE;
+    if (!socket_output && (file->type != FD_TYPE_FILE || !file->node)) return -EINVAL;
+    if (in_pipe && task_fd_status_flags(&out) & VFS_O_APPEND) return -EINVAL;
+    offset = in_pipe ? off_out : off_in;
+    node = file->node;
+    if (node && VFS_GET_TYPE(node->flags) != VFS_FILE) return -EINVAL;
+    if (in_pipe && node && vfs_get_mount_flags_for_node(node) & VFS_MS_RDONLY)
+        return -EROFS;
+    if (node && vfs_check_perm(node, in_pipe ? VFS_PERM_WRITE : VFS_PERM_READ) < 0)
+        return -EACCES;
+    task_fd_io_begin(&io, offset || socket_output ? NULL : file, NULL);
+    pos = socket_output ? 0 : (int64_t)task_fd_position_get(file);
+    if (offset) {
+        if (copy_from_user(&pos, offset, sizeof(pos)) < 0 ||
+            !user_access_ok(offset, sizeof(pos), UACCESS_WRITE)) return -EFAULT;
+        user_access_end();
+    }
+    if (pos < 0) return -EINVAL;
+    count = len < sizeof(buffer) ? len : sizeof(buffer);
+    if ((uint64_t)pos > INT64_MAX - count) return -EOVERFLOW;
+    got = in_pipe ? syscall_pipe_peek_kernel(in_pipe, buffer, count, nonblock) :
+          (int64_t)vfs_read(node, (uint64_t)pos, count, buffer);
+    if (got <= 0) return (int)got;
+    if ((uint64_t)got > count) got = count;
+    if (out_pipe) {
+        put = syscall_pipe_write_kernel(out_pipe, buffer, (size_t)got, 0, nonblock);
+    } else if (socket_output) {
+        put = socket_write_entry(&out, buffer, (int)got, nonblock);
     } else {
-        task_fd_position_set(b, out_pos + total);
+        put = (int64_t)vfs_write(node, (uint64_t)pos, (uint64_t)got, buffer);
     }
-    return (int)total;
+    if (put > got) put = -EIO;
+    if (in_pipe) syscall_pipe_finish_read(in_pipe, put > 0 ? (size_t)put : 0);
+    if (put == -EPIPE) deliver_signal_to_task(current_task, 13);
+    if (put <= 0) return put < 0 ? (int)put : -EIO;
+    pos += put;
+    if (offset) {
+        if (copy_to_user(offset, &pos, sizeof(pos)) < 0) return -EFAULT;
+    } else if (!socket_output) {
+        task_fd_position_set(file, (uint64_t)pos);
+    }
+    return (int)put;
 }
 
 static int sys_splice(int fd_in, int64_t *off_in, int fd_out,
                       int64_t *off_out, size_t len, unsigned int flags) {
-    (void)flags;
-    return splice_copy(fd_in, off_in, fd_out, off_out, len, 1);
+    return splice_copy(fd_in, off_in, fd_out, off_out, len, flags, 1);
 }
 
 static int sys_tee(int fd_in, int fd_out, size_t len, unsigned int flags) {
-    (void)flags;
-    return splice_copy(fd_in, NULL, fd_out, NULL, len, 0);
+    return splice_copy(fd_in, NULL, fd_out, NULL, len, flags, 0);
 }
 
 static int sys_vring_path_rule(int minor, const char *range_ptr, int perms) {
@@ -2105,6 +2395,11 @@ void syscalls_misc_init(void) {
     syscall_table_set(SYSCALL_LKE_LOAD, (void *)(sys_lke_load));
     syscall_table_set(SYSCALL_LKE_UNLOAD, (void *)(sys_lke_unload));
     syscall_table_set(SYSCALL_LKE_LIST, (void *)(sys_lke_list));
+    syscall_table_set(SYSCALL_TIMER_CREATE_ABI, (void *)(sys_timer_create_abi));
+    syscall_table_set(SYSCALL_TIMER_SETTIME_ABI, (void *)(sys_timer_settime_abi));
+    syscall_table_set(SYSCALL_TIMER_GETTIME_ABI, (void *)(sys_timer_gettime_abi));
+    syscall_table_set(SYSCALL_TIMER_GETOVERRUN_ABI, (void *)(sys_timer_getoverrun));
+    syscall_table_set(SYSCALL_TIMER_DELETE_ABI, (void *)(sys_timer_delete));
     syscall_table_set(SYSCALL_TIMER_CREATE, (void *)(sys_timer_create));
     syscall_table_set(SYSCALL_TIMER_SETTIME, (void *)(sys_timer_settime));
     syscall_table_set(SYSCALL_TIMER_DELETE, (void *)(sys_timer_delete));

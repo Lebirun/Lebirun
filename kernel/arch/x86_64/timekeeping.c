@@ -11,6 +11,7 @@
 static spinlock_t timekeeping_lock;
 static int64_t realtime_offset_ns;
 static int realtime_initialized;
+static uint64_t realtime_generation;
 
 uint64_t timekeeping_monotonic_ns(void) {
     uint64_t tsc_ns;
@@ -84,6 +85,10 @@ int timekeeping_get_ns(int clock_id, uint64_t *value) {
     return -1;
 }
 
+uint64_t timekeeping_realtime_generation(void) {
+    return __atomic_load_n(&realtime_generation, __ATOMIC_ACQUIRE);
+}
+
 int timekeeping_set_realtime_ns(uint64_t value) {
     uint64_t monotonic;
     int64_t offset;
@@ -99,6 +104,7 @@ int timekeeping_set_realtime_ns(uint64_t value) {
     spin_lock(&timekeeping_lock);
     __atomic_store_n(&realtime_offset_ns, offset, __ATOMIC_RELAXED);
     __atomic_store_n(&realtime_initialized, 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&realtime_generation, 1, __ATOMIC_RELEASE);
     spin_unlock(&timekeeping_lock);
     descriptor_ready_notify();
     return 0;

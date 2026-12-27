@@ -18,4 +18,16 @@ uint16_t ipv4_transport_checksum(ipv4_addr_t src, ipv4_addr_t dest,
                                  uint64_t len);
 int ipv4_is_local(netif_t *netif, ipv4_addr_t ip);
 
+static inline int ipv4_is_broadcast(netif_t *netif, ipv4_addr_t ip) {
+    uint32_t mask;
+    uint32_t local;
+
+    if (ipv4_eq(ip, IPV4_BROADCAST)) return 1;
+    if (!netif || netif->loopback || ipv4_eq(netif->ipv4, IPV4_ZERO)) return 0;
+    mask = ipv4_to_u32(netif->netmask);
+    local = ipv4_to_u32(netif->ipv4);
+    return mask && mask != UINT32_MAX && mask != UINT32_MAX - 1 &&
+           ipv4_to_u32(ip) == ((local & mask) | ~mask);
+}
+
 #endif

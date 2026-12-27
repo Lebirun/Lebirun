@@ -261,6 +261,8 @@ int partition_scan_gpt(uint64_t port_index, partition_table_t *table) {
     uint64_t entry_sector;
     uint64_t entry_sector_offset;
     uint64_t entry_sectors;
+    uint64_t block_sectors;
+    uint64_t logical_blocks;
     uint8_t entry_buf[1024];
     uint64_t i;
     int count;
@@ -269,14 +271,18 @@ int partition_scan_gpt(uint64_t port_index, partition_table_t *table) {
     if (!dev)
         return -1;
 
-    if (blkdev_read(dev, GPT_HEADER_LBA, 1, entry_buf) != 0)
+    block_sectors = dev->block_size / BLKDEV_SECTOR_SIZE;
+    if (!block_sectors) return -1;
+    logical_blocks = dev->sectors / block_sectors;
+    if (blkdev_read(dev, GPT_HEADER_LBA * block_sectors, 1, entry_buf) != 0)
         return -1;
 
     hdr = (gpt_header_t *)entry_buf;
     if (hdr->signature != GPT_SIGNATURE || hdr->revision < GPT_REVISION_1_0)
         return -1;
 
-    entry_lba = (uint64_t)hdr->partition_entry_lba;
+    if (hdr->partition_entry_lba >= logical_blocks) return -1;
+    entry_lba = hdr->partition_entry_lba * block_sectors;
     num_entries = hdr->num_partition_entries;
     entry_size = hdr->partition_entry_size;
 
@@ -315,7 +321,7 @@ int partition_scan_gpt(uint64_t port_index, partition_table_t *table) {
             continue;
         if (gpe->starting_lba == 0 || gpe->ending_lba == 0)
             continue;
-        if (gpe->ending_lba < gpe->starting_lba || gpe->ending_lba >= dev->sectors)
+        if (gpe->ending_lba < gpe->starting_lba || gpe->ending_lba >= logical_blocks)
             continue;
         if (i >= INT32_MAX) {
             partition_table_free(table);
@@ -330,8 +336,9 @@ int partition_scan_gpt(uint64_t port_index, partition_table_t *table) {
         table->parts[count].valid = 1;
         table->parts[count].port_index = port_index;
         table->parts[count].part_number = (int)i + 1;
-        table->parts[count].start_lba = gpe->starting_lba;
-        table->parts[count].sector_count = gpe->ending_lba - gpe->starting_lba + 1;
+        table->parts[count].start_lba = gpe->starting_lba * block_sectors;
+        table->parts[count].sector_count =
+            (gpe->ending_lba - gpe->starting_lba + 1) * block_sectors;
         table->parts[count].mbr_type = 0;
         table->parts[count].is_gpt = 1;
         memcpy(table->parts[count].gpt_type_guid, gpe->type_guid, 16);

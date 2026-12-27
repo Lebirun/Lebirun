@@ -138,6 +138,8 @@ uint64_t pfa_get_total_ram_kb(void);
 int pfa_ref_share(uint64_t phys_addr, const char **failure);
 uint64_t pfa_file_page(uint64_t inode, uint64_t offset, uint64_t new_phys);
 struct vfs_node;
+int pfa_file_page_resident(struct vfs_node *node, uint64_t inode, uint64_t offset);
+int pfa_writeback_file_range(struct vfs_node *node, uint64_t start, uint64_t end);
 void pfa_copy_mapped_file(struct vfs_node *node, uint64_t offset,
                           uint64_t size, uint8_t *buffer, int write);
 int pfa_has_mapped_files(void);
@@ -270,6 +272,8 @@ void vmm_copy_to_pml4(uint64_t pml4_phys, uint64_t dest_virt, const void *src, u
 void vmm_read_from_pml4(uint64_t pml4_phys, uint64_t src_virt, void *dest, uint64_t size);
 int vmm_access_user_in_pml4(uint64_t pml4_phys, uint64_t addr, void *buf,
                             uint64_t size, int write);
+int vmm_cmpxchg_user_int(uint64_t pml4_phys, uint64_t address,
+                         int *expected, int replacement);
 int vmm_copy_user_page(uint64_t pml4_phys, uint64_t addr, void *buf,
                        uint64_t size, int write);
 int vmm_clear_user_page(uint64_t pml4_phys, uint64_t addr, uint64_t size);

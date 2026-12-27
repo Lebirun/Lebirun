@@ -217,6 +217,7 @@ static task_fd_t *fd_table_dup(task_t *parent, int *cap_out) {
         if (!fds[i].in_use) continue;
         if (fds[i].type == FD_TYPE_FILE && fds[i].node)
             vfs_open((vfs_node_t *)fds[i].node, 0);
+        if (fds[i].type == FD_TYPE_PATH) vfs_pin(fds[i].node);
         if (FD_TYPE_IS_PTY(fds[i].type))
             pty_retain_endpoint((int)(uintptr_t)fds[i].private_data);
         if (FD_TYPE_IS_PIPE(fds[i].type) && fds[i].private_data)
@@ -352,7 +353,7 @@ void task_fd_install_file(task_t *task, int fd, void *node, uint64_t flags,
 
     spin_lock(&task_fd_array_lock);
     entry = &task->fds[fd];
-    entry->type = FD_TYPE_FILE;
+    entry->type = flags & VFS_O_PATH ? FD_TYPE_PATH : FD_TYPE_FILE;
     entry->node = node;
     entry->flags = flags;
     entry->offset = offset;
@@ -900,6 +901,8 @@ void task_fd_close_all(task_t *task) {
                 pty_close_master(endpoint);
             else
                 pty_close_slave(endpoint);
+        } else if (tfd->type == FD_TYPE_PATH) {
+            vfs_unpin(tfd->node);
         } else if (tfd->type == FD_TYPE_FILE && tfd->node) {
             if (last) file_flock_release(tfd->identity, tfd->node);
             vfs_close((vfs_node_t *)tfd->node);
@@ -925,7 +928,6 @@ void task_fd_close_cloexec(task_t *task) {
     if (!task) return;
     locked = task_fd_lock_foreign(task);
     socket_close_cloexec(task);
-    event_descriptors_close_cloexec(task->pid);
     if (!task->fds) {
         task_fd_unlock(locked);
         return;
@@ -946,8 +948,11 @@ void task_fd_close_cloexec(task_t *task) {
                 pty_close_master(endpoint);
             else
                 pty_close_slave(endpoint);
+        } else if (tfd->type == FD_TYPE_PATH) {
+            vfs_unpin(tfd->node);
         } else if (tfd->type == FD_TYPE_FILE && tfd->node) {
-            file_locks_release_process_node(task->pid, tfd->node);
+            file_locks_release_process_node(task->thread ? task->ppid : task->pid,
+                                            tfd->node);
             if (last) file_flock_release(tfd->identity, tfd->node);
             vfs_close((vfs_node_t *)tfd->node);
         }

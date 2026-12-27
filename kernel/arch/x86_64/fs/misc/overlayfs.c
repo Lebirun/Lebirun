@@ -299,6 +299,7 @@ static int overlay_vfs_truncate(vfs_node_t *node, uint64_t length);
 static int overlay_vfs_seek_sparse(vfs_node_t *node, uint64_t *offset, int whence);
 static int overlay_vfs_chmod(vfs_node_t *node, uint64_t mode);
 static int overlay_vfs_chown(vfs_node_t *node, uint64_t uid, uint64_t gid);
+static int overlay_vfs_set_times(vfs_node_t *node, const vfs_time_t times[3]);
 
 static uint64_t overlay_vfs_writeback(vfs_node_t *node, uint64_t offset,
                                       uint64_t size, uint8_t *buffer);
@@ -308,6 +309,7 @@ static const vfs_node_ops_t overlay_file_ops = {
     .seek_sparse = overlay_vfs_seek_sparse,
     .chmod = overlay_vfs_chmod,
     .chown = overlay_vfs_chown,
+    .set_times = overlay_vfs_set_times,
     .writeback = overlay_vfs_writeback,
 };
 
@@ -319,7 +321,8 @@ static const vfs_node_ops_t overlay_dir_ops = {
     .truncate = overlay_vfs_truncate,
     .rename = overlay_vfs_rename,
     .chmod = overlay_vfs_chmod,
-    .chown = overlay_vfs_chown
+    .chown = overlay_vfs_chown,
+    .set_times = overlay_vfs_set_times
 };
 static void overlay_ensure_upper_dirs(const char *path);
 
@@ -470,7 +473,12 @@ static vfs_node_t *overlay_wrap_node(vfs_node_t *lower, vfs_node_t *upper, const
     onode->vfs.gid = effective->gid;
     onode->vfs.length = effective->length;
     onode->vfs.inode = effective->inode;
+    onode->vfs.atime = effective->atime;
     onode->vfs.mtime = effective->mtime;
+    onode->vfs.ctime = effective->ctime;
+    onode->vfs.atime_nsec = effective->atime_nsec;
+    onode->vfs.mtime_nsec = effective->mtime_nsec;
+    onode->vfs.ctime_nsec = effective->ctime_nsec;
     onode->vfs.private_data = onode;
     
     onode->vfs.read = overlay_vfs_read;
@@ -737,6 +745,43 @@ static int overlay_vfs_chown(vfs_node_t *node, uint64_t uid, uint64_t gid) {
     if ((int)uid != -1) { target->uid = uid; node->uid = uid; }
     if ((int)gid != -1) { target->gid = gid; node->gid = gid; }
     return 0;
+}
+
+static int overlay_vfs_set_times(vfs_node_t *node, const vfs_time_t times[3]) {
+    overlay_node_t *onode;
+    vfs_node_t *target;
+    vfs_time_t previous[3];
+    char *path;
+    int result;
+
+    onode = node->private_data;
+    if (!onode) return -EINVAL;
+    if (!onode->upper_node && onode->lower_node) {
+        target = onode->lower_node;
+        previous[0] = (vfs_time_t){target->atime, target->atime_nsec};
+        previous[1] = (vfs_time_t){target->mtime, target->mtime_nsec};
+        previous[2] = times[2];
+        if (times[0].nsec != VFS_TIME_OMIT) previous[0] = times[0];
+        if (times[1].nsec != VFS_TIME_OMIT) previous[1] = times[1];
+        path = vfs_get_path_alloc(node);
+        if (!path) return -ENOMEM;
+        result = overlay_copy_up(onode, path);
+        kfree(path);
+        if (result) return result;
+        times = previous;
+    }
+    target = onode->upper_node;
+    if (!target) return -ENOENT;
+    result = vfs_set_times(target, times);
+    if (!result) {
+        node->atime = target->atime;
+        node->mtime = target->mtime;
+        node->ctime = target->ctime;
+        node->atime_nsec = target->atime_nsec;
+        node->mtime_nsec = target->mtime_nsec;
+        node->ctime_nsec = target->ctime_nsec;
+    }
+    return result;
 }
 
 static dirent_t *overlay_vfs_readdir(vfs_node_t *node, uint64_t index) {

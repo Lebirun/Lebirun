@@ -23,6 +23,11 @@ uint64_t pit_get_ticks(void)
     return ticks;
 }
 
+uint64_t pit_get_frequency(void)
+{
+    return 1000;
+}
+
 int udp_send_from(netif_t *netif, ipv4_addr_t source, ipv4_addr_t dest,
                   uint16_t src_port, uint16_t dst_port, uint8_t *data,
                   uint64_t length, uint8_t ttl)

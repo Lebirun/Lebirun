@@ -1003,6 +1003,17 @@ int tcp_listen(uint16_t port, int backlog) {
     return 0;
 }
 
+int tcp_update_listen(uint16_t port, int backlog) {
+    tcp_listener_t *listener;
+    uint64_t flags;
+
+    flags = tcp_lock_irqsave();
+    listener = tcp_find_listener(port);
+    if (listener) __atomic_store_n(&listener->backlog, backlog, __ATOMIC_RELAXED);
+    tcp_lock_irqrestore(flags);
+    return listener ? 0 : -1;
+}
+
 void tcp_unlisten(uint16_t port) {
     tcp_listener_t *l;
     tcp_socket_t *sock;
@@ -1083,7 +1094,7 @@ static void tcp_listener_complete(uint16_t port, tcp_socket_t *sock) {
         tcp_socket_close(sock);
         return;
     }
-    if (l->pending_count > l->backlog) {
+    if (l->pending_count > __atomic_load_n(&l->backlog, __ATOMIC_RELAXED)) {
         tcp_socket_close(sock);
         return;
     }
@@ -1209,7 +1220,8 @@ void tcp_receive(netif_t *netif, ipv4_addr_t src, ipv4_addr_t dest, uint8_t *dat
         if ((flags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) != TCP_FLAG_SYN)
             return;
         listener = tcp_find_listener(dest_port);
-        if (!listener || listener->pending_count >= listener->backlog)
+        if (!listener || listener->pending_count >=
+            __atomic_load_n(&listener->backlog, __ATOMIC_RELAXED))
             return;
         server = tcp_socket_create();
         if (!server) return;

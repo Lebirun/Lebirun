@@ -1,6 +1,8 @@
 #include "syscall_defs.h"
 #include <lebirun/ramfs.h>
 #include <lebirun/devfs.h>
+#include <lebirun/squashfs.h>
+#include <lebirun/overlayfs.h>
 #include <lebirun/smp.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -20,10 +22,15 @@ extern void shm_prune_task(task_t *task);
 #define MADV_WILLNEED 3
 #define MADV_DONTNEED 4
 #define MADV_FREE 8
+#define MADV_REMOVE 9
 #define MADV_DONTFORK 10
 #define MADV_DOFORK 11
 #define MADV_WIPEONFORK 18
 #define MADV_KEEPONFORK 19
+#define MAP_TYPE 0x0f
+#define MAP_SHARED_VALIDATE 0x03
+#define MAP_POPULATE 0x8000
+#define MAP_NONBLOCK 0x10000
 #define MAP_FIXED_NOREPLACE 0x100000
 
 static int sys_msync(void *addr, size_t length, int flags);
@@ -289,6 +296,7 @@ static int64_t sys_mmap2(void *addr, size_t length, int prot, int flags, int fd,
     uint64_t fb_num_pages;
     uint64_t fb_offset;
     uint64_t pi;
+    uint64_t page;
     task_fd_t *tfd;
     uint64_t pte_flags;
     uint32_t vma_map_flags;
@@ -302,7 +310,14 @@ static int64_t sys_mmap2(void *addr, size_t length, int prot, int flags, int fd,
     if ((prot & (PROT_WRITE | PROT_EXEC)) ==
         (PROT_WRITE | PROT_EXEC)) return -EACCES;
     pte_flags = mmap_pte_flags(prot);
-    if ((flags & 0x3) != 0x1 && (flags & 0x3) != 0x2) return -EINVAL;
+    if ((flags & MAP_TYPE) == MAP_SHARED_VALIDATE) {
+        if (flags & ~(MAP_SHARED_VALIDATE | 0x10 | 0x20 | 0x4000 |
+                      MAP_POPULATE | MAP_NONBLOCK | MAP_FIXED_NOREPLACE))
+            return -EOPNOTSUPP;
+        flags = (flags & ~MAP_TYPE) | 0x1;
+    } else if ((flags & MAP_TYPE) != 0x1 && (flags & MAP_TYPE) != 0x2) {
+        return -EINVAL;
+    }
     if (!(flags & 0x20) && fd < 0) return -EBADF;
     if (!(flags & 0x20) && pgoffset < 0) return -EINVAL;
     vma_map_flags = (flags & 0x1) ? TASK_VMA_SHARED : TASK_VMA_PRIVATE;
@@ -329,8 +344,8 @@ static int64_t sys_mmap2(void *addr, size_t length, int prot, int flags, int fd,
         if ((flags & 0x1) && (prot & PROT_WRITE) &&
             ((tfd->flags & 0x3) == VFS_O_RDONLY)) return -EACCES;
         if ((prot & PROT_WRITE) && (flags & 0x1) && tfd->node &&
-            ramfs_node_has_seal((vfs_node_t *)tfd->node, 0x0010u))
-            return -EACCES;
+            ramfs_node_has_seal((vfs_node_t *)tfd->node, 0x0018u))
+            return -EPERM;
     }
 
     size = align_up_u64(length, PAGE_SIZE);
@@ -434,6 +449,14 @@ static int64_t sys_mmap2(void *addr, size_t length, int prot, int flags, int fd,
                          vma_map_flags) != 0) {
         task_release_user_range(current_task, base, base + size);
         return -ENOMEM;
+    }
+
+    if ((flags & (MAP_POPULATE | MAP_NONBLOCK)) == MAP_POPULATE &&
+        prot != PROT_NONE && (vma_node || !(flags & 0x1))) {
+        for (page = base; page < base + size; page += PAGE_SIZE) {
+            if (vma_node) task_handle_file_page_fault(current_task, page);
+            else task_handle_anon_page_fault(current_task, page, prot & PROT_WRITE);
+        }
     }
 
     return (int64_t)base;
@@ -762,6 +785,7 @@ static int sys_madvise(void *addr, size_t length, int advice) {
     task_ext_t *e;
     uint32_t set;
     uint32_t clear;
+    int result;
     int i;
 
     base = (uint64_t)(uintptr_t)addr;
@@ -779,6 +803,28 @@ static int sys_madvise(void *addr, size_t length, int advice) {
     if (size == 0 || size < length || base + size < base ||
         base + size > KERNEL_VMA) return -ENOMEM;
     end = base + size;
+    if (advice == MADV_REMOVE) {
+        if (!user_range_covered_by_vmas(base, size)) return -ENOMEM;
+        for (i = 0; i < current_task->vm->file_map_count; i++) {
+            map = &current_task->vm->file_maps[i];
+            if (end <= map->vaddr || base >= map->vaddr + map->memsz) continue;
+            if (!(map->map_flags & TASK_VMA_SHARED) ||
+                !(map->flags & VMM_PTE_WRITE)) return -EACCES;
+            if (!map->node) return -EOPNOTSUPP;
+            if (vfs_get_mount_flags_for_node(map->node) & VFS_MS_RDONLY) return -EROFS;
+            if (ramfs_node_has_seal(map->node, 0x0018u)) return -EPERM;
+        }
+        for (i = 0; i < current_task->vm->file_map_count; i++) {
+            map = &current_task->vm->file_maps[i];
+            start = base > map->vaddr ? base : map->vaddr;
+            stop = end < map->vaddr + map->memsz ? end : map->vaddr + map->memsz;
+            if (start >= stop) continue;
+            result = ramfs_zero_range(map->node, map->offset + start - map->vaddr,
+                                      stop - start);
+            if (result < 0) return ramfs_err_to_errno(result);
+        }
+        return 0;
+    }
     if (advice == MADV_DONTFORK || advice == MADV_DOFORK ||
         advice == MADV_WIPEONFORK || advice == MADV_KEEPONFORK) {
         if (!user_range_covered_by_vmas(base, size)) return -ENOMEM;
@@ -928,6 +974,33 @@ static int sys_msync(void *addr, size_t length, int flags) {
     return result;
 }
 
+static int user_page_resident(uint64_t page) {
+    task_file_map_t *map;
+    vfs_node_t *node;
+    vfs_node_t *backing;
+    uint64_t offset;
+    uint64_t inode;
+    int i;
+
+    if (vmm_get_flags_in_pml4(current_task->pml4_phys, page) & VMM_PTE_PRESENT)
+        return 1;
+    for (i = 0; i < current_task->vm->file_map_count; i++) {
+        map = &current_task->vm->file_maps[i];
+        if (!map->node || page < map->vaddr || page - map->vaddr >= map->filesz)
+            continue;
+        node = map->node;
+        if (VFS_GET_TYPE(node->flags) != VFS_FILE) continue;
+        offset = map->offset + page - map->vaddr;
+        if (offset >= node->length) continue;
+        if (pfa_file_page_resident(node, 0, offset)) return 1;
+        backing = overlay_get_backing_node(node);
+        if (!backing) backing = node;
+        if (squashfs_file_identity(backing, &inode) &&
+            pfa_file_page_resident(NULL, inode, offset)) return 1;
+    }
+    return 0;
+}
+
 static int sys_mincore(void *addr, size_t length, unsigned char *vec) {
     uint64_t base;
     size_t pages;
@@ -952,8 +1025,7 @@ static int sys_mincore(void *addr, size_t length, unsigned char *vec) {
         chunk = pages - done;
         if (chunk > sizeof(values)) chunk = sizeof(values);
         for (i = 0; i < chunk; i++) {
-            values[i] = (vmm_get_flags_in_pml4(current_task->pml4_phys,
-                         base + (done + i) * PAGE_SIZE) & VMM_PTE_PRESENT) ? 1 : 0;
+            values[i] = user_page_resident(base + (done + i) * PAGE_SIZE);
         }
         if (copy_to_user(vec + done, values, chunk) < 0) return -EFAULT;
         done += chunk;

@@ -2072,7 +2072,7 @@ static int test_memfd_seals_and_mapping_lifetime(void)
     CHECK(CALL6(COPY_FILE_RANGE, source, 0, fd, 0, 1, 0) == -1);
     CHECK(CALL3(LSEEK, source, 0, 1) == 0 && CALL3(LSEEK, fd, 0, 1) == 0);
     CHECK(CALL1(VFS_CLOSE, source) == 0);
-    CHECK(CALL6(MMAP2, 0, PAGE_BYTES, PROT_RW, MAP_SHARED, fd, 0) == -13);
+    CHECK(CALL6(MMAP2, 0, PAGE_BYTES, PROT_RW, MAP_SHARED, fd, 0) == -1);
     address = CALL6(MMAP2, 0, PAGE_BYTES, PROT_RW, MAP_PRIVATE, fd, 0);
     CHECK(address > 0);
     region = (volatile unsigned char *)address;

@@ -24,9 +24,10 @@ static void task_fork_child_cleanup(task_t *child,
 }
 
 static pid_t __attribute__((optimize("Oz"))) task_fork_locked(
-                registers_t *parent_regs, int share_address_space,
+                registers_t *parent_regs, int options,
                 uint64_t child_stack, uint64_t tls_base,
-                int *parent_tid, int *child_tid) {
+                int *parent_tid, int *child_tid, int exit_signal,
+                task_t **vfork_child) {
     uint64_t child_user_pages_count;
     uint64_t child_pd;
     uint8_t* kernel_stack_base;
@@ -38,17 +39,20 @@ static pid_t __attribute__((optimize("Oz"))) task_fork_locked(
     uint8_t parent_stage;
     task_t* child;
     task_t* parent;
+    task_t *leader;
+    task_usage_t *usage;
     registers_t *child_frame;
     registers_t parent_frame;
     int owns_child_pd;
     int clone_error;
     int share_files;
     int thread;
+    int share_address_space;
     pid_t child_pid;
 
-    share_files = share_address_space & 4;
-    thread = (share_address_space & 8) != 0;
-    share_address_space &= 3;
+    share_files = options & TASK_FORK_SHARE_FILES;
+    thread = (options & TASK_FORK_THREAD) != 0;
+    share_address_space = options & 3;
     parent = current_task;
     if (!parent || !parent->is_user || !parent_regs) {
         printf("task_fork: can only fork user tasks\n");
@@ -141,6 +145,8 @@ static pid_t __attribute__((optimize("Oz"))) task_fork_locked(
     }
 
     child->ppid = parent->thread ? parent->ppid : parent->pid;
+    child->creator_tid = parent->pid;
+    child->clone_exit_signal = exit_signal ? (uint8_t)exit_signal : UINT8_MAX;
     child->pgid = parent->pgid ? parent->pgid : parent->pid;
     child->sid = parent->sid ? parent->sid : parent->pid;
     child->creation_mask = parent->creation_mask;
@@ -218,8 +224,9 @@ static pid_t __attribute__((optimize("Oz"))) task_fork_locked(
     }
     child->console_id = parent->console_id;
     child->running_cpu = -1;
-    child->tls_base = parent->tls_base;
+    child->tls_base = tls_base;
     child->tls_limit = parent->tls_limit;
+    if (options & TASK_FORK_CHILD_CLEARTID) child->clear_child_tid = child_tid;
     child->waiting_for_any_child = 0;
     memcpy(child->name, parent->name, sizeof(child->name));
     if (!share_files && task_fd_copy(child, parent) != 0) {
@@ -261,9 +268,7 @@ static pid_t __attribute__((optimize("Oz"))) task_fork_locked(
         child->shares_address_space = true;
         child->thread = thread;
         child->sighand_private = share_address_space == 2;
-        child->tls_base = tls_base;
-        child->clear_child_tid = child_tid;
-        child_frame->rsp = child_stack;
+        if (child_stack) child_frame->rsp = child_stack;
         child_frame->entry_cr3 = parent->pml4_phys;
         child_frame->return_cr3 = parent->pml4_phys;
         child_frame->saved_entry_cr3 = parent->pml4_phys;
@@ -303,15 +308,57 @@ static pid_t __attribute__((optimize("Oz"))) task_fork_locked(
                                 owns_child_pd, child_pd, kernel_stack_base);
         return -KERR_ENOMEM;
     }
-    if (parent_tid && copy_to_user(parent_tid, &child->pid, sizeof(child->pid)) < 0) {
+    usage = NULL;
+    if (thread) {
+        leader = parent->thread ? task_find(parent->ppid) : parent;
+        if (leader && !__atomic_load_n(&leader->exited_threads_usage, __ATOMIC_ACQUIRE)) {
+            usage = kmalloc(sizeof(*usage));
+            if (!usage) {
+                task_fork_child_cleanup(child, owns_child_pd, child_pd, kernel_stack_base);
+                return -KERR_ENOMEM;
+            }
+            memset(usage, 0, sizeof(*usage));
+        }
+    }
+    if (((options & TASK_FORK_CHILD_SETTID) &&
+         copy_to_task_user_locked(child, child_tid, &child_pid, sizeof(child_pid)) < 0) ||
+        (parent_tid && copy_to_task_user_locked(parent, parent_tid, &child_pid,
+                                                sizeof(child_pid)) < 0)) {
         task_fork_child_cleanup(child, owns_child_pd, child_pd, kernel_stack_base);
+        kfree(usage);
         return -KERR_EFAULT;
     }
-    if (share_files) {
-        spin_lock(&task_fd_array_lock);
-        task_fd_share(child, parent);
-    }
+    if (share_files) spin_lock(&task_fd_array_lock);
     lock_scheduler();
+    if (__atomic_load_n(&parent->exit_code, __ATOMIC_ACQUIRE) & TASK_EXIT_PENDING) {
+        unlock_scheduler();
+        if (share_files) spin_unlock(&task_fd_array_lock);
+        task_fork_child_cleanup(child, owns_child_pd, child_pd, kernel_stack_base);
+        kfree(usage);
+        return -KERR_EINTR;
+    }
+    if (thread) {
+        leader = parent->thread ? task_find(parent->ppid) : parent;
+        if (!leader) {
+            unlock_scheduler();
+            if (share_files) spin_unlock(&task_fd_array_lock);
+            task_fork_child_cleanup(child, owns_child_pd, child_pd, kernel_stack_base);
+            kfree(usage);
+            return -KERR_EINTR;
+        }
+        if (!leader->exited_threads_usage) {
+            __atomic_store_n(&leader->exited_threads_usage, usage, __ATOMIC_RELEASE);
+            usage = NULL;
+        }
+        __atomic_add_fetch(&leader->live_threads, 1, __ATOMIC_RELEASE);
+    }
+    if (share_files) task_fd_share(child, parent);
+    if (options & TASK_FORK_VFORK) {
+        child->vfork_pending = 1;
+        child->join_refs++;
+        parent->join_target = child;
+        *vfork_child = child;
+    }
     child->all_next = all_tasks_head;
     if (all_tasks_head) all_tasks_head->all_prev = child;
     all_tasks_head = child;
@@ -319,22 +366,40 @@ static pid_t __attribute__((optimize("Oz"))) task_fork_locked(
     add_task_to_runqueue(child);
     unlock_scheduler();
     if (share_files) spin_unlock(&task_fd_array_lock);
+    kfree(usage);
 
     return child_pid;
 }
 
-pid_t task_fork(registers_t *parent_regs, int share_address_space,
+pid_t task_fork(registers_t *parent_regs, int options,
                 uint64_t child_stack, uint64_t tls_base,
-                int *parent_tid, int *child_tid) {
+                int *parent_tid, int *child_tid, int exit_signal) {
     task_vm_t *vm;
+    task_t *child;
     pid_t result;
 
     if (!current_task) return -1;
+    child = NULL;
     vm = current_task->vm;
     mutex_lock(&vm->lock);
-    result = task_fork_locked(parent_regs, share_address_space, child_stack,
-                              tls_base, parent_tid, child_tid);
+    result = task_fork_locked(parent_regs, options, child_stack, tls_base,
+                              parent_tid, child_tid, exit_signal, &child);
     mutex_unlock(&vm->lock);
+    if (child) {
+        lock_scheduler();
+        while (child->vfork_pending &&
+               !(__atomic_load_n(&current_task->exit_code, __ATOMIC_ACQUIRE) &
+                 TASK_EXIT_PENDING)) {
+            waitq_add(&child->join_waiters, current_task);
+            unlock_scheduler();
+            schedule();
+            lock_scheduler();
+        }
+        waitq_remove(&child->join_waiters, current_task);
+        current_task->join_target = NULL;
+        child->join_refs--;
+        unlock_scheduler();
+    }
     return result;
 }
 

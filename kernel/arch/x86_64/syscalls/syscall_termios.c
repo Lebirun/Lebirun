@@ -660,6 +660,8 @@ static int sys_ioctl(int fd, const char *request_ptr, uint64_t arg) {
     request = (uint32_t)(uintptr_t)request_ptr;
 
     if (!current_task) return -ESRCH;
+    tfd = task_fd_get(current_task, fd);
+    if (tfd && tfd->type == FD_TYPE_PATH) return -EBADF;
     if (is_socket_fd(fd)) return socket_ioctl(fd, request, arg);
     if (request == FIONREAD && inotify_is_fd(fd)) {
         tmp_int = inotify_pending_bytes(fd);

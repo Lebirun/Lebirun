@@ -1,14 +1,17 @@
 #include <lebirun/drivers/net/netif.h>
+#include <lebirun/drivers/net/ipv6.h>
 #include <lebirun/mem_map.h>
 #include <lebirun/tty.h>
 #include <string.h>
 
 static netif_t *netif_list = NULL;
 static netif_t *netif_default = NULL;
+static uint32_t netif_next_index = 1;
 
 void KERNEL_INIT netif_init(void) {
     netif_list = NULL;
     netif_default = NULL;
+    netif_next_index = 1;
 }
 
 void netif_loopback_init(void) {
@@ -20,6 +23,8 @@ void netif_loopback_init(void) {
     memcpy(lo->name, "lo", 3);
     lo->ipv4 = IPV4_ADDR(127, 0, 0, 1);
     lo->netmask = IPV4_ADDR(255, 0, 0, 0);
+    lo->ipv6.octets[15] = 1;
+    lo->ipv6_prefix = 128;
     lo->mtu = 65536;
     lo->link_up = 1;
     lo->loopback = 1;
@@ -39,6 +44,7 @@ netif_t *netif_alloc(void) {
 void netif_register(netif_t *netif) {
     if (!netif) return;
 
+    netif->index = netif_next_index++;
     netif->next = netif_list;
     netif_list = netif;
 }
@@ -57,8 +63,42 @@ netif_t *netif_find(const char *name) {
     while (netif) {
         i = 0;
         while (i < 16 && name[i] && netif->name[i] == name[i]) i++;
-        if (i == 16 || name[i] == '\0') return netif;
+        if (i == 16 || (name[i] == '\0' && netif->name[i] == '\0'))
+            return netif;
         netif = netif->next;
+    }
+    return NULL;
+}
+
+netif_t *netif_find_index(uint32_t index) {
+    netif_t *netif;
+
+    for (netif = netif_list; netif; netif = netif->next) {
+        if (netif->index == index) return netif;
+    }
+    return NULL;
+}
+
+netif_t *netif_find_ipv4(ipv4_addr_t address) {
+    netif_t *netif;
+
+    for (netif = netif_list; netif; netif = netif->next) {
+        if (ipv4_eq(netif->ipv4, address) || (netif->loopback && address.octets[0] == 127))
+            return netif;
+    }
+    return NULL;
+}
+
+netif_t *netif_find_ipv6(ipv6_addr_t address, uint32_t scope) {
+    netif_t *netif;
+    ipv6_addr_t local;
+
+    for (netif = netif_list; netif; netif = netif->next) {
+        if (scope && netif->index != scope) continue;
+        if (ipv6_eq(netif->ipv6, address)) return netif;
+        if (netif->loopback) continue;
+        ipv6_create_link_local(netif->mac, &local);
+        if (ipv6_eq(local, address)) return netif;
     }
     return NULL;
 }
@@ -87,7 +127,7 @@ void netif_set_ipv6(netif_t *netif, ipv6_addr_t ip, uint8_t prefix, ipv6_addr_t 
 
     netif->ipv6 = ip;
     netif->ipv6_prefix = prefix;
-    netif->ipv6_gateway = gateway;
+    ipv6_update_gateway(netif, gateway, 0, 0);
 }
 
 int netif_send(netif_t *netif, uint8_t *data, uint64_t len) {

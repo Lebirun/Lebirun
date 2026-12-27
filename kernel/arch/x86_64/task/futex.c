@@ -101,8 +101,17 @@ static int futex_read_locked(const int *uaddr, int *value) {
     }
 }
 
-int task_futex_wait(uint64_t key, const int *uaddr, int expected,
-                    uint64_t timeout_ticks, uint32_t bitset) {
+static uint64_t futex_monotonic_deadline(uint64_t deadline, uint64_t realtime) {
+    uint64_t monotonic;
+
+    monotonic = timekeeping_monotonic_ns();
+    if (deadline <= realtime) return monotonic;
+    deadline -= realtime;
+    return deadline > UINT64_MAX - monotonic ? UINT64_MAX : monotonic + deadline;
+}
+
+static int task_futex_wait_until(uint64_t key, const int *uaddr, int expected,
+                                 uint64_t timeout, uint32_t bitset, int clock) {
     int value;
     int timed_out;
     int woken;
@@ -115,7 +124,15 @@ int task_futex_wait(uint64_t key, const int *uaddr, int expected,
         unlock_scheduler();
         return -KERR_EAGAIN;
     }
-    if (timeout_ticks == 0) {
+    wake_deadline_ns = UINT64_MAX;
+    if (clock == 2) {
+        wake_deadline_ns = futex_monotonic_deadline(timeout, timekeeping_realtime_ns());
+    } else if (clock == 1) {
+        wake_deadline_ns = timeout;
+    } else if (timeout != UINT64_MAX) {
+        wake_deadline_ns = sleepq_deadline_after_ticks(timeout);
+    }
+    if (wake_deadline_ns <= timekeeping_monotonic_ns()) {
         unlock_scheduler();
         return -KERR_ETIMEDOUT;
     }
@@ -134,8 +151,8 @@ int task_futex_wait(uint64_t key, const int *uaddr, int expected,
         unlock_scheduler();
         return -KERR_EINTR;
     }
-    if (timeout_ticks != UINT64_MAX) {
-        wake_deadline_ns = sleepq_deadline_after_ticks(timeout_ticks);
+    if (wake_deadline_ns != UINT64_MAX || clock) {
+        current_task->futex_realtime_deadline = clock == 2 ? timeout : 0;
         current_task->wake_deadline_ns = wake_deadline_ns;
         sleepq_insert(current_task);
     }
@@ -143,6 +160,7 @@ int task_futex_wait(uint64_t key, const int *uaddr, int expected,
     schedule();
 
     lock_scheduler();
+    current_task->futex_realtime_deadline = 0;
     timed_out = current_task->in_wait_queue == TASK_WAIT_QUEUE_FUTEX;
     woken = !timed_out && current_task->futex_bitset == 0;
     task_remove_wait_locked(current_task);
@@ -153,6 +171,41 @@ int task_futex_wait(uint64_t key, const int *uaddr, int expected,
     if (task_has_pending_signals()) return -KERR_EINTR;
     if (timed_out) return -KERR_ETIMEDOUT;
     return 0;
+}
+
+int task_futex_wait(uint64_t key, const int *uaddr, int expected,
+                    uint64_t timeout_ticks, uint32_t bitset) {
+    return task_futex_wait_until(key, uaddr, expected, timeout_ticks, bitset, 0);
+}
+
+int task_futex_wait_absolute(uint64_t key, const int *uaddr, int expected,
+                             uint64_t deadline, uint32_t bitset, int realtime) {
+    return task_futex_wait_until(key, uaddr, expected, deadline, bitset,
+                                 realtime ? 2 : 1);
+}
+
+void task_futex_realtime_changed(void) {
+    task_t *task;
+    uint64_t realtime;
+    int i;
+
+    lock_scheduler();
+    realtime = timekeeping_realtime_ns();
+    for (i = 0; i < (int)(sizeof(futex_buckets) / sizeof(*futex_buckets)); i++) {
+        for (task = futex_buckets[i]; task; task = task->wait_next) {
+            if (!task->futex_realtime_deadline || !task->in_sleep_queue ||
+                task->state != TASK_BLOCKED) continue;
+            sleepq_remove(task);
+            if (task->futex_realtime_deadline <= realtime) {
+                task_mark_ready_locked(task);
+                continue;
+            }
+            task->wake_deadline_ns = futex_monotonic_deadline(task->futex_realtime_deadline,
+                                                             realtime);
+            sleepq_insert(task);
+        }
+    }
+    unlock_scheduler();
 }
 
 static int futex_wake(task_vm_t *vm, uint64_t key, int count,

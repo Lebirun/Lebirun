@@ -133,17 +133,17 @@ int dns_set_servers(const ipv4_addr_t *servers, int count) {
     uint64_t f;
     int i;
 
-    if (!servers || count <= 0) return -1;
+    if (count < 0 || (count && !servers)) return -1;
     if ((uint64_t)count > SIZE_MAX / sizeof(*list)) return -1;
-    list = (ipv4_addr_t *)kmalloc((uint64_t)count * sizeof(*list));
-    if (!list) return -1;
+    list = count ? (ipv4_addr_t *)kmalloc((uint64_t)count * sizeof(*list)) : NULL;
+    if (count && !list) return -1;
     for (i = 0; i < count; i++) list[i] = servers[i];
     f = dns_servers_lock_irqsave();
     old = g_dns_servers;
     old_dynamic = g_dns_servers_dynamic;
     g_dns_servers = list;
     g_dns_server_count = count;
-    g_dns_servers_dynamic = 1;
+    g_dns_servers_dynamic = list != NULL;
     dns_servers_unlock_irqrestore(f);
     if (old_dynamic && old) kfree(old);
     return 0;

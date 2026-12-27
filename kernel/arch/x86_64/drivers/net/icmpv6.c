@@ -1,4 +1,6 @@
 #include <lebirun/drivers/net/icmpv6.h>
+#include <lebirun/drivers/net/net.h>
+#include <lebirun/pit.h>
 #include <lebirun/drivers/net/ipv6.h>
 #include <lebirun/drivers/net/dns.h>
 #include <lebirun/mem_map.h>
@@ -43,7 +45,7 @@ static void icmpv6_parse_options(netif_t *netif, ipv6_addr_t *src, uint8_t *data
 
         if ((opt_type == 1 || opt_type == 2) && opt_len >= 8) {
             memcpy(&mac, data + offset + 2, 6);
-            if (src) ipv6_neighbor_update(*src, mac);
+            if (src) ipv6_neighbor_update(netif, *src, mac);
         }
 
         if (opt_type == 3 && opt_len >= 32 && netif) {
@@ -96,7 +98,7 @@ void icmpv6_receive(netif_t *netif, ipv6_addr_t *src, uint8_t *data, uint64_t le
     if (!netif || !src || !data || len < sizeof(icmpv6_header_t)) return;
 
     if (src_mac) {
-        ipv6_neighbor_update(*src, *src_mac);
+        ipv6_neighbor_update(netif, *src, *src_mac);
     }
 
     icmp = (icmpv6_header_t *)data;
@@ -147,11 +149,10 @@ void icmpv6_receive(netif_t *netif, ipv6_addr_t *src, uint8_t *data, uint64_t le
             break;
 
         case ICMPV6_ROUTER_ADVERTISEMENT:
-            if (len < 16) return;
+            if (len < 16 || !icmpv6_is_link_local(*src)) return;
             router_lifetime = ((uint16_t)data[6] << 8) | data[7];
-            if (router_lifetime != 0) {
-                netif->ipv6_gateway = *src;
-            }
+            ipv6_update_gateway(netif, *src, router_lifetime ?
+                net_get_ticks() + pit_ms_to_ticks((uint64_t)router_lifetime * 1000) : 0, 1);
             icmpv6_parse_options(netif, src, data, len, 16);
             break;
 

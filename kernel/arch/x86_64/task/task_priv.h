@@ -40,7 +40,7 @@ extern char _kernel_text_start[];
 extern char _kernel_text_end[];
 extern void sysfs_reclaim_unused(void);
 extern void event_descriptors_close_task(pid_t pid);
-extern void event_descriptors_close_cloexec(pid_t pid);
+extern void epoll_adopt_exec_pid(pid_t old_tid, pid_t pid);
 extern void shm_close_vm(task_vm_t *vm);
 extern int shm_fork_vm(task_vm_t *parent_vm, task_vm_t *child_vm);
 extern void socket_close_task(task_t *task);
@@ -81,6 +81,7 @@ extern int cpu_count;
 extern volatile uint64_t tick_count;
 extern volatile uint64_t task_context_switches;
 extern void posix_timers_release_task(task_t *task);
+int task_exec_thread_group(task_t *task);
 extern void task_timer_check(void);
 
 #define USER_STACK_SIZE 0x10000u
@@ -135,7 +136,6 @@ void task_fd_read_enter(task_t *task);
 void task_fd_read_leave(task_t *task);
 int task_fd_copy(task_t *child, task_t *parent);
 void task_fd_share(task_t *child, task_t *parent);
-int task_fd_unshare(task_t *task);
 void task_fd_detach(task_t *task);
 void task_fd_free_table(task_t *task);
 uint64_t task_random_mmap_base(void);

@@ -4,6 +4,7 @@
 #include <lebirun/drivers/net/net.h>
 #include <lebirun/mem_map.h>
 #include <lebirun/tty.h>
+#include <lebirun/pit.h>
 #include <string.h>
 
 static dhcp_state_t g_dhcp_state;
@@ -246,7 +247,7 @@ static void dhcp_apply_config(netif_t *netif, dhcp_state_t *temp) {
     g_dhcp_state.t1_time = temp->t1_time ?
         temp->t1_time : g_dhcp_state.lease_time / 2;
     g_dhcp_state.t2_time = temp->t2_time ?
-        temp->t2_time : g_dhcp_state.lease_time * 7 / 8;
+        temp->t2_time : (uint64_t)g_dhcp_state.lease_time * 7 / 8;
 
     g_dhcp_state.state = DHCP_STATE_BOUND;
     g_dhcp_state.lease_start = net_get_ticks();
@@ -353,10 +354,40 @@ void dhcp_tick(void) {
     uint64_t elapsed;
     uint64_t now;
     uint64_t retry_interval;
-    uint64_t t1_ms;
-    uint64_t t2_ms;
+    uint64_t frequency;
+    netif_t *netif;
 
     now = net_get_ticks();
+    frequency = pit_get_frequency();
+    if (!frequency) frequency = 1000;
+    netif = g_dhcp_state.netif;
+    if (netif && netif->dhcp_configured && g_dhcp_state.lease_time) {
+        elapsed = (now - g_dhcp_state.lease_start) / frequency;
+        if (elapsed >= g_dhcp_state.lease_time) {
+            netif->dhcp_configured = 0;
+            netif_set_ipv4(netif, IPV4_ZERO, IPV4_ZERO, IPV4_ZERO);
+            netif_set_dns(netif, IPV4_ZERO, IPV4_ZERO);
+            dns_set_servers(NULL, 0);
+            dhcp_init(netif);
+            dhcp_start(netif);
+            return;
+        }
+        if ((g_dhcp_state.state == DHCP_STATE_BOUND ||
+             g_dhcp_state.state == DHCP_STATE_RENEWING) &&
+            elapsed >= g_dhcp_state.t2_time) {
+            g_dhcp_state.state = DHCP_STATE_REBINDING;
+            g_dhcp_state.retries = 0;
+            dhcp_send_renew(netif, IPV4_BROADCAST);
+            return;
+        }
+        if (g_dhcp_state.state == DHCP_STATE_BOUND &&
+            elapsed >= g_dhcp_state.t1_time) {
+            g_dhcp_state.state = DHCP_STATE_RENEWING;
+            g_dhcp_state.retries = 0;
+            dhcp_send_renew(netif, g_dhcp_state.server_ip);
+            return;
+        }
+    }
 
     if (g_dhcp_state.state == DHCP_STATE_SELECTING ||
         g_dhcp_state.state == DHCP_STATE_REQUESTING ||
@@ -367,13 +398,13 @@ void dhcp_tick(void) {
         if (retry_interval > DHCP_RETRY_INTERVAL * 4) {
             retry_interval = DHCP_RETRY_INTERVAL * 4;
         }
-        if (elapsed < retry_interval) return;
+        if (elapsed < retry_interval * frequency / 1000) return;
 
         if (g_dhcp_state.retries >= DHCP_MAX_RETRIES) {
-            if (g_dhcp_state.state == DHCP_STATE_RENEWING) {
-                g_dhcp_state.state = DHCP_STATE_REBINDING;
-                g_dhcp_state.retries = 0;
-                dhcp_send_renew(g_dhcp_state.netif, IPV4_BROADCAST);
+            if (g_dhcp_state.state == DHCP_STATE_RENEWING ||
+                g_dhcp_state.state == DHCP_STATE_REBINDING) {
+                dhcp_send_renew(netif, g_dhcp_state.state == DHCP_STATE_RENEWING ?
+                                g_dhcp_state.server_ip : IPV4_BROADCAST);
             } else {
                 g_dhcp_state.state = DHCP_STATE_SELECTING;
                 g_dhcp_state.retries = 0;
@@ -391,27 +422,6 @@ void dhcp_tick(void) {
                                 g_dhcp_state.server_ip);
             else
                 dhcp_send_renew(g_dhcp_state.netif, IPV4_BROADCAST);
-        }
-        return;
-    }
-
-    if (g_dhcp_state.state == DHCP_STATE_BOUND && g_dhcp_state.lease_time > 0) {
-        elapsed = now - g_dhcp_state.lease_start;
-        t1_ms = g_dhcp_state.t1_time * 1000;
-        t2_ms = g_dhcp_state.t2_time * 1000;
-        if (elapsed > g_dhcp_state.lease_time * 1000) {
-            g_dhcp_state.state = DHCP_STATE_SELECTING;
-            g_dhcp_state.retries = 0;
-            g_dhcp_state.xid = dhcp_rand_xid();
-            dhcp_send_discover(g_dhcp_state.netif);
-        } else if (elapsed > t2_ms) {
-            g_dhcp_state.state = DHCP_STATE_REBINDING;
-            g_dhcp_state.retries = 0;
-            dhcp_send_renew(g_dhcp_state.netif, IPV4_BROADCAST);
-        } else if (elapsed > t1_ms) {
-            g_dhcp_state.state = DHCP_STATE_RENEWING;
-            g_dhcp_state.retries = 0;
-            dhcp_send_renew(g_dhcp_state.netif, g_dhcp_state.server_ip);
         }
     }
 }

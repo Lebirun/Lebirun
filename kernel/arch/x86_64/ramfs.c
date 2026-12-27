@@ -73,6 +73,7 @@ static void ramfs_limits_sub(ramfs_limits_t *lim, uint64_t bytes,
 static void ramfs_drop_pages(ramfs_node_t *node, size_t first, size_t end);
 
 static const vfs_node_ops_t ramfs_file_ops = {
+    .set_times = ramfs_set_times_node,
     .truncate = ramfs_vfs_truncate,
     .seek_sparse = ramfs_vfs_seek_sparse,
     .chmod = ramfs_vfs_chmod,
@@ -80,6 +81,7 @@ static const vfs_node_ops_t ramfs_file_ops = {
 };
 
 static const vfs_node_ops_t ramfs_dir_ops = {
+    .set_times = ramfs_set_times_node,
     .create = ramfs_vfs_create,
     .unlink = ramfs_vfs_unlink,
     .mkdir = ramfs_vfs_mkdir,
@@ -103,6 +105,14 @@ static void ramfs_init_stats(void) {
 
 uint64_t ramfs_get_time(void) {
     return timekeeping_realtime_ns() / 1000000000ULL;
+}
+
+static void ramfs_set_now(uint64_t *sec, uint32_t *nsec) {
+    uint64_t now;
+
+    now = timekeeping_realtime_ns();
+    *sec = now / 1000000000ULL;
+    *nsec = now % 1000000000ULL;
 }
 
 static inline void ramfs_lock(void) {
@@ -173,8 +183,11 @@ static void ramfs_sync_inode(ramfs_node_t *inode) {
         entry->uid = inode->uid;
         entry->gid = inode->gid;
         entry->atime = inode->atime;
+        entry->atime_nsec = inode->atime_nsec;
         entry->mtime = inode->mtime;
+        entry->mtime_nsec = inode->mtime_nsec;
         entry->ctime = inode->ctime;
+        entry->ctime_nsec = inode->ctime_nsec;
         vn = entry->vfs_node;
         if (vn) {
             vn->length = inode->length;
@@ -182,8 +195,11 @@ static void ramfs_sync_inode(ramfs_node_t *inode) {
             vn->uid = inode->uid;
             vn->gid = inode->gid;
             vn->atime = inode->atime;
+            vn->atime_nsec = inode->atime_nsec;
             vn->mtime = inode->mtime;
+            vn->mtime_nsec = inode->mtime_nsec;
             vn->ctime = inode->ctime;
+            vn->ctime_nsec = inode->ctime_nsec;
             if (inode->vfs_node) vn->inode = inode->vfs_node->inode;
         }
         entry = entry->hardlinks;
@@ -194,6 +210,7 @@ static void ramfs_destroy_entry_locked(ramfs_node_t *entry) {
     ramfs_node_t *inode;
     ramfs_node_t **link;
     vfs_node_t *vn;
+    vfs_node_t *parent;
 
     if (ramfs_dir_cursor_parent == entry) ramfs_dir_cursor_parent = NULL;
     inode = entry->link_target;
@@ -211,6 +228,7 @@ static void ramfs_destroy_entry_locked(ramfs_node_t *entry) {
         kfree(entry->data);
     }
     vn = entry->vfs_node;
+    parent = vn && (vn->flags & VFS_LINGER_PARENT) ? vn->parent : NULL;
     if (vn) {
         vn->private_data = NULL;
         vfs_node_release_name(vn);
@@ -221,6 +239,7 @@ static void ramfs_destroy_entry_locked(ramfs_node_t *entry) {
     if (inode && !inode->parent && !inode->hardlinks &&
         (!inode->vfs_node || !inode->vfs_node->ref_count))
         ramfs_destroy_entry_locked(inode);
+    vfs_unpin(parent);
 }
 
 static void ramfs_dispose_removed_node_locked(ramfs_node_t *node) {
@@ -234,11 +253,18 @@ static void ramfs_dispose_removed_node_locked(ramfs_node_t *node) {
     ramfs_limits_sub(node->limits, 0, 1);
     node->parent = NULL;
     node->next_sibling = NULL;
-    if (vn) {
-        vn->parent = NULL;
-        __atomic_fetch_or(&vn->flags, VFS_EMBEDDED, __ATOMIC_RELAXED);
-    }
     refs = vn ? __atomic_load_n(&vn->ref_count, __ATOMIC_ACQUIRE) : 0;
+    if (vn) {
+        if (refs && vn->parent) {
+            vfs_pin(vn->parent);
+            __atomic_fetch_or(&vn->flags, VFS_EMBEDDED | VFS_UNLINKED | VFS_LINGER_PARENT,
+                              __ATOMIC_RELEASE);
+        } else {
+            vn->parent = NULL;
+            __atomic_fetch_or(&vn->flags, VFS_EMBEDDED | VFS_UNLINKED,
+                              __ATOMIC_RELEASE);
+        }
+    }
     if (!refs) ramfs_destroy_entry_locked(node);
 }
 
@@ -261,16 +287,20 @@ uint64_t ramfs_node_link_count(vfs_node_t *node) {
 static ramfs_node_t *ramfs_alloc_node(void) {
     ramfs_node_t *node;
     uint64_t now;
+    uint32_t now_nsec;
 
     node = (ramfs_node_t *)kmalloc(sizeof(ramfs_node_t));
     if (!node) return NULL;
     memset(node, 0, sizeof(ramfs_node_t));
     mutex_init(&node->lock);
     
-    now = ramfs_get_time();
+    ramfs_set_now(&now, &now_nsec);
     node->atime = now;
+    node->atime_nsec = now_nsec;
     node->mtime = now;
+    node->mtime_nsec = now_nsec;
     node->ctime = now;
+    node->ctime_nsec = now_nsec;
     
     return node;
 }
@@ -282,8 +312,11 @@ static vfs_node_t *ramfs_get_vfs_node(ramfs_node_t *rn, vfs_node_t *parent_vn) {
     if (rn->vfs_node) {
         rn->vfs_node->length = rn->length;
         rn->vfs_node->atime = rn->atime;
+        rn->vfs_node->atime_nsec = rn->atime_nsec;
         rn->vfs_node->mtime = rn->mtime;
+        rn->vfs_node->mtime_nsec = rn->mtime_nsec;
         rn->vfs_node->ctime = rn->ctime;
+        rn->vfs_node->ctime_nsec = rn->ctime_nsec;
         if (parent_vn) rn->vfs_node->parent = parent_vn;
         return rn->vfs_node;
     }
@@ -313,8 +346,11 @@ static vfs_node_t *ramfs_get_vfs_node(ramfs_node_t *rn, vfs_node_t *parent_vn) {
     vn->uid = rn->uid;
     vn->gid = rn->gid;
     vn->atime = rn->atime;
+    vn->atime_nsec = rn->atime_nsec;
     vn->mtime = rn->mtime;
+    vn->mtime_nsec = rn->mtime_nsec;
     vn->ctime = rn->ctime;
+    vn->ctime_nsec = rn->ctime_nsec;
     if (parent_vn) {
         vn->parent = parent_vn;
     } else if (rn->parent) {
@@ -766,7 +802,7 @@ int ramfs_create_file(const char *path, uint16_t permissions) {
     node->next_sibling = parent->children;
     ramfs_dir_cursor_parent = NULL;
     parent->children = node;
-    parent->mtime = ramfs_get_time();
+    ramfs_set_now(&parent->mtime, &parent->mtime_nsec);
     
     ramfs_stats.file_count++;
     
@@ -848,7 +884,7 @@ int ramfs_create_symlink(const char *path, const char *target) {
     node->next_sibling = parent->children;
     ramfs_dir_cursor_parent = NULL;
     parent->children = node;
-    parent->mtime = ramfs_get_time();
+    ramfs_set_now(&parent->mtime, &parent->mtime_nsec);
     ramfs_stats.used_size += node->data_capacity;
     ramfs_stats.file_count++;
 
@@ -929,7 +965,7 @@ int ramfs_create_symlink_node(vfs_node_t *parent, const char *name,
     node->next_sibling = prn->children;
     ramfs_dir_cursor_parent = NULL;
     prn->children = node;
-    prn->mtime = ramfs_get_time();
+    ramfs_set_now(&prn->mtime, &prn->mtime_nsec);
     ramfs_stats.used_size += node->data_capacity;
     ramfs_limits_add(prn->limits, node->data_capacity, 1);
     ramfs_stats.file_count++;
@@ -982,8 +1018,9 @@ int ramfs_link_node(vfs_node_t *source, vfs_node_t *parent,
     entry->next_sibling = directory->children;
     ramfs_dir_cursor_parent = NULL;
     directory->children = entry;
-    inode->ctime = ramfs_get_time();
+    ramfs_set_now(&inode->ctime, &inode->ctime_nsec);
     directory->mtime = inode->ctime;
+    directory->mtime_nsec = inode->ctime_nsec;
     ramfs_sync_inode(inode);
     ramfs_limits_add(directory->limits, 0, 1);
     ramfs_stats.file_count++;
@@ -1041,7 +1078,7 @@ int ramfs_create_dir(const char *path, uint16_t permissions) {
     node->next_sibling = parent->children;
     ramfs_dir_cursor_parent = NULL;
     parent->children = node;
-    parent->mtime = ramfs_get_time();
+    ramfs_set_now(&parent->mtime, &parent->mtime_nsec);
     
     ramfs_stats.dir_count++;
     
@@ -1092,7 +1129,7 @@ int ramfs_unlink(const char *path) {
         }
         pp = &(*pp)->next_sibling;
     }
-    parent->mtime = ramfs_get_time();
+    ramfs_set_now(&parent->mtime, &parent->mtime_nsec);
     
     ramfs_node_unlock(parent);
     ramfs_node_unlock(node);
@@ -1123,13 +1160,16 @@ int ramfs_truncate(const char *path, uint64_t length) {
     ramfs_node_lock(node);
     ramfs_resize_locked(node, length);
 
-    node->mtime = ramfs_get_time();
+    ramfs_set_now(&node->mtime, &node->mtime_nsec);
     node->ctime = node->mtime;
+    node->ctime_nsec = node->mtime_nsec;
     
     if (node->vfs_node) {
         node->vfs_node->length = node->length;
         node->vfs_node->mtime = node->mtime;
+        node->vfs_node->mtime_nsec = node->mtime_nsec;
         node->vfs_node->ctime = node->ctime;
+        node->vfs_node->ctime_nsec = node->ctime_nsec;
     }
     
     ramfs_sync_inode(node);
@@ -1149,6 +1189,7 @@ static int ramfs_rename_locked(ramfs_node_t *old_parent, const char *old_name,
     char *new_name_copy;
     size_t new_len;
     uint64_t now;
+    uint32_t now_nsec;
 
     if (!old_parent || !new_parent) return RAMFS_ERR_NOENT;
     if (old_parent->type != RAMFS_NODE_DIR ||
@@ -1194,15 +1235,19 @@ static int ramfs_rename_locked(ramfs_node_t *old_parent, const char *old_name,
     node->next_sibling = new_parent->children;
     new_parent->children = node;
 
-    now = ramfs_get_time();
+    ramfs_set_now(&now, &now_nsec);
     old_parent->mtime = now;
+    old_parent->mtime_nsec = now_nsec;
     new_parent->mtime = now;
+    new_parent->mtime_nsec = now_nsec;
     node->ctime = now;
+    node->ctime_nsec = now_nsec;
 
     if (node->vfs_node) {
         vfs_node_set_name_n(node->vfs_node, node->name, new_len);
         node->vfs_node->parent = new_parent_vfs;
         node->vfs_node->ctime = now;
+        node->vfs_node->ctime_nsec = now_nsec;
     }
     return RAMFS_ERR_OK;
 }
@@ -1244,11 +1289,12 @@ int ramfs_chmod(const char *path, uint64_t mode) {
     ramfs_node_lock(node);
     
     node->permissions = (uint16_t)(mode & 07777);
-    node->ctime = ramfs_get_time();
+    ramfs_set_now(&node->ctime, &node->ctime_nsec);
     
     if (node->vfs_node) {
         node->vfs_node->mask = mode & 07777;
         node->vfs_node->ctime = node->ctime;
+        node->vfs_node->ctime_nsec = node->ctime_nsec;
     }
     
     ramfs_sync_inode(node);
@@ -1274,12 +1320,13 @@ int ramfs_chown(const char *path, uint64_t uid, uint64_t gid) {
     
     node->uid = uid;
     node->gid = gid;
-    node->ctime = ramfs_get_time();
+    ramfs_set_now(&node->ctime, &node->ctime_nsec);
     
     if (node->vfs_node) {
         node->vfs_node->uid = uid;
         node->vfs_node->gid = gid;
         node->vfs_node->ctime = node->ctime;
+        node->vfs_node->ctime_nsec = node->ctime_nsec;
     }
     
     ramfs_sync_inode(node);
@@ -1577,7 +1624,7 @@ static int ramfs_write_data_locked(ramfs_node_t *node, uint64_t offset,
         offset += chunk;
     }
     if (needed > node->length) node->length = needed;
-    node->mtime = ramfs_get_time();
+    ramfs_set_now(&node->mtime, &node->mtime_nsec);
     return RAMFS_ERR_OK;
 }
 
@@ -1652,7 +1699,7 @@ int ramfs_copy_file(const char *path, vfs_node_t *source, vfs_node_t **upper) {
             node->next_sibling = parent->children;
             ramfs_dir_cursor_parent = NULL;
             parent->children = node;
-            parent->mtime = ramfs_get_time();
+            ramfs_set_now(&parent->mtime, &parent->mtime_nsec);
             ramfs_limits_add(node->limits, bytes, 1);
             ramfs_stats.file_count++;
             node = NULL;
@@ -1720,9 +1767,10 @@ int ramfs_read(const char *path, uint64_t offset, uint8_t *buffer, uint64_t size
     
     ramfs_read_data_locked(node, offset, buffer, to_read);
     
-    node->atime = ramfs_get_time();
+    ramfs_set_now(&node->atime, &node->atime_nsec);
     if (node->vfs_node) {
         node->vfs_node->atime = node->atime;
+        node->vfs_node->atime_nsec = node->atime_nsec;
     }
     
     ramfs_sync_inode(node);
@@ -1783,8 +1831,9 @@ static uint64_t ramfs_vfs_read(vfs_node_t *node, uint64_t offset, uint64_t size,
     
     ramfs_read_data_locked(rn, offset, buffer, to_read);
     
-    rn->atime = ramfs_get_time();
+    ramfs_set_now(&rn->atime, &rn->atime_nsec);
     node->atime = rn->atime;
+    node->atime_nsec = rn->atime_nsec;
     
     ramfs_sync_inode(rn);
     ramfs_node_unlock(rn);
@@ -1825,8 +1874,9 @@ static void ramfs_vfs_open(vfs_node_t *node, uint64_t flags) {
         ramfs_resize_locked(rn, 0);
         node->length = 0;
         
-        rn->mtime = ramfs_get_time();
+        ramfs_set_now(&rn->mtime, &rn->mtime_nsec);
         node->mtime = rn->mtime;
+        node->mtime_nsec = rn->mtime_nsec;
         
         ramfs_sync_inode(rn);
         ramfs_node_unlock(rn);
@@ -1853,6 +1903,35 @@ static void ramfs_vfs_close(vfs_node_t *node) {
         }
     }
     ramfs_unlock();
+}
+
+int ramfs_mount_busy(vfs_node_t *root) {
+    ramfs_node_t *first;
+    ramfs_node_t *entry;
+    vfs_node_t *node;
+    int busy;
+
+    ramfs_lock();
+    first = root->private_data;
+    entry = first;
+    busy = 0;
+    while (entry) {
+        node = entry->vfs_node;
+        if (node && (__atomic_load_n(&node->ref_count, __ATOMIC_ACQUIRE) ||
+                     vfs_lookup_hazard_contains(node))) {
+            busy = 1;
+            break;
+        }
+        if (entry->children) {
+            entry = entry->children;
+            continue;
+        }
+        while (entry != first && !entry->next_sibling) entry = entry->parent;
+        if (entry == first) break;
+        entry = entry->next_sibling;
+    }
+    ramfs_unlock();
+    return busy;
 }
 
 static int ramfs_vfs_seek_sparse(vfs_node_t *node, uint64_t *offset, int whence) {
@@ -1932,11 +2011,14 @@ static int ramfs_vfs_truncate(vfs_node_t *node, uint64_t length) {
 
     ramfs_resize_locked(rn, length);
 
-    rn->mtime = ramfs_get_time();
+    ramfs_set_now(&rn->mtime, &rn->mtime_nsec);
     rn->ctime = rn->mtime;
+    rn->ctime_nsec = rn->mtime_nsec;
     node->length = rn->length;
     node->mtime = rn->mtime;
+    node->mtime_nsec = rn->mtime_nsec;
     node->ctime = rn->ctime;
+    node->ctime_nsec = rn->ctime_nsec;
     
     ramfs_sync_inode(rn);
     ramfs_node_unlock(rn);
@@ -1956,9 +2038,10 @@ static int ramfs_vfs_chmod(vfs_node_t *node, uint64_t mode) {
     ramfs_node_lock(rn);
     
     rn->permissions = (uint16_t)(mode & 07777);
-    rn->ctime = ramfs_get_time();
+    ramfs_set_now(&rn->ctime, &rn->ctime_nsec);
     node->mask = mode & 07777;
     node->ctime = rn->ctime;
+    node->ctime_nsec = rn->ctime_nsec;
     
     ramfs_sync_inode(rn);
     ramfs_node_unlock(rn);
@@ -1979,10 +2062,11 @@ static int ramfs_vfs_chown(vfs_node_t *node, uint64_t uid, uint64_t gid) {
     
     rn->uid = uid;
     rn->gid = gid;
-    rn->ctime = ramfs_get_time();
+    ramfs_set_now(&rn->ctime, &rn->ctime_nsec);
     node->uid = uid;
     node->gid = gid;
     node->ctime = rn->ctime;
+    node->ctime_nsec = rn->ctime_nsec;
     
     ramfs_sync_inode(rn);
     ramfs_node_unlock(rn);
@@ -1991,8 +2075,7 @@ static int ramfs_vfs_chown(vfs_node_t *node, uint64_t uid, uint64_t gid) {
     return RAMFS_ERR_OK;
 }
 
-int ramfs_set_times_node(vfs_node_t *node, uint64_t atime, uint64_t mtime,
-                         uint64_t ctime) {
+int ramfs_set_times_node(vfs_node_t *node, const vfs_time_t times[3]) {
     ramfs_node_t *rn;
 
     if (!node) return RAMFS_ERR_INVAL;
@@ -2000,12 +2083,16 @@ int ramfs_set_times_node(vfs_node_t *node, uint64_t atime, uint64_t mtime,
     if (!rn) return RAMFS_ERR_INVAL;
     ramfs_lock();
     ramfs_node_lock(rn);
-    rn->atime = atime;
-    rn->mtime = mtime;
-    rn->ctime = ctime;
-    node->atime = atime;
-    node->mtime = mtime;
-    node->ctime = ctime;
+    if (times[0].nsec != VFS_TIME_OMIT) {
+        rn->atime = times[0].sec;
+        rn->atime_nsec = times[0].nsec;
+    }
+    if (times[1].nsec != VFS_TIME_OMIT) {
+        rn->mtime = times[1].sec;
+        rn->mtime_nsec = times[1].nsec;
+    }
+    rn->ctime = times[2].sec;
+    rn->ctime_nsec = times[2].nsec;
     ramfs_sync_inode(rn);
     ramfs_node_unlock(rn);
     ramfs_unlock();
@@ -2048,13 +2135,16 @@ int ramfs_mknod_node(vfs_node_t *parent, const char *name, uint64_t mode) {
     node->gid = current_task ? current_task->egid : 0;
     node->parent = prn;
     node->limits = prn->limits;
-    node->atime = ramfs_get_time();
+    ramfs_set_now(&node->atime, &node->atime_nsec);
     node->mtime = node->atime;
+    node->mtime_nsec = node->atime_nsec;
     node->ctime = node->atime;
+    node->ctime_nsec = node->atime_nsec;
     node->next_sibling = prn->children;
     ramfs_dir_cursor_parent = NULL;
     prn->children = node;
     prn->mtime = node->mtime;
+    prn->mtime_nsec = node->mtime_nsec;
     ramfs_limits_add(prn->limits, 0, 1);
     ramfs_stats.file_count++;
     ramfs_unlock();
@@ -2072,6 +2162,7 @@ int ramfs_exchange_nodes(vfs_node_t *old_parent, const char *old_name,
     char *name;
     size_t name_len;
     uint64_t now;
+    uint32_t now_nsec;
 
     if (!old_parent || !new_parent || !old_name || !new_name)
         return RAMFS_ERR_INVAL;
@@ -2118,11 +2209,15 @@ int ramfs_exchange_nodes(vfs_node_t *old_parent, const char *old_name,
         vfs_node_set_name_n(new_node->vfs_node, new_node->name, new_node->name_len);
         new_node->vfs_node->parent = old_parent;
     }
-    now = ramfs_get_time();
+    ramfs_set_now(&now, &now_nsec);
     old_prn->mtime = now;
+    old_prn->mtime_nsec = now_nsec;
     new_prn->mtime = now;
+    new_prn->mtime_nsec = now_nsec;
     old_node->ctime = now;
+    old_node->ctime_nsec = now_nsec;
     new_node->ctime = now;
+    new_node->ctime_nsec = now_nsec;
     ramfs_unlock();
     return RAMFS_ERR_OK;
 }
@@ -2192,8 +2287,11 @@ static vfs_node_t *ramfs_vfs_finddir(vfs_node_t *node, const char *name) {
     if (result) {
         result->length = child->length;
         result->atime = child->atime;
+        result->atime_nsec = child->atime_nsec;
         result->mtime = child->mtime;
+        result->mtime_nsec = child->mtime_nsec;
         result->ctime = child->ctime;
+        result->ctime_nsec = child->ctime_nsec;
     }
     ramfs_node_unlock(rn);
     ramfs_unlock();
@@ -2272,7 +2370,7 @@ static int ramfs_vfs_create(vfs_node_t *parent, const char *name, uint64_t flags
     node->next_sibling = prn->children;
     ramfs_dir_cursor_parent = NULL;
     prn->children = node;
-    prn->mtime = ramfs_get_time();
+    ramfs_set_now(&prn->mtime, &prn->mtime_nsec);
     ramfs_limits_add(prn->limits, 0, 1);
     
     ramfs_stats.file_count++;
@@ -2283,7 +2381,7 @@ static int ramfs_vfs_create(vfs_node_t *parent, const char *name, uint64_t flags
     return RAMFS_ERR_OK;
 }
 
-vfs_node_t *ramfs_create_memfd(const char *name) {
+vfs_node_t *ramfs_create_memfd(const char *name, int allow_sealing) {
     ramfs_node_t *node;
     vfs_node_t *vn;
     size_t len;
@@ -2306,6 +2404,7 @@ vfs_node_t *ramfs_create_memfd(const char *name) {
     node->uid = current_task ? current_task->euid : 0;
     node->gid = current_task ? current_task->egid : 0;
     node->is_memfd = 1;
+    node->seals = allow_sealing ? 0 : RAMFS_SEAL_SEAL;
     ramfs_lock();
     ramfs_stats.file_count++;
     ramfs_unlock();
@@ -2328,7 +2427,7 @@ vfs_node_t *ramfs_create_memfd(const char *name) {
 int ramfs_node_get_seals(vfs_node_t *node, uint32_t *out) {
     ramfs_node_t *rn;
 
-    if (!node || !out) return -22;
+    if (!node || node->ops != &ramfs_file_ops || !out) return -EINVAL;
     rn = (ramfs_node_t *)node->private_data;
     if (!rn || rn->type != RAMFS_NODE_FILE || !rn->is_memfd)
         return -22;
@@ -2342,7 +2441,7 @@ int ramfs_node_has_seal(vfs_node_t *node, uint32_t seal) {
     ramfs_node_t *rn;
     uint32_t seals;
 
-    if (!node) return 0;
+    if (!node || node->ops != &ramfs_file_ops) return 0;
     rn = (ramfs_node_t *)node->private_data;
     if (!rn || rn->type != RAMFS_NODE_FILE || !rn->is_memfd) return 0;
     ramfs_node_lock(rn);
@@ -2379,7 +2478,7 @@ static int ramfs_memfd_mapped_writable(vfs_node_t *node) {
 int ramfs_node_add_seals(vfs_node_t *node, uint32_t seals) {
     ramfs_node_t *rn;
 
-    if (!node) return -22;
+    if (!node || node->ops != &ramfs_file_ops) return -EINVAL;
     if (seals & ~RAMFS_SEAL_ALL) return -22;
     rn = (ramfs_node_t *)node->private_data;
     if (!rn || rn->type != RAMFS_NODE_FILE || !rn->is_memfd)
@@ -2438,9 +2537,10 @@ int ramfs_allocate_range(vfs_node_t *node, uint64_t offset, uint64_t end,
     }
     if (!result && !keep_size && end > inode->length) {
         inode->length = end;
-        inode->mtime = ramfs_get_time();
+        ramfs_set_now(&inode->mtime, &inode->mtime_nsec);
         node->length = end;
         node->mtime = inode->mtime;
+        node->mtime_nsec = inode->mtime_nsec;
         ramfs_sync_inode(inode);
     }
     ramfs_node_unlock(inode);
@@ -2517,8 +2617,9 @@ int ramfs_zero_range(vfs_node_t *node, uint64_t offset, uint64_t length) {
         if (to > PAGE_SIZE) to = PAGE_SIZE;
         ramfs_zero_page_range(pages->entries[ramfs_page_position(pages, slot)].phys, from, to - from);
     }
-    rn->mtime = ramfs_get_time();
+    ramfs_set_now(&rn->mtime, &rn->mtime_nsec);
     node->mtime = rn->mtime;
+    node->mtime_nsec = rn->mtime_nsec;
     ramfs_sync_inode(rn);
     ramfs_node_unlock(rn);
     ramfs_unlock();
@@ -2574,7 +2675,7 @@ int ramfs_unlink_vfs_node(vfs_node_t *parent, const char *name,
         }
         pp = &(*pp)->next_sibling;
     }
-    prn->mtime = ramfs_get_time();
+    ramfs_set_now(&prn->mtime, &prn->mtime_nsec);
 
     ramfs_node_unlock(node);
     ramfs_node_unlock(prn);
@@ -2635,7 +2736,7 @@ static int ramfs_vfs_mkdir(vfs_node_t *parent, const char *name, uint64_t perms)
     node->next_sibling = prn->children;
     ramfs_dir_cursor_parent = NULL;
     prn->children = node;
-    prn->mtime = ramfs_get_time();
+    ramfs_set_now(&prn->mtime, &prn->mtime_nsec);
     ramfs_limits_add(prn->limits, 0, 1);
     
     ramfs_stats.dir_count++;
@@ -2697,8 +2798,11 @@ static vfs_node_t *ramfs_vfs_do_mount(const char *device, const char *mountpoint
     ramfs_vfs_root->uid = 0;
     ramfs_vfs_root->gid = 0;
     ramfs_vfs_root->atime = ramfs_root->atime;
+    ramfs_vfs_root->atime_nsec = ramfs_root->atime_nsec;
     ramfs_vfs_root->mtime = ramfs_root->mtime;
+    ramfs_vfs_root->mtime_nsec = ramfs_root->mtime_nsec;
     ramfs_vfs_root->ctime = ramfs_root->ctime;
+    ramfs_vfs_root->ctime_nsec = ramfs_root->ctime_nsec;
     
     ramfs_setup_vfs_dir_callbacks(ramfs_vfs_root);
     ramfs_vfs_root->parent = NULL;
@@ -2765,8 +2869,11 @@ static vfs_node_t *tmpfs_vfs_do_mount(const char *device, const char *mountpoint
     vn->uid = 0;
     vn->gid = 0;
     vn->atime = rn->atime;
+    vn->atime_nsec = rn->atime_nsec;
     vn->mtime = rn->mtime;
+    vn->mtime_nsec = rn->mtime_nsec;
     vn->ctime = rn->ctime;
+    vn->ctime_nsec = rn->ctime_nsec;
 
     ramfs_setup_vfs_dir_callbacks(vn);
     vn->parent = NULL;
@@ -2781,11 +2888,39 @@ static vfs_node_t *tmpfs_vfs_do_mount(const char *device, const char *mountpoint
     return vn;
 }
 
+static vfs_node_t *tmpfs_vfs_mount_data(const char *device, const char *mountpoint,
+                                        const char *options) {
+    return tmpfs_vfs_do_mount(options ? options : device, mountpoint);
+}
+
+static int tmpfs_vfs_statfs(vfs_node_t *root, vfs_statfs_t *st) {
+    ramfs_node_t *node;
+    ramfs_limits_t *limits;
+
+    node = root ? root->private_data : NULL;
+    if (!node || !node->limits) return -EINVAL;
+    ramfs_lock();
+    limits = node->limits;
+    st->type = 0x01021994;
+    st->bsize = PAGE_SIZE;
+    st->blocks = limits->max_bytes / PAGE_SIZE;
+    st->bfree = limits->used_bytes < limits->max_bytes ?
+                (limits->max_bytes - limits->used_bytes) / PAGE_SIZE : 0;
+    st->reserved = 0;
+    st->files = limits->max_inodes;
+    st->ffree = limits->used_inodes < limits->max_inodes ?
+                limits->max_inodes - limits->used_inodes : 0;
+    ramfs_unlock();
+    return 0;
+}
+
 static vfs_fs_type_t tmpfs_fs_type;
 
 void KERNEL_INIT tmpfs_vfs_register(void) {
     tmpfs_fs_type.name = "tmpfs";
     tmpfs_fs_type.mount = tmpfs_vfs_do_mount;
+    tmpfs_fs_type.mount_data = tmpfs_vfs_mount_data;
+    tmpfs_fs_type.statfs = tmpfs_vfs_statfs;
     tmpfs_fs_type.unmount = NULL;
     tmpfs_fs_type.next = NULL;
 

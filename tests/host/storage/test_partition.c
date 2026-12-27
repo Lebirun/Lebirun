@@ -8,7 +8,7 @@
 enum { DISK_SECTORS = 128, DEVICE_INDEX = 7 };
 
 static uint8_t disk[DISK_SECTORS * BLKDEV_SECTOR_SIZE];
-static blkdev_t device = {.sectors = DISK_SECTORS};
+static blkdev_t device = {.sectors = DISK_SECTORS, .block_size = BLKDEV_SECTOR_SIZE};
 
 blkdev_t *blkdev_get(uint64_t index)
 {
@@ -124,11 +124,35 @@ static void test_missing_device_and_partition_table(void)
     assert(table.parts == NULL && table.count == 0 && device.refs == 0);
 }
 
+static void test_gpt_native_sector_units(void)
+{
+    gpt_header_t header = {
+        .signature = GPT_SIGNATURE, .revision = GPT_REVISION_1_0,
+        .partition_entry_lba = 2, .num_partition_entries = 4,
+        .partition_entry_size = sizeof(gpt_partition_entry_t)
+    };
+    gpt_partition_entry_t entry = {.starting_lba = 3, .ending_lba = 7};
+    partition_table_t table;
+
+    memset(disk, 0, sizeof(disk));
+    device.block_size = 4096;
+    mbr_entry(0, 0, PART_TYPE_GPT_PROTECT, 1, 15);
+    memcpy(disk + 4096, &header, sizeof(header));
+    memcpy(entry.type_guid, GPT_TYPE_LINUX_FS, sizeof(entry.type_guid));
+    memcpy(disk + 8192, &entry, sizeof(entry));
+    assert(partition_scan(DEVICE_INDEX, &table) == 0);
+    assert(table.is_gpt && table.count == 1);
+    assert(table.parts[0].start_lba == 24 && table.parts[0].sector_count == 40);
+    partition_table_free(&table);
+    device.block_size = BLKDEV_SECTOR_SIZE;
+}
+
 int main(void)
 {
     RUN(test_primary_partitions);
     RUN(test_extended_partitions);
     RUN(test_gpt_partitions);
+    RUN(test_gpt_native_sector_units);
     RUN(test_missing_device_and_partition_table);
     return 0;
 }

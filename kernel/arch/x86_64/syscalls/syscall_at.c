@@ -20,14 +20,15 @@ typedef struct {
     long tv_nsec;
 } at_timespec_t;
 
+static void release_at_base(vfs_node_t **node) {
+    vfs_unpin(*node);
+}
+
 static int resolve_at_path_alloc(int dirfd, const char *pathname, int allow_empty,
-                                 char **result) {
+                                 char **result, vfs_node_t **base) {
     char *input;
-    char *base;
-    char *path;
     task_fd_t *fd;
     vfs_node_t *node;
-    size_t base_length;
     size_t input_length;
     int locked;
     int error;
@@ -47,41 +48,20 @@ static int resolve_at_path_alloc(int dirfd, const char *pathname, int allow_empt
         kfree(input);
         return *result ? 0 : -ENOMEM;
     }
-
-    base = NULL;
-    error = -EBADF;
     locked = task_fd_lock(current_task);
     fd = task_fd_get(current_task, dirfd);
-    if (fd) {
-        node = fd->node;
-        if (!node || VFS_GET_TYPE(node->flags) != VFS_DIRECTORY)
-            error = -ENOTDIR;
-        else {
-            base = vfs_get_path_alloc(node);
-            error = -ENOMEM;
-        }
-    }
+    node = fd ? fd->node : NULL;
+    error = !fd ? -EBADF : !node || VFS_GET_TYPE(node->flags) != VFS_DIRECTORY ?
+            -ENOTDIR : 0;
+    if (!error) vfs_pin(node);
     task_fd_unlock(locked);
-    if (!base) {
+    if (error) {
         kfree(input);
         return error;
     }
-    base_length = strlen(base);
-    if (base_length > SIZE_MAX - input_length - 2) {
-        kfree(base);
-        kfree(input);
-        return -ENAMETOOLONG;
-    }
-    path = kmalloc(base_length + input_length + 2);
-    if (path) {
-        memcpy(path, base, base_length);
-        if (!base_length || path[base_length - 1] != '/') path[base_length++] = '/';
-        memcpy(path + base_length, input, input_length + 1);
-    }
-    kfree(base);
-    kfree(input);
-    *result = path;
-    return path ? 0 : -ENOMEM;
+    *base = node;
+    *result = input;
+    return 0;
 }
 
 static int split_at_path_alloc(const char *path, char **parent_out,
@@ -89,6 +69,7 @@ static int split_at_path_alloc(const char *path, char **parent_out,
     int r;
 
     r = vfs_split_path_alloc(path, parent_out, name_out);
+    if (!r && !strchr(path, '/')) (*parent_out)[0] = '.';
     if (r == -2) return -ENOMEM;
     if (r != 0) return -EINVAL;
     return 0;
@@ -117,28 +98,30 @@ static vfs_node_t *at_fd_node(int dirfd) {
     locked = task_fd_lock(current_task);
     fd = task_fd_get(current_task, dirfd);
     node = fd ? fd->node : NULL;
-    if (node) vfs_open(node, 0);
+    vfs_pin(node);
     task_fd_unlock(locked);
     return node;
 }
 
 int syscall_openat(int dirfd, const char *pathname, int flags, int mode) {
     char *path;
+    vfs_node_t *base __attribute__((cleanup(release_at_base))) = NULL;
     int result;
 
-    result = resolve_at_path_alloc(dirfd, pathname, 0, &path);
+    result = resolve_at_path_alloc(dirfd, pathname, 0, &path, &base);
     if (result < 0) return result;
-    return syscall_vfs_open_resolved(path, flags, mode);
+    return syscall_vfs_open_resolved(base, path, flags, mode);
 }
 int syscall_mkdirat(int dirfd, const char *pathname, int mode) {
     char *path;
+    vfs_node_t *base __attribute__((cleanup(release_at_base))) = NULL;
     char *parent_path;
     size_t length;
     char *dirname;
     vfs_node_t *parent;
     int result;
 
-    result = resolve_at_path_alloc(dirfd, pathname, 0, &path);
+    result = resolve_at_path_alloc(dirfd, pathname, 0, &path, &base);
     if (result < 0) return result;
     if (!current_task) {
         kfree(path);
@@ -149,26 +132,26 @@ int syscall_mkdirat(int dirfd, const char *pathname, int mode) {
     result = split_at_path_alloc(path, &parent_path, &dirname);
     kfree(path);
     if (result != 0) return result;
-    parent = vfs_namei(parent_path);
+    parent = vfs_resolve_at(base, parent_path, 1, 0, &result);
     kfree(parent_path);
     if (!parent) {
         kfree(dirname);
         return -ENOENT;
     }
     if (vfs_get_mount_flags_for_node(parent) & VFS_MS_RDONLY) {
-        vfs_release(parent);
+        vfs_unpin(parent);
         kfree(dirname);
         return -EROFS;
     }
     result = vfs_check_perm(parent, VFS_PERM_WRITE | VFS_PERM_EXEC);
     if (result != 0) {
-        vfs_release(parent);
+        vfs_unpin(parent);
         kfree(dirname);
         return result;
     }
     result = vfs_mkdir(parent, dirname,
                        (uint64_t)mode & ~current_task->creation_mask);
-    vfs_release(parent);
+    vfs_unpin(parent);
     kfree(dirname);
     return result;
 }
@@ -178,37 +161,38 @@ static int sys_mknodat(int dirfd, const char *pathname, int mode,
     char *parent_path;
     char *name;
     char *path;
+    vfs_node_t *base __attribute__((cleanup(release_at_base))) = NULL;
     vfs_node_t *parent;
     vfs_node_t *existing;
     int type;
     int result;
 
     (void)device;
-    result = resolve_at_path_alloc(dirfd, pathname, 0, &path);
+    result = resolve_at_path_alloc(dirfd, pathname, 0, &path, &base);
     if (result < 0) return result;
-    existing = vfs_namei_nofollow(path);
+    existing = vfs_resolve_at(base, path, 0, 0, &result);
     if (existing) {
-        vfs_release(existing);
+        vfs_unpin(existing);
         kfree(path);
         return -EEXIST;
     }
     result = split_at_path_alloc(path, &parent_path, &name);
     kfree(path);
     if (result != 0) return result;
-    parent = vfs_namei(parent_path);
+    parent = vfs_resolve_at(base, parent_path, 1, 0, &result);
     kfree(parent_path);
     if (!parent) {
         kfree(name);
         return -ENOENT;
     }
     if (vfs_get_mount_flags_for_node(parent) & VFS_MS_RDONLY) {
-        vfs_release(parent);
+        vfs_unpin(parent);
         kfree(name);
         return -EROFS;
     }
     result = vfs_check_perm(parent, VFS_PERM_WRITE | VFS_PERM_EXEC);
     if (result != 0) {
-        vfs_release(parent);
+        vfs_unpin(parent);
         kfree(name);
         return result;
     }
@@ -222,15 +206,15 @@ static int sys_mknodat(int dirfd, const char *pathname, int mode,
                            S_IFIFO | (((uint64_t)mode & 07777) &
                            ~current_task->creation_mask));
     } else if (type == S_IFCHR || type == S_IFBLK) {
-        vfs_release(parent);
+        vfs_unpin(parent);
         kfree(name);
         return -EPERM;
     } else {
-        vfs_release(parent);
+        vfs_unpin(parent);
         kfree(name);
         return -EINVAL;
     }
-    vfs_release(parent);
+    vfs_unpin(parent);
     kfree(name);
     return ramfs_err_to_errno(result);
 }
@@ -238,31 +222,28 @@ static int sys_mknodat(int dirfd, const char *pathname, int mode,
 int syscall_fchownat(int dirfd, const char *pathname, int owner,
                         int group, int flags) {
     char *path;
+    vfs_node_t *base __attribute__((cleanup(release_at_base))) = NULL;
     vfs_node_t *node;
     uint64_t uid;
     uint64_t gid;
     int empty_fd;
     int result;
+    int i;
 
     if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) return -EINVAL;
     if (!current_task) return -ESRCH;
     path = NULL;
     if (pathname || !(flags & AT_EMPTY_PATH)) {
-        result = resolve_at_path_alloc(dirfd, pathname, flags & AT_EMPTY_PATH, &path);
+        result = resolve_at_path_alloc(dirfd, pathname, flags & AT_EMPTY_PATH, &path, &base);
         if (result < 0) return result;
-    }
-
-    if (current_task->euid != 0) {
-        kfree(path);
-        return -EPERM;
     }
 
     empty_fd = (!path || !*path) && dirfd != AT_FDCWD;
     if (empty_fd)
         node = at_fd_node(dirfd);
     else
-        node = vfs_namei_error(path && *path ? path : ".",
-                               !(flags & AT_SYMLINK_NOFOLLOW), &result);
+        node = vfs_resolve_at(base, path && *path ? path : ".",
+                              !(flags & AT_SYMLINK_NOFOLLOW), 0, &result);
     kfree(path);
     if (!node) return empty_fd ? -EBADF : result;
     if (vfs_get_mount_flags_for_node(node) & VFS_MS_RDONLY) {
@@ -272,6 +253,16 @@ int syscall_fchownat(int dirfd, const char *pathname, int owner,
 
     uid = owner == -1 ? node->uid : (uint64_t)(uint32_t)owner;
     gid = group == -1 ? node->gid : (uint64_t)(uint32_t)group;
+    if (current_task->euid != 0) {
+        result = -EPERM;
+        if (current_task->euid != node->uid || uid != node->uid) goto out;
+        if (gid != node->gid && gid != current_task->egid) {
+            for (i = 0; i < current_task->ngroups; i++) {
+                if (current_task->groups[i] == gid) break;
+            }
+            if (i == current_task->ngroups) goto out;
+        }
+    }
     if (node->ops && node->ops->chown) {
         result = node->ops->chown(node, uid, gid);
     } else {
@@ -280,13 +271,13 @@ int syscall_fchownat(int dirfd, const char *pathname, int owner,
         result = 0;
     }
 out:
-    if (empty_fd) vfs_close(node);
-    else vfs_release(node);
+    vfs_unpin(node);
     return result;
 }
 
 static int sys_unlinkat(int dirfd, const char *pathname, int flags) {
     char *path;
+    vfs_node_t *base __attribute__((cleanup(release_at_base))) = NULL;
     char *parent_path;
     size_t length;
     char *filename;
@@ -294,7 +285,7 @@ static int sys_unlinkat(int dirfd, const char *pathname, int flags) {
     vfs_node_t *parent;
 
     if (flags & ~AT_REMOVEDIR) return -EINVAL;
-    r = resolve_at_path_alloc(dirfd, pathname, 0, &path);
+    r = resolve_at_path_alloc(dirfd, pathname, 0, &path, &base);
     if (r < 0) return r;
     if (!current_task) {
         kfree(path);
@@ -310,23 +301,23 @@ static int sys_unlinkat(int dirfd, const char *pathname, int flags) {
     kfree(path);
     if (r != 0) return r;
 
-    parent = vfs_namei(parent_path);
+    parent = vfs_resolve_at(base, parent_path, 1, 0, &r);
     kfree(parent_path);
     if (!parent) {
         kfree(filename);
-        return -ENOENT;
+        return r;
     }
 
     r = vfs_get_mount_flags_for_node(parent) & VFS_MS_RDONLY ? -EROFS :
         vfs_dir_write_check(parent, filename);
     if (r < 0) {
-        vfs_release(parent);
+        vfs_unpin(parent);
         kfree(filename);
         return r;
     }
 
     r = vfs_unlink_checked(parent, filename, (flags & AT_REMOVEDIR) != 0);
-    vfs_release(parent);
+    vfs_unpin(parent);
     kfree(filename);
     return r;
 }
@@ -340,6 +331,8 @@ static int renameat_flags(int olddirfd, const char *oldpath, int newdirfd,
                           const char *newpath, unsigned int flags) {
     char *old_path;
     char *new_path;
+    vfs_node_t *old_base __attribute__((cleanup(release_at_base))) = NULL;
+    vfs_node_t *new_base __attribute__((cleanup(release_at_base))) = NULL;
     char *old_parent_path;
     char *new_parent_path;
     char *old_name;
@@ -348,9 +341,9 @@ static int renameat_flags(int olddirfd, const char *oldpath, int newdirfd,
     vfs_node_t *new_parent;
     int result;
 
-    result = resolve_at_path_alloc(olddirfd, oldpath, 0, &old_path);
+    result = resolve_at_path_alloc(olddirfd, oldpath, 0, &old_path, &old_base);
     if (result < 0) return result;
-    result = resolve_at_path_alloc(newdirfd, newpath, 0, &new_path);
+    result = resolve_at_path_alloc(newdirfd, newpath, 0, &new_path, &new_base);
     if (result < 0) {
         kfree(old_path);
         return result;
@@ -369,15 +362,13 @@ static int renameat_flags(int olddirfd, const char *oldpath, int newdirfd,
         return result;
     }
 
-    old_parent = vfs_namei(old_parent_path);
-    if (old_parent) vfs_open(old_parent, 0);
-    new_parent = vfs_namei(new_parent_path);
-    if (new_parent) vfs_open(new_parent, 0);
+    old_parent = vfs_resolve_at(old_base, old_parent_path, 1, 0, &result);
+    new_parent = old_parent ?
+                 vfs_resolve_at(new_base, new_parent_path, 1, 0, &result) : NULL;
     kfree(old_parent_path);
     kfree(new_parent_path);
-    if (!old_parent || !new_parent) {
-        result = -ENOENT;
-    } else if ((vfs_get_mount_flags_for_node(old_parent) |
+    if (!old_parent || !new_parent) goto out;
+    if ((vfs_get_mount_flags_for_node(old_parent) |
                 vfs_get_mount_flags_for_node(new_parent)) & VFS_MS_RDONLY) {
         result = -EROFS;
     } else {
@@ -390,8 +381,9 @@ static int renameat_flags(int olddirfd, const char *oldpath, int newdirfd,
                 result = vfs_rename(old_parent, old_name, new_parent, new_name, flags);
         }
     }
-    vfs_close(old_parent);
-    vfs_close(new_parent);
+out:
+    vfs_unpin(old_parent);
+    vfs_unpin(new_parent);
     kfree(old_name);
     kfree(new_name);
     return result;
@@ -408,30 +400,31 @@ int syscall_linkat(int olddirfd, const char *oldpath, int newdirfd,
     char *name;
     char *old_path;
     char *new_path;
+    vfs_node_t *old_base __attribute__((cleanup(release_at_base))) = NULL;
+    vfs_node_t *new_base __attribute__((cleanup(release_at_base))) = NULL;
     vfs_node_t *source;
     vfs_node_t *parent;
     int result;
 
     if (flags & ~AT_SYMLINK_FOLLOW) return -EINVAL;
-    result = resolve_at_path_alloc(olddirfd, oldpath, 0, &old_path);
+    result = resolve_at_path_alloc(olddirfd, oldpath, 0, &old_path, &old_base);
     if (result < 0) return result;
-    result = resolve_at_path_alloc(newdirfd, newpath, 0, &new_path);
+    result = resolve_at_path_alloc(newdirfd, newpath, 0, &new_path, &new_base);
     if (result < 0) {
         kfree(old_path);
         return result;
     }
-    source = vfs_namei_error(old_path, flags & AT_SYMLINK_FOLLOW, &result);
+    source = vfs_resolve_at(old_base, old_path, flags & AT_SYMLINK_FOLLOW, 0, &result);
     kfree(old_path);
     if (!source) {
         kfree(new_path);
         return result;
     }
-    vfs_open(source, 0);
     result = split_at_path_alloc(new_path, &parent_path, &name);
     kfree(new_path);
     if (result < 0) goto out_source;
 
-    parent = vfs_namei_error(parent_path, 1, &result);
+    parent = vfs_resolve_at(new_base, parent_path, 1, 0, &result);
     kfree(parent_path);
     if (parent) {
         if (VFS_GET_TYPE(parent->flags) != VFS_DIRECTORY)
@@ -451,11 +444,11 @@ int syscall_linkat(int olddirfd, const char *oldpath, int newdirfd,
             else
                 result = ramfs_err_to_errno(result);
         }
-        vfs_release(parent);
+        vfs_unpin(parent);
     }
     kfree(name);
 out_source:
-    vfs_close(source);
+    vfs_unpin(source);
     return result;
 }
 
@@ -464,6 +457,7 @@ int syscall_symlinkat(uint64_t target_ptr, const char *newdirfd_ptr,
     char *parent_path;
     char *name;
     char *link_path;
+    vfs_node_t *base __attribute__((cleanup(release_at_base))) = NULL;
     char *target;
     vfs_node_t *parent;
     int newdirfd;
@@ -479,7 +473,7 @@ int syscall_symlinkat(uint64_t target_ptr, const char *newdirfd_ptr,
         return -ENOENT;
     }
     ret = resolve_at_path_alloc(newdirfd, (const char *)(uintptr_t)linkpath,
-                                0, &link_path);
+                                0, &link_path, &base);
     if (ret < 0) {
         kfree(target);
         return ret;
@@ -490,18 +484,18 @@ int syscall_symlinkat(uint64_t target_ptr, const char *newdirfd_ptr,
         kfree(target);
         return ret;
     }
-    parent = vfs_namei(parent_path);
+    parent = vfs_resolve_at(base, parent_path, 1, 0, &ret);
     kfree(parent_path);
     if (!parent) {
         kfree(name);
         kfree(link_path);
         kfree(target);
-        return -ENOENT;
+        return ret;
     }
     ret = vfs_get_mount_flags_for_node(parent) & VFS_MS_RDONLY ? -EROFS :
           vfs_check_perm(parent, VFS_PERM_WRITE | VFS_PERM_EXEC);
     if (ret < 0) {
-        vfs_release(parent);
+        vfs_unpin(parent);
         kfree(name);
         kfree(link_path);
         kfree(target);
@@ -509,23 +503,22 @@ int syscall_symlinkat(uint64_t target_ptr, const char *newdirfd_ptr,
     }
     if (parent->ops && parent->ops->symlink) {
         ret = parent->ops->symlink(parent, name, target);
-        vfs_release(parent);
+        vfs_unpin(parent);
         kfree(name);
         kfree(link_path);
         kfree(target);
         return ret;
     }
-    ret = ext4_vfs_symlink_node(target, link_path, 0);
-    if (ret == 0) {
-        vfs_release(parent);
+    ret = ext4_vfs_symlink_node(parent, name, target);
+    if (ret != -EOPNOTSUPP) {
+        vfs_unpin(parent);
         kfree(name);
         kfree(link_path);
         kfree(target);
-        return 0;
+        return ret;
     }
-
     ret = ramfs_create_symlink_node(parent, name, target, 0777);
-    vfs_release(parent);
+    vfs_unpin(parent);
     kfree(name);
     kfree(link_path);
     kfree(target);
@@ -540,31 +533,39 @@ int syscall_symlinkat(uint64_t target_ptr, const char *newdirfd_ptr,
 int syscall_readlinkat(int dirfd, const char *pathname, uint64_t buf_ptr,
                        uint64_t buf_size) {
     char *path;
+    vfs_node_t *base __attribute__((cleanup(release_at_base))) = NULL;
     uint8_t *kbuf;
     uint64_t n;
     uint64_t got;
     vfs_node_t *node;
     int error;
+    int by_fd;
 
     if ((int64_t)buf_size <= 0) return -EINVAL;
-    error = resolve_at_path_alloc(dirfd, pathname, 0, &path);
+    error = resolve_at_path_alloc(dirfd, pathname, 1, &path, &base);
     if (error < 0) return error;
-    node = vfs_namei_nofollow(path);
+    by_fd = !*path;
+    if (by_fd) {
+        node = dirfd != AT_FDCWD ? at_fd_node(dirfd) : NULL;
+        error = dirfd == AT_FDCWD ? -ENOENT : -EBADF;
+    } else {
+        node = vfs_resolve_at(base, path, 0, 0, &error);
+    }
     kfree(path);
-    if (!node) return -ENOENT;
+    if (!node) return error;
     if (VFS_GET_TYPE(node->flags) != VFS_SYMLINK) {
-        vfs_release(node);
+        vfs_unpin(node);
         return -EINVAL;
     }
 
     n = node->length;
     if (n > buf_size) n = buf_size;
     if (!(kbuf = (uint8_t *)kmalloc(n ? n : 1))) {
-        vfs_release(node);
+        vfs_unpin(node);
         return -ENOMEM;
     }
     got = vfs_read(node, 0, n, kbuf);
-    vfs_release(node);
+    vfs_unpin(node);
     if (got > n) {
         kfree(kbuf);
         return -EIO;
@@ -580,6 +581,7 @@ int syscall_readlinkat(int dirfd, const char *pathname, uint64_t buf_ptr,
 
 int syscall_fchmodat2(int dirfd, const char *pathname, int mode, int flags) {
     char *path;
+    vfs_node_t *base __attribute__((cleanup(release_at_base))) = NULL;
     vfs_node_t *node;
     int result;
     int fd_node;
@@ -588,12 +590,12 @@ int syscall_fchmodat2(int dirfd, const char *pathname, int mode, int flags) {
     if (!current_task) return -ESRCH;
     path = NULL;
     if (pathname || !(flags & AT_EMPTY_PATH)) {
-        result = resolve_at_path_alloc(dirfd, pathname, flags & AT_EMPTY_PATH, &path);
+        result = resolve_at_path_alloc(dirfd, pathname, flags & AT_EMPTY_PATH, &path, &base);
         if (result < 0) return result;
     }
     fd_node = (!path || !*path) && dirfd != AT_FDCWD;
     node = fd_node ? at_fd_node(dirfd) :
-        vfs_namei_error(path && *path ? path : ".", !(flags & AT_SYMLINK_NOFOLLOW), &result);
+        vfs_resolve_at(base, path && *path ? path : ".", !(flags & AT_SYMLINK_NOFOLLOW), 0, &result);
     kfree(path);
     if (!node) return fd_node ? -EBADF : result;
     if (VFS_GET_TYPE(node->flags) == VFS_SYMLINK)
@@ -608,8 +610,7 @@ int syscall_fchmodat2(int dirfd, const char *pathname, int mode, int flags) {
         node->mask = (uint64_t)mode & 07777;
         result = 0;
     }
-    if (fd_node) vfs_close(node);
-    else vfs_release(node);
+    vfs_unpin(node);
     return result;
 }
 
@@ -619,6 +620,7 @@ static int sys_fchmodat(int dirfd, const char *pathname, int mode) {
 
 static int sys_faccessat2(int dirfd, const char *pathname, int mode, int flags) {
     char *path;
+    vfs_node_t *base __attribute__((cleanup(release_at_base))) = NULL;
     vfs_node_t *node;
     int result;
     int fd_node;
@@ -628,13 +630,13 @@ static int sys_faccessat2(int dirfd, const char *pathname, int mode, int flags) 
     if ((mode & ~7) || (flags & ~(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_EACCESS)))
         return -EINVAL;
     if (!current_task) return -ESRCH;
-    result = resolve_at_path_alloc(dirfd, pathname, flags & AT_EMPTY_PATH, &path);
+    result = resolve_at_path_alloc(dirfd, pathname, flags & AT_EMPTY_PATH, &path, &base);
     if (result < 0) return result;
 
     real_ids = !(flags & AT_EACCESS);
     fd_node = !*path && dirfd != AT_FDCWD;
     node = fd_node ? at_fd_node(dirfd) :
-        vfs_namei_access(*path ? path : ".", !(flags & AT_SYMLINK_NOFOLLOW),
+        vfs_resolve_at(base, *path ? path : ".", !(flags & AT_SYMLINK_NOFOLLOW),
                          real_ids, &result);
     kfree(path);
     if (!node) return fd_node ? -EBADF : result;
@@ -647,8 +649,7 @@ static int sys_faccessat2(int dirfd, const char *pathname, int mode, int flags) 
                  !(node->mask & 0111) ? -EACCES : 0;
     else
         result = vfs_check_perm_ids(node, mode, real_ids);
-    if (fd_node) vfs_close(node);
-    else vfs_release(node);
+    vfs_unpin(node);
     return result;
 }
 
@@ -659,6 +660,7 @@ int syscall_faccessat(int dirfd, const char *pathname, int mode) {
 int vfs_stat_path(int dirfd, const char *pathname, struct kernel_stat *st,
                   int flags) {
     char *path;
+    vfs_node_t *base __attribute__((cleanup(release_at_base))) = NULL;
     vfs_node_t *node;
     uint64_t perms;
     uint64_t mode;
@@ -671,21 +673,20 @@ int vfs_stat_path(int dirfd, const char *pathname, struct kernel_stat *st,
         if (dirfd != AT_FDCWD) return vfs_fd_stat(dirfd, st);
         path = NULL;
     } else {
-        error = resolve_at_path_alloc(dirfd, pathname, flags & AT_EMPTY_PATH, &path);
+        error = resolve_at_path_alloc(dirfd, pathname, flags & AT_EMPTY_PATH, &path, &base);
         if (error < 0) return error;
     }
     if (path && !*path && dirfd != AT_FDCWD) {
         kfree(path);
         return vfs_fd_stat(dirfd, st);
     }
-    node = vfs_namei_error(path && *path ? path : ".",
-                           !(flags & AT_SYMLINK_NOFOLLOW), &error);
+    node = vfs_resolve_at(base, path && *path ? path : ".",
+                          !(flags & AT_SYMLINK_NOFOLLOW), 0, &error);
     kfree(path);
     if (!node) return error;
 
     memset(st, 0, sizeof(struct kernel_stat));
     
-    st->st_dev = 1;
     st->st_ino = node->inode ? node->inode : 1;
 
     perms = 0;
@@ -717,10 +718,13 @@ int vfs_stat_path(int dirfd, const char *pathname, struct kernel_stat *st,
     st->st_size = node->length;
     st->st_blksize = 4096;
     st->st_atim.tv_sec = node->atime;
+    st->st_atim.tv_nsec = node->atime_nsec;
     st->st_mtim.tv_sec = node->mtime;
+    st->st_mtim.tv_nsec = node->mtime_nsec;
     st->st_ctim.tv_sec = node->ctime;
+    st->st_ctim.tv_nsec = node->ctime_nsec;
     
-    vfs_release(node);
+    vfs_unpin(node);
     return 0;
 }
 
@@ -742,13 +746,13 @@ int syscall_fstatat(int dirfd, const char *pathname, uint64_t statbuf,
 static int sys_utimensat(int dirfd, const char *pathname,
                          const at_timespec_t *times, int flags) {
     char *path;
+    vfs_node_t *base __attribute__((cleanup(release_at_base))) = NULL;
     char first;
     vfs_node_t *node;
     at_timespec_t requested[2];
     uint64_t now_ns;
-    uint64_t now;
-    uint64_t atime;
-    uint64_t mtime;
+    vfs_time_t timestamps[3];
+    int i;
     int explicit_time;
     int have_requested;
     int empty_path;
@@ -771,11 +775,6 @@ static int sys_utimensat(int dirfd, const char *pathname,
             return -EINVAL;
         explicit_time = requested[0].tv_nsec != UTIME_NOW ||
                         requested[1].tv_nsec != UTIME_NOW;
-        if ((requested[0].tv_nsec != UTIME_NOW &&
-             requested[0].tv_nsec != UTIME_OMIT && requested[0].tv_sec < 0) ||
-            (requested[1].tv_nsec != UTIME_NOW &&
-             requested[1].tv_nsec != UTIME_OMIT && requested[1].tv_sec < 0))
-            return -EOVERFLOW;
     }
     empty_path = !pathname;
     if (pathname && (flags & AT_EMPTY_PATH)) {
@@ -787,12 +786,12 @@ static int sys_utimensat(int dirfd, const char *pathname,
         if (!node) return -EBADF;
     } else if (empty_path) {
         if (!pathname && !(flags & AT_EMPTY_PATH)) return -EFAULT;
-        node = vfs_namei_error(".", 1, &result);
+        node = vfs_resolve_at(NULL, ".", 1, 0, &result);
         if (!node) return result;
     } else {
-        result = resolve_at_path_alloc(dirfd, pathname, 0, &path);
+        result = resolve_at_path_alloc(dirfd, pathname, 0, &path, &base);
         if (result < 0) return result;
-        node = vfs_namei_error(path, !(flags & AT_SYMLINK_NOFOLLOW), &result);
+        node = vfs_resolve_at(base, path, !(flags & AT_SYMLINK_NOFOLLOW), 0, &result);
         kfree(path);
         if (!node) return result;
     }
@@ -808,25 +807,21 @@ static int sys_utimensat(int dirfd, const char *pathname,
         }
     }
     if (timekeeping_get_ns(0, &now_ns) != 0) now_ns = 0;
-    now = now_ns / 1000000000ULL;
-    atime = node->atime;
-    mtime = node->mtime;
-    if (!have_requested) {
-        atime = now;
-        mtime = now;
-    } else {
-        if (requested[0].tv_nsec == UTIME_NOW) atime = now;
-        else if (requested[0].tv_nsec != UTIME_OMIT)
-            atime = (uint64_t)requested[0].tv_sec;
-        if (requested[1].tv_nsec == UTIME_NOW) mtime = now;
-        else if (requested[1].tv_nsec != UTIME_OMIT)
-            mtime = (uint64_t)requested[1].tv_sec;
+    timestamps[2].sec = now_ns / 1000000000ULL;
+    timestamps[2].nsec = now_ns % 1000000000ULL;
+    for (i = 0; i < 2; i++) {
+        if (!have_requested || requested[i].tv_nsec == UTIME_NOW) {
+            timestamps[i] = timestamps[2];
+        } else {
+            timestamps[i].sec = requested[i].tv_sec;
+            timestamps[i].nsec = requested[i].tv_nsec == UTIME_OMIT ?
+                                 VFS_TIME_OMIT : (uint32_t)requested[i].tv_nsec;
+        }
     }
-    result = vfs_set_times(node, atime, mtime, now);
+    result = vfs_set_times(node, timestamps);
     if (result == -1) result = -EIO;
 out:
-    if (empty_path && dirfd != AT_FDCWD) vfs_close(node);
-    else vfs_release(node);
+    vfs_unpin(node);
     return result;
 }
 

@@ -18,6 +18,7 @@ typedef struct pipe {
     uint64_t write_sequence;
     int readers;
     int writers;
+    int read_reserved;
     wait_queue_t read_waitq;
     wait_queue_t write_waitq;
     spinlock_t lock;

@@ -43,6 +43,7 @@
 #define LEBIRUN_SYSCALL_FLAG 0x80000000
 
 #define SYS_EXIT     (0 | LEBIRUN_SYSCALL_FLAG)
+#define SYS_EXIT_GROUP (362 | LEBIRUN_SYSCALL_FLAG)
 #define SYS_WRITE    (1 | LEBIRUN_SYSCALL_FLAG)
 #define SYS_GETPID   (2 | LEBIRUN_SYSCALL_FLAG)
 #define SYS_READ     (3 | LEBIRUN_SYSCALL_FLAG)
@@ -209,6 +210,7 @@ extern void __stdio_exit(void);
 
 void _exit(int status) {
     __stdio_exit();
+    syscall1(SYS_EXIT_GROUP, status);
     syscall1(SYS_EXIT, status);
     __builtin_unreachable();
 }
@@ -1413,7 +1415,7 @@ void cfmakeraw(void *termios_p) {
 #define SYS_SHMDT (240 | LEBIRUN_SYSCALL_FLAG)
 #define SYS_SHMCTL (241 | LEBIRUN_SYSCALL_FLAG)
 #define SYS_SHM_OPEN (242 | LEBIRUN_SYSCALL_FLAG)
-#define SYS_SHM_UNLINK (243 | LEBIRUN_SYSCALL_FLAG)
+#define SYS_SHM_UNLINK (363 | LEBIRUN_SYSCALL_FLAG)
 
 #define SYS_DLOPEN (244 | LEBIRUN_SYSCALL_FLAG)
 #define SYS_DLSYM (245 | LEBIRUN_SYSCALL_FLAG)

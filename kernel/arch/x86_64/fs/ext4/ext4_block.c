@@ -616,6 +616,20 @@ static void ext4_sort_dirty_indices(ext4_fs_t *fs, uint32_t *indices,
     }
 }
 
+void ext4_wait_file_blocks(ext4_fs_t *fs, uint64_t block, uint64_t count) {
+    ext4_io_wait(fs, block, count);
+}
+
+int ext4_write_cached_block(ext4_fs_t *fs, uint64_t block) {
+    int index;
+
+    index = find_cache_entry(fs, block);
+    if (index < 0 || !fs->block_cache[index].dirty) return 0;
+    if (ext4_write_block(fs, block, fs->block_cache[index].data) < 0) return -1;
+    fs->block_cache[index].dirty = false;
+    return 0;
+}
+
 int ext4_sync_blocks(ext4_fs_t *fs) {
     int errors = 0;
     int dirty_count = 0;

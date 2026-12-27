@@ -4,39 +4,41 @@
 #include <lebirun/common.h>
 #include <string.h>
 
-static int user_page_fault_in(uint64_t address, int access) {
+static int user_page_fault_in_locked(task_t *task, uint64_t address, int access) {
     uint64_t flags;
     int ok;
 
-    task_vm_lock(current_task);
-    flags = vmm_get_flags_in_pml4(current_task->pml4_phys, address);
+    flags = vmm_get_flags_in_pml4(task->pml4_phys, address);
     ok = 1;
     if (!(flags & VMM_PTE_PRESENT)) {
-        ok = task_handle_file_page_fault(current_task, address) ||
-             task_handle_anon_page_fault(current_task, address,
+        ok = task_handle_file_page_fault(task, address) ||
+             task_handle_anon_page_fault(task, address,
                                          (access & UACCESS_WRITE) != 0) ||
-             task_map_stack_fault(current_task, address,
+             task_map_stack_fault(task, address,
                                   address & ~(PAGE_SIZE - 1));
-        flags = vmm_get_flags_in_pml4(current_task->pml4_phys, address);
+        flags = vmm_get_flags_in_pml4(task->pml4_phys, address);
     }
     if (ok && (access & UACCESS_WRITE) && !(flags & VMM_PTE_WRITE) &&
         (flags & VMM_PTE_COW)) {
-        ok = cow_handle_fault(address, current_task->pml4_phys) == 1;
-        flags = vmm_get_flags_in_pml4(current_task->pml4_phys, address);
+        ok = cow_handle_fault(address, task->pml4_phys) == 1;
+        flags = vmm_get_flags_in_pml4(task->pml4_phys, address);
     }
     if (ok && (access & UACCESS_WRITE) && !(flags & VMM_PTE_WRITE))
-        ok = task_handle_file_write_fault(current_task, address);
-    task_vm_unlock(current_task);
+        ok = task_handle_file_write_fault(task, address);
     return ok;
 }
 
 static int user_page_access_ok(uint64_t address, int access) {
     uint64_t flags;
+    int ok;
 
     flags = vmm_get_flags_in_pml4(current_task->pml4_phys, address);
     if (!(flags & VMM_PTE_PRESENT) ||
         ((access & UACCESS_WRITE) && !(flags & VMM_PTE_WRITE))) {
-        if (!user_page_fault_in(address, access)) return 0;
+        task_vm_lock(current_task);
+        ok = user_page_fault_in_locked(current_task, address, access);
+        task_vm_unlock(current_task);
+        if (!ok) return 0;
         flags = vmm_get_flags_in_pml4(current_task->pml4_phys, address);
     }
     if (!(flags & VMM_PTE_PRESENT) || !(flags & VMM_PTE_USER)) return 0;
@@ -178,6 +180,35 @@ int copy_to_user(void *dest, const void *src, size_t size) {
     if (!src) return -1;
     return user_copy((uint64_t)(uintptr_t)dest, (void *)src, size,
                      UACCESS_WRITE, 1);
+}
+
+int copy_to_user_nofault(void *dest, const void *src, size_t size) {
+    if (!src) return -1;
+    return user_copy((uint64_t)(uintptr_t)dest, (void *)src, size,
+                     UACCESS_WRITE, 0);
+}
+
+int copy_to_task_user_locked(task_t *task, void *dest, const void *src, size_t size) {
+    uint64_t address;
+    size_t chunk;
+    const uint8_t *bytes;
+
+    address = (uint64_t)(uintptr_t)dest;
+    bytes = src;
+    if (!task || !src || address < PAGE_SIZE || address >= KERNEL_VMA ||
+        size > KERNEL_VMA - address) return -1;
+    while (size) {
+        chunk = PAGE_SIZE - (address & (PAGE_SIZE - 1));
+        if (chunk > size) chunk = size;
+        if (vmm_copy_user_page(task->pml4_phys, address, (void *)bytes, chunk, 1) < 0 &&
+            (!user_page_fault_in_locked(task, address, UACCESS_WRITE) ||
+             vmm_copy_user_page(task->pml4_phys, address, (void *)bytes, chunk, 1) < 0))
+            return -1;
+        address += chunk;
+        bytes += chunk;
+        size -= chunk;
+    }
+    return 0;
 }
 
 int clear_user(void *dest, size_t size) {

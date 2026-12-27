@@ -88,6 +88,11 @@ uint64_t timekeeping_monotonic_ns(void)
     return 100;
 }
 
+uint64_t timekeeping_realtime_ns(void)
+{
+    return 100;
+}
+
 uint64_t pit_get_frequency(void)
 {
     return 3000;

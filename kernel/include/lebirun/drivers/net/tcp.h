@@ -10,6 +10,7 @@ void tcp_tick(void);
 tcp_socket_t *tcp_socket_create(void);
 void tcp_socket_close(tcp_socket_t *sock);
 int tcp_listen(uint16_t port, int backlog);
+int tcp_update_listen(uint16_t port, int backlog);
 void tcp_unlisten(uint16_t port);
 tcp_socket_t *tcp_accept(uint16_t port);
 int tcp_accept_pending(uint16_t port);

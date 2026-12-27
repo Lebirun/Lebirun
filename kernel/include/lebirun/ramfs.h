@@ -43,6 +43,9 @@ typedef struct ramfs_node {
     uint64_t atime;
     uint64_t mtime;
     uint64_t ctime;
+    uint32_t atime_nsec;
+    uint32_t mtime_nsec;
+    uint32_t ctime_nsec;
     uint32_t seals;
     uint8_t is_memfd;
     mutex_t lock;
@@ -88,8 +91,7 @@ int ramfs_rename(const char *old_path, const char *new_path, unsigned int flags)
 int ramfs_err_to_errno(int r);
 int ramfs_chmod(const char *path, uint64_t mode);
 int ramfs_chown(const char *path, uint64_t uid, uint64_t gid);
-int ramfs_set_times_node(vfs_node_t *node, uint64_t atime, uint64_t mtime,
-                         uint64_t ctime);
+int ramfs_set_times_node(vfs_node_t *node, const vfs_time_t times[3]);
 int ramfs_mknod_node(vfs_node_t *parent, const char *name, uint64_t mode);
 int ramfs_exchange_nodes(vfs_node_t *old_parent, const char *old_name,
                          vfs_node_t *new_parent, const char *new_name);
@@ -99,11 +101,12 @@ ramfs_node_t *ramfs_get_root(void);
 ramfs_node_t *ramfs_find_node(const char *path);
 int ramfs_get_stats(ramfs_stats_t *stats);
 
-vfs_node_t *ramfs_create_memfd(const char *name);
+vfs_node_t *ramfs_create_memfd(const char *name, int allow_sealing);
 int ramfs_node_add_seals(vfs_node_t *node, uint32_t seals);
 int ramfs_node_get_seals(vfs_node_t *node, uint32_t *out);
 uint64_t ramfs_node_link_count(vfs_node_t *node);
 int ramfs_node_has_seal(vfs_node_t *node, uint32_t seal);
+int ramfs_mount_busy(vfs_node_t *root);
 int ramfs_allocate_range(vfs_node_t *node, uint64_t offset, uint64_t end, int keep_size);
 int ramfs_zero_range(vfs_node_t *node, uint64_t offset, uint64_t length);
 

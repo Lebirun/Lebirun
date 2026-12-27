@@ -578,6 +578,7 @@ static int ext4_vfs_set_ids_mode(vfs_node_t *node, uint64_t mode,
     }
     node->ctime = EXT4_INODE_SET_TIME(priv->fs, &ic->inode, i_ctime,
                                       timekeeping_realtime_ns() / 1000000000ULL);
+    node->ctime_nsec = 0;
     ext4_mark_inode_dirty(ic);
     ext4_release_inode(ic);
     mutex_unlock(&priv->fs->lock);
@@ -619,6 +620,7 @@ static const vfs_node_ops_t ext4_node_ops = {
     .chmod = ext4_vfs_chmod,
     .chown = ext4_vfs_chown,
     .readdir_next = ext4_vfs_readdir_next,
+    .set_times = ext4_set_times_node,
     .stat_usage = ext4_vfs_stat_usage
 };
 
@@ -667,8 +669,14 @@ static vfs_node_t *ext4_create_vfs_node(ext4_fs_t *fs, uint32_t ino, const char 
     node->uid = ic->inode.i_uid | (uint32_t)ic->inode.i_uid_high << 16;
     node->gid = ic->inode.i_gid | (uint32_t)ic->inode.i_gid_high << 16;
     node->atime = EXT4_INODE_GET_TIME(fs, &ic->inode, i_atime);
+    node->atime_nsec = ext4_inode_get_nsec(fs, &ic->inode,
+        offsetof(ext4_inode_t, i_atime_extra));
     node->mtime = EXT4_INODE_GET_TIME(fs, &ic->inode, i_mtime);
+    node->mtime_nsec = ext4_inode_get_nsec(fs, &ic->inode,
+        offsetof(ext4_inode_t, i_mtime_extra));
     node->ctime = EXT4_INODE_GET_TIME(fs, &ic->inode, i_ctime);
+    node->ctime_nsec = ext4_inode_get_nsec(fs, &ic->inode,
+        offsetof(ext4_inode_t, i_ctime_extra));
 
     mode = ic->inode.i_mode;
     node->mask = mode & 07777;
@@ -750,7 +758,11 @@ static uint64_t ext4_vfs_write(vfs_node_t *node, uint64_t offset, uint64_t size,
         if (ic) {
             node->length = ext4_inode_get_size(&ic->inode);
             node->mtime = EXT4_INODE_GET_TIME(priv->fs, &ic->inode, i_mtime);
+            node->mtime_nsec = ext4_inode_get_nsec(priv->fs, &ic->inode,
+                offsetof(ext4_inode_t, i_mtime_extra));
             node->ctime = EXT4_INODE_GET_TIME(priv->fs, &ic->inode, i_ctime);
+            node->ctime_nsec = ext4_inode_get_nsec(priv->fs, &ic->inode,
+                offsetof(ext4_inode_t, i_ctime_extra));
             ext4_release_inode(ic);
         }
     }
@@ -795,7 +807,11 @@ uint64_t ext4_transfer_write(vfs_node_t *node, uint64_t offset,
         if (ic) {
             node->length = ext4_inode_get_size(&ic->inode);
             node->mtime = EXT4_INODE_GET_TIME(priv->fs, &ic->inode, i_mtime);
+            node->mtime_nsec = ext4_inode_get_nsec(priv->fs, &ic->inode,
+                offsetof(ext4_inode_t, i_mtime_extra));
             node->ctime = EXT4_INODE_GET_TIME(priv->fs, &ic->inode, i_ctime);
+            node->ctime_nsec = ext4_inode_get_nsec(priv->fs, &ic->inode,
+                offsetof(ext4_inode_t, i_ctime_extra));
             ext4_release_inode(ic);
         }
     }
@@ -1026,71 +1042,35 @@ static int ext4_vfs_create(vfs_node_t *parent, const char *name, uint64_t flags)
     return 0;
 }
 
-static int ext4_split_vfs_path(const char *path, char **parent_out,
-                               char name[EXT4_NAME_LEN + 1]) {
-    char *parent;
-    char *split_name;
-    size_t name_length;
-
-    if (!path || !parent_out || !name) return -1;
-    if (vfs_split_path_alloc(path, &parent, &split_name) != 0) return -1;
-    name_length = strlen(split_name);
-    if (name_length > EXT4_NAME_LEN) {
-        kfree(parent);
-        kfree(split_name);
-        return -1;
-    }
-    memcpy(name, split_name, name_length + 1);
-    kfree(split_name);
-    *parent_out = parent;
-    return 0;
-}
-
-int ext4_vfs_symlink_node(const char *target, const char *linkpath, uint64_t flags) {
-    char *parent_path;
-    char name[EXT4_NAME_LEN + 1];
+int ext4_vfs_symlink_node(vfs_node_t *parent, const char *name, const char *target) {
     size_t target_len;
-    vfs_node_t *parent;
     ext4_vfs_private_t *priv;
     int ino;
     uint64_t written;
     int ret;
-    (void)flags;
 
-    if (!target || !linkpath) return -1;
+    if (!parent || parent->ops != &ext4_node_ops || !parent->private_data)
+        return -EOPNOTSUPP;
     target_len = strlen(target);
-    if (target_len == 0 || target_len > 0x7FFFFFFFu) return -1;
-    if (ext4_split_vfs_path(linkpath, &parent_path, name) != 0) return -1;
-    parent = vfs_namei(parent_path);
-    kfree(parent_path);
-    if (!parent) return -1;
-    if (!parent->ops || parent->ops->create != ext4_vfs_create ||
-        !parent->private_data) {
-        vfs_release(parent);
-        return -1;
-    }
-
-    priv = (ext4_vfs_private_t *)parent->private_data;
-    ret = -1;
-    if (priv->fs->read_only) {
-        vfs_release(parent);
-        return -1;
-    }
+    if (!target_len || target_len > INT32_MAX) return -EINVAL;
+    if (strlen(name) > EXT4_NAME_LEN) return -ENAMETOOLONG;
+    priv = parent->private_data;
+    if (priv->fs->read_only) return -EROFS;
     mutex_lock(&priv->fs->lock);
     ino = ext4_create_owned_file(priv->fs, priv->ino, name, EXT4_S_IFLNK | 0777,
                                  current_task ? current_task->euid : 0,
                                  current_task ? current_task->egid : 0);
+    ret = ino;
     if (ino >= 0) {
         written = ext4_file_write(priv->fs, (uint32_t)ino, 0,
-                                        target_len, (const uint8_t *)target);
-        if (written == target_len) {
-            ret = 0;
-        } else {
+                                  target_len, (const uint8_t *)target);
+        ret = 0;
+        if (written != target_len) {
             ext4_unlink_file(priv->fs, priv->ino, name);
+            ret = -EIO;
         }
     }
     mutex_unlock(&priv->fs->lock);
-    vfs_release(parent);
     return ret;
 }
 
@@ -1175,7 +1155,11 @@ static int ext4_vfs_truncate(vfs_node_t *node, uint64_t length) {
         ic = ext4_get_inode(priv->fs, priv->ino);
         if (ic) {
             node->mtime = EXT4_INODE_GET_TIME(priv->fs, &ic->inode, i_mtime);
+            node->mtime_nsec = ext4_inode_get_nsec(priv->fs, &ic->inode,
+                offsetof(ext4_inode_t, i_mtime_extra));
             node->ctime = EXT4_INODE_GET_TIME(priv->fs, &ic->inode, i_ctime);
+            node->ctime_nsec = ext4_inode_get_nsec(priv->fs, &ic->inode,
+                offsetof(ext4_inode_t, i_ctime_extra));
             ext4_release_inode(ic);
         }
     }
@@ -1736,6 +1720,59 @@ int ext4_sync_data(ext4_fs_t *fs) {
     return 0;
 }
 
+int ext4_sync_file_range(vfs_node_t *node, uint64_t start, uint64_t end,
+                          unsigned int flags) {
+    ext4_vfs_private_t *priv;
+    ext4_inode_cache_t *inode;
+    ext4_fs_t *fs;
+    uint64_t block;
+    uint64_t limit;
+    uint64_t physical;
+    uint64_t available;
+    uint32_t run;
+    uint32_t index;
+    int result;
+
+    priv = node->private_data;
+    if (!priv) return -EIO;
+    fs = priv->fs;
+    mutex_lock(&fs->lock);
+    inode = ext4_get_inode(fs, priv->ino);
+    if (!inode) {
+        mutex_unlock(&fs->lock);
+        return -EIO;
+    }
+    limit = ext4_inode_get_size(&inode->inode);
+    if (end > limit) end = limit;
+    result = 0;
+    if (start < end) {
+        block = start / fs->block_size;
+        limit = (end - 1) / fs->block_size + 1;
+        while (block < limit && !result) {
+            available = limit - block;
+            run = ext4_inode_get_run(fs, &inode->inode, block,
+                available > UINT32_MAX ? UINT32_MAX : (uint32_t)available, &physical);
+            if (!run) {
+                result = -EIO;
+                break;
+            }
+            if (physical && (flags & 7u))
+                ext4_wait_file_blocks(fs, physical, run);
+            if (physical && (flags & 2u)) {
+                for (index = 0; index < run; index++) {
+                    if (ext4_write_cached_block(fs, physical + index) == 0) continue;
+                    result = -EIO;
+                    break;
+                }
+            }
+            block += run;
+        }
+    }
+    ext4_release_inode(inode);
+    mutex_unlock(&fs->lock);
+    return result;
+}
+
 int ext4_sync_node(vfs_node_t *node, int data_only) {
     ext4_fs_t *fs;
     int ret;
@@ -1752,8 +1789,7 @@ int ext4_sync_node(vfs_node_t *node, int data_only) {
     return ret;
 }
 
-int ext4_set_times_node(vfs_node_t *node, uint64_t atime, uint64_t mtime,
-                        uint64_t ctime) {
+int ext4_set_times_node(vfs_node_t *node, const vfs_time_t times[3]) {
     ext4_vfs_private_t *priv;
     ext4_inode_cache_t *ic;
 
@@ -1766,11 +1802,27 @@ int ext4_set_times_node(vfs_node_t *node, uint64_t atime, uint64_t mtime,
         mutex_unlock(&priv->fs->lock);
         return -1;
     }
-    if (atime != node->atime)
-        node->atime = EXT4_INODE_SET_TIME(priv->fs, &ic->inode, i_atime, (int64_t)atime);
-    if (mtime != node->mtime)
-        node->mtime = EXT4_INODE_SET_TIME(priv->fs, &ic->inode, i_mtime, (int64_t)mtime);
-    node->ctime = EXT4_INODE_SET_TIME(priv->fs, &ic->inode, i_ctime, (int64_t)ctime);
+    if (times[0].nsec != VFS_TIME_OMIT) {
+        node->atime = ext4_inode_set_time_nsec(priv->fs, &ic->inode, times[0].sec,
+            times[0].nsec, offsetof(ext4_inode_t, i_atime),
+            offsetof(ext4_inode_t, i_atime_extra));
+        node->atime_nsec = ext4_inode_get_nsec(priv->fs, &ic->inode,
+            offsetof(ext4_inode_t, i_atime_extra));
+    }
+    if (times[1].nsec != VFS_TIME_OMIT) {
+        node->mtime = ext4_inode_set_time_nsec(priv->fs, &ic->inode, times[1].sec,
+            times[1].nsec, offsetof(ext4_inode_t, i_mtime),
+            offsetof(ext4_inode_t, i_mtime_extra));
+        node->mtime_nsec = ext4_inode_get_nsec(priv->fs, &ic->inode,
+            offsetof(ext4_inode_t, i_mtime_extra));
+    }
+    if (times[2].nsec != VFS_TIME_OMIT) {
+        node->ctime = ext4_inode_set_time_nsec(priv->fs, &ic->inode, times[2].sec,
+            times[2].nsec, offsetof(ext4_inode_t, i_ctime),
+            offsetof(ext4_inode_t, i_ctime_extra));
+        node->ctime_nsec = ext4_inode_get_nsec(priv->fs, &ic->inode,
+            offsetof(ext4_inode_t, i_ctime_extra));
+    }
     ext4_mark_inode_dirty(ic);
     ext4_release_inode(ic);
     mutex_unlock(&priv->fs->lock);

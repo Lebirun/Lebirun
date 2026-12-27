@@ -76,35 +76,60 @@ static int copy_wait_usage(uint64_t usage_ptr, const task_wait_result_t *event) 
     usage.ru_majflt = event->majflt;
     usage.ru_nvcsw = event->nvcsw;
     usage.ru_nivcsw = event->nivcsw;
-    return copy_to_user((void *)(uintptr_t)usage_ptr, &usage, sizeof(usage)) < 0 ?
+    return copy_to_user_nofault((void *)(uintptr_t)usage_ptr, &usage, sizeof(usage)) < 0 ?
            -EFAULT : 0;
+}
+
+struct wait_output {
+    void *info;
+    uint64_t usage;
+};
+
+static int prepare_wait_output(const struct wait_output *output, size_t size) {
+    if (output->info) {
+        if (!user_access_ok(output->info, size, UACCESS_WRITE)) return -EFAULT;
+        user_access_end();
+    }
+    if (output->usage) {
+        if (!user_access_ok((void *)(uintptr_t)output->usage, sizeof(struct rusage),
+                            UACCESS_WRITE)) return -EFAULT;
+        user_access_end();
+    }
+    return 0;
+}
+
+static int report_wait4(pid_t pid, const task_wait_result_t *event, void *context) {
+    struct wait_output *output;
+    int status;
+
+    (void)pid;
+    output = context;
+    status = wait_status_from_exit_code(event->status);
+    if (output->info && copy_to_user_nofault(output->info, &status, sizeof(status)) < 0)
+        return -EFAULT;
+    return copy_wait_usage(output->usage, event);
 }
 
 static int sys_wait4(int pid, const char *status_ptr, int options,
                      uint64_t usage_ptr) {
-    task_wait_result_t event;
+    struct wait_output output;
     pid_t pgid;
-    int status;
-    int result;
 
     if (!current_task) return -ESRCH;
-    if (options & ~(TASK_WNOHANG | TASK_WSTOPPED | TASK_WCONTINUED | 0xe0000000U))
+    if (options & ~(TASK_WNOHANG | TASK_WSTOPPED | TASK_WCONTINUED |
+                    TASK_WALL | TASK_WCLONE | TASK_WNOTHREAD))
         return -EINVAL;
-    options &= TASK_WNOHANG | TASK_WSTOPPED | TASK_WCONTINUED;
     pgid = 0;
     if (pid == 0) pgid = current_task->pgid ? current_task->pgid : current_task->pid;
     if (pid < -1) {
         if (pid == INT32_MIN) return -ESRCH;
         pgid = -pid;
     }
-    result = task_wait_child(pid, pgid, options | TASK_WEXITED | TASK_WTRACE,
-                             &event);
-    if (result <= 0) return result;
-    status = wait_status_from_exit_code(event.status);
-    if (status_ptr && copy_to_user((void *)status_ptr, &status, sizeof(status)) < 0)
-        return -EFAULT;
-    if (copy_wait_usage(usage_ptr, &event) < 0) return -EFAULT;
-    return result;
+    output.info = (void *)status_ptr;
+    output.usage = usage_ptr;
+    if (prepare_wait_output(&output, sizeof(int)) < 0) return -EFAULT;
+    return task_wait_child(pid, pgid, options | TASK_WEXITED | TASK_WTRACE,
+                           report_wait4, &output);
 }
 
 static int sys_waitpid(int pid, const char *status_ptr, int options) {
@@ -122,6 +147,36 @@ struct siginfo_k {
     int _pad[25];
 };
 
+static int report_waitid(pid_t pid, const task_wait_result_t *event, void *context) {
+    struct wait_output *output;
+    struct siginfo_k info;
+    uint64_t exit_code;
+
+    output = context;
+    if (copy_wait_usage(output->usage, event) < 0) return -EFAULT;
+    if (!output->info) return 0;
+    memset(&info, 0, sizeof(info));
+    info.si_signo = 17;
+    info.si_pid = pid;
+    info.si_uid = (int)event->uid;
+    exit_code = event->status;
+    if (exit_code & TASK_WAIT_CONTINUED) {
+        info.si_code = 6;
+        info.si_status = 18;
+    } else if (exit_code & TASK_WAIT_STOPPED) {
+        info.si_code = (exit_code & TASK_WAIT_TRAPPED) ? 4 : 5;
+        info.si_status = (int)(exit_code & 0xFF);
+    } else if (exit_code & TASK_EXIT_SIGNAL) {
+        info.si_code = (exit_code & TASK_WAIT_CORE) ? 3 : 2;
+        info.si_status = (int)(exit_code & 0x7F);
+    } else {
+        info.si_code = 1;
+        info.si_status = (int)(exit_code & 0xFF);
+    }
+    return copy_to_user_nofault(output->info, &info, sizeof(info)) < 0 ?
+           -EFAULT : 0;
+}
+
 static int sys_waitid(int idtype, const char *id_ptr, uint64_t infop,
                       int options, uint64_t usage_ptr) {
     int id;
@@ -129,15 +184,15 @@ static int sys_waitid(int idtype, const char *id_ptr, uint64_t infop,
     pid_t pgid;
     int r;
     int nonblocking;
-    uint64_t exit_code;
-    task_wait_result_t event;
+    struct wait_output output;
     struct siginfo_k local_info;
 
     id = (int)(uintptr_t)id_ptr;
     if (!current_task) return -ESRCH;
     if (!(options & (TASK_WEXITED | TASK_WSTOPPED | TASK_WCONTINUED)) ||
         (options & ~(TASK_WEXITED | TASK_WSTOPPED | TASK_WCONTINUED |
-                     TASK_WNOHANG | TASK_WNOWAIT))) return -EINVAL;
+                     TASK_WNOHANG | TASK_WNOWAIT | TASK_WALL | TASK_WCLONE |
+                     TASK_WNOTHREAD))) return -EINVAL;
     pgid = 0;
     nonblocking = 0;
     if (idtype == P_PID) {
@@ -156,33 +211,17 @@ static int sys_waitid(int idtype, const char *id_ptr, uint64_t infop,
     } else {
         return -EINVAL;
     }
-    r = task_wait_child(pid, pgid, options | (nonblocking ? TASK_WNOHANG : 0), &event);
+    output.info = (void *)(uintptr_t)infop;
+    output.usage = usage_ptr;
+    if (prepare_wait_output(&output, sizeof(local_info)) < 0) return -EFAULT;
+    r = task_wait_child(pid, pgid, options | (nonblocking ? TASK_WNOHANG : 0),
+                        report_waitid, &output);
     if (r < 0) return r;
-    if (!r && nonblocking) return -EAGAIN;
-    if (r > 0 && copy_wait_usage(usage_ptr, &event) < 0) return -EFAULT;
+    if (r) return 0;
+    if (nonblocking) return -EAGAIN;
     memset(&local_info, 0, sizeof(local_info));
-    if (r > 0) {
-        local_info.si_signo = 17;
-        local_info.si_pid = r;
-        local_info.si_uid = (int)event.uid;
-        exit_code = event.status;
-        if (exit_code & TASK_WAIT_CONTINUED) {
-            local_info.si_code = 6;
-            local_info.si_status = 18;
-        } else if (exit_code & TASK_WAIT_STOPPED) {
-            local_info.si_code = 5;
-            local_info.si_status = (int)(exit_code & 0xFF);
-        } else if (exit_code & TASK_EXIT_SIGNAL) {
-            local_info.si_code = (exit_code & TASK_WAIT_CORE) ? 3 : 2;
-            local_info.si_status = (int)(exit_code & 0x7F);
-        } else {
-            local_info.si_code = 1;
-            local_info.si_status = (int)(exit_code & 0xFF);
-        }
-    }
-    if (infop && copy_to_user((void *)(uintptr_t)infop, &local_info,
-                              sizeof(local_info)) < 0) return -EFAULT;
-    return 0;
+    return output.info && copy_to_user(output.info, &local_info, sizeof(local_info)) < 0 ?
+           -EFAULT : 0;
 }
 
 static int sys_kill(int pid, const char *sig_arg, int unused) {
@@ -200,7 +239,7 @@ static int sys_fork(int unused, const char *unused2, int unused3) {
         printf("sys_fork: no registers pointer\n");
         return -EAGAIN;
     }
-    result = (int)task_fork(regs, 0, 0, 0, NULL, NULL);
+    result = (int)task_fork(regs, 0, 0, current_task->tls_base, NULL, NULL, 17);
     return result;
 }
 
@@ -246,8 +285,13 @@ static int sys_exec(uint64_t bin_ptr, const char *size_ptr, int unused) {
 }
 
 static int sys_vfork(int unused1, const char *unused2, int unused3) {
+    registers_t *regs;
+
     (void)unused1; (void)unused2; (void)unused3;
-    return sys_fork(0, NULL, 0);
+    regs = current_task ? current_task->syscall_frame : NULL;
+    if (!regs) return -EAGAIN;
+    return (int)task_fork(regs, 2 | TASK_FORK_VFORK, 0,
+                           current_task->tls_base, NULL, NULL, 17);
 }
 
 static int sys_clone(int flags, const char *child_stack, int *parent_tid,
@@ -262,17 +306,22 @@ static int sys_clone(int flags, const char *child_stack, int *parent_tid,
     if ((flags & 0x00010000) && !(flags & 0x00000800)) return -EINVAL;
     if (!(flags & 0x00080000)) tls_base = current_task->tls_base;
     if (!(flags & 0x00100000)) parent_tid = NULL;
-    if (!(flags & 0x00200000)) child_tid = NULL;
+    if (!(flags & (0x00200000 | 0x01000000))) child_tid = NULL;
+    if ((flags & 255) > 64 || ((flags & 0x00010000) && (flags & 255)))
+        return -EINVAL;
     share_address_space = !(flags & 0x00000100) ? 0 :
                           (flags & 0x00000800) ? 1 : 2;
-    if (share_address_space &&
-        (!child_stack || (uint64_t)(uintptr_t)child_stack < 0x1000 ||
+    if (share_address_space && !child_stack && !(flags & 0x00004000)) return -EFAULT;
+    if (child_stack && ((uint64_t)(uintptr_t)child_stack < 0x1000 ||
          (uint64_t)(uintptr_t)child_stack >= KERNEL_VMA)) return -EFAULT;
     return (int)task_fork(regs, share_address_space |
-                          ((flags & 0x00000400) ? 4 : 0) |
-                          (share_address_space && (flags & 0x00010000) ? 8 : 0),
+                          ((flags & 0x00000400) ? TASK_FORK_SHARE_FILES : 0) |
+                          ((flags & 0x00010000) ? TASK_FORK_THREAD : 0) |
+                          ((flags & 0x00004000) ? TASK_FORK_VFORK : 0) |
+                          ((flags & 0x01000000) ? TASK_FORK_CHILD_SETTID : 0) |
+                          ((flags & 0x00200000) ? TASK_FORK_CHILD_CLEARTID : 0),
                           (uint64_t)(uintptr_t)child_stack, tls_base,
-                          parent_tid, child_tid);
+                          parent_tid, child_tid, flags & 255);
 }
 
 struct clone_args {
@@ -291,7 +340,7 @@ struct clone_args {
 
 #define CLONE3_ALLOW_FLAGS (0x00000100u | 0x00000200u | 0x00000400u | \
     0x00000800u | 0x00010000u | 0x00040000u | 0x00080000u | \
-    0x00100000u | 0x00200000u | 0x01000000u)
+    0x00004000u | 0x00100000u | 0x00200000u | 0x01000000u)
 
 static int sys_clone3(uint64_t uargs_addr, uint64_t usize, uint64_t unused2,
                       uint64_t unused3, uint64_t unused4, uint64_t unused5) {
@@ -318,8 +367,10 @@ static int sys_clone3(uint64_t uargs_addr, uint64_t usize, uint64_t unused2,
     share_address_space = !(args.flags & 0x00000100u) ? 0 :
                           (args.flags & 0x00000800u) ? 1 : 2;
     stack_top = 0;
-    if (share_address_space) {
-        if (!args.stack || !args.stack_size) return -EINVAL;
+    if ((!args.stack != !args.stack_size) ||
+        (share_address_space && !args.stack && !(args.flags & 0x00004000u)))
+        return -EINVAL;
+    if (args.stack) {
         if (args.stack < 0x1000 || args.stack >= KERNEL_VMA) return -EFAULT;
         if (args.stack_size >= KERNEL_VMA ||
             args.stack + args.stack_size < args.stack ||
@@ -329,290 +380,214 @@ static int sys_clone3(uint64_t uargs_addr, uint64_t usize, uint64_t unused2,
     if ((args.flags & 0x00100000u) &&
         (args.parent_tid < 0x1000 || args.parent_tid >= KERNEL_VMA))
         return -EFAULT;
-    if ((args.flags & 0x00200000u) &&
+    if ((args.flags & (0x00200000u | 0x01000000u)) &&
         (args.child_tid < 0x1000 || args.child_tid >= KERNEL_VMA))
         return -EFAULT;
     return (int)task_fork(regs, share_address_space |
-                          ((args.flags & 0x00000400u) ? 4 : 0) |
-                          (share_address_space &&
-                           (args.flags & 0x00010000u) ? 8 : 0), stack_top,
+                          ((args.flags & 0x00000400u) ? TASK_FORK_SHARE_FILES : 0) |
+                          ((args.flags & 0x00010000u) ? TASK_FORK_THREAD : 0) |
+                          ((args.flags & 0x00004000u) ? TASK_FORK_VFORK : 0) |
+                          ((args.flags & 0x01000000u) ? TASK_FORK_CHILD_SETTID : 0) |
+                          ((args.flags & 0x00200000u) ? TASK_FORK_CHILD_CLEARTID : 0),
+                          stack_top,
                           (args.flags & 0x00080000u) ? args.tls : current_task->tls_base,
                           (args.flags & 0x00100000u) ?
                               (int *)(uintptr_t)args.parent_tid : NULL,
-                          (args.flags & 0x00200000u) ?
-                              (int *)(uintptr_t)args.child_tid : NULL);
+                          (args.flags & (0x00200000u | 0x01000000u)) ?
+                              (int *)(uintptr_t)args.child_tid : NULL, (int)args.exit_signal);
 }
 
-#define PIDFD_CLOEXEC 0x80000
 #define PIDFD_NONBLOCK 0x800
 
-typedef struct {
-    int in_use;
-    int exited;
-    pid_t pid;
-    pid_t owner_pid;
-    int flags;
-    int target_next;
+typedef struct pidfd_entry {
+    struct pidfd_entry *next;
     task_t *target;
+    pid_t pid;
+    int refs;
+    int flags;
 } pidfd_entry_t;
 
-static pidfd_entry_t *pidfds;
-static int pidfd_capacity;
 static mutex_t pidfd_lock;
 
-static int pidfd_grow(void) {
-    pidfd_entry_t *grown;
-    int cap;
+int pidfd_transfer_exec(task_t *task, task_t *leader) {
+    pidfd_entry_t *entry;
+    int result;
 
-    grown = krealloc_grow_array(pidfds, pidfd_capacity, &cap, 1,
-                                sizeof(*grown));
-    if (!grown) return -1;
-    pidfds = grown;
-    pidfd_capacity = cap;
-    return 0;
+    mutex_lock(&pidfd_lock);
+    lock_scheduler();
+    result = task_exec_promote_locked(task, leader);
+    if (!result) {
+        task->pidfd_head = leader->pidfd_head;
+        leader->pidfd_head = NULL;
+        for (entry = task->pidfd_head; entry; entry = entry->next) {
+            entry->target = task;
+            task->refs++;
+            leader->refs--;
+        }
+    }
+    unlock_scheduler();
+    mutex_unlock(&pidfd_lock);
+    return result;
 }
 
 static int sys_pidfd_open(int pid, unsigned int flags) {
     task_t *target;
-    int i;
-    int idx;
+    pidfd_entry_t *entry;
+    task_fd_t *descriptor;
+    int locked;
+    int fd;
 
-    if (flags & ~(unsigned int)(PIDFD_CLOEXEC | PIDFD_NONBLOCK))
-        return -EINVAL;
+    if (flags & ~PIDFD_NONBLOCK) return -EINVAL;
     if (!current_task) return -ESRCH;
     if (pid <= 0) return -EINVAL;
-    mutex_lock(&pidfd_lock);
+    entry = kmalloc(sizeof(*entry));
+    if (!entry) return -ENOMEM;
     target = task_find_retain((pid_t)pid);
-    if (!target || target->state == TASK_DEAD) {
-        task_release_ref(target);
-        mutex_unlock(&pidfd_lock);
+    if (!target) {
+        kfree(entry);
         return -ESRCH;
     }
-    idx = -1;
-    for (i = 0; i < pidfd_capacity; i++) {
-        if (!pidfds[i].in_use) {
-            idx = i;
-            break;
-        }
+    locked = task_fd_lock(current_task);
+    fd = task_fd_reserve(current_task);
+    if (fd < 0) {
+        task_fd_unlock(locked);
+        task_release_ref(target);
+        kfree(entry);
+        return -EMFILE;
     }
-    if (idx < 0) {
-        idx = pidfd_capacity;
-        if (idx >= PIDFD_END_FD - PIDFD_BASE_FD || pidfd_grow() < 0) {
-            task_release_ref(target);
-            mutex_unlock(&pidfd_lock);
-            return -EMFILE;
-        }
-    }
+    mutex_lock(&pidfd_lock);
     lock_scheduler();
-    if (target->state == TASK_DEAD) {
+    if (target->pid != pid) {
+        target->refs--;
+        target = task_find((pid_t)pid);
+        if (target) target->refs++;
+    }
+    if (!target || target->thread || (task_process_exited(target) && target->waited)) {
         unlock_scheduler();
-        task_release_ref(target);
         mutex_unlock(&pidfd_lock);
+        task_fd_free(current_task, fd);
+        task_fd_unlock(locked);
+        if (target) task_release_ref(target);
+        kfree(entry);
         return -ESRCH;
     }
-    memset(&pidfds[idx], 0, sizeof(pidfd_entry_t));
-    pidfds[idx].in_use = 1;
-    pidfds[idx].pid = (pid_t)pid;
-    pidfds[idx].owner_pid = current_task->pid;
-    pidfds[idx].flags = (int)flags | PIDFD_CLOEXEC;
-    pidfds[idx].target = target;
-    pidfds[idx].target_next = target->pidfd_head;
-    __atomic_store_n(&target->pidfd_head, idx + 1, __ATOMIC_RELEASE);
+    entry->target = task_process_exited(target) ? NULL : target;
+    entry->next = NULL;
+    entry->pid = (pid_t)pid;
+    entry->refs = 1;
+    entry->flags = flags;
+    if (entry->target) {
+        entry->next = target->pidfd_head;
+        __atomic_store_n(&target->pidfd_head, entry, __ATOMIC_RELEASE);
+    }
     unlock_scheduler();
+    if (!entry->target) task_release_ref(target);
     mutex_unlock(&pidfd_lock);
-    return PIDFD_BASE_FD + idx;
+    descriptor = &current_task->fds[fd];
+    descriptor->private_data = entry;
+    descriptor->type = FD_TYPE_PIDFD;
+    descriptor->flags = VFS_O_CLOEXEC;
+    __atomic_store_n(&descriptor->in_use, 1, __ATOMIC_RELEASE);
+    task_fd_unlock(locked);
+    return fd;
 }
 
 static int pidfd_wait_pid(int fd, int *nonblocking) {
-    int index;
+    task_fd_t *descriptor;
+    pidfd_entry_t *entry;
+    int locked;
     int pid;
 
-    if (fd < PIDFD_BASE_FD || fd >= PIDFD_END_FD) return -EBADF;
-    index = fd - PIDFD_BASE_FD;
+    locked = task_fd_lock(current_task);
+    descriptor = task_fd_get(current_task, fd);
     pid = -EBADF;
-    mutex_lock(&pidfd_lock);
-    if (index < pidfd_capacity && pidfds[index].in_use && current_task &&
-        pidfds[index].owner_pid == current_task->pid) {
-        pid = pidfds[index].pid;
-        *nonblocking = (pidfds[index].flags & PIDFD_NONBLOCK) != 0;
+    if (descriptor && descriptor->type == FD_TYPE_PIDFD) {
+        entry = descriptor->private_data;
+        pid = entry->pid;
+        *nonblocking = (__atomic_load_n(&entry->flags, __ATOMIC_RELAXED) &
+                        PIDFD_NONBLOCK) != 0;
     }
-    mutex_unlock(&pidfd_lock);
+    task_fd_unlock(locked);
     return pid;
 }
 
-pid_t pidfd_lookup(int pidfd) {
-    int idx;
+pid_t pidfd_lookup(int fd) {
+    task_fd_t *descriptor;
+    pidfd_entry_t *entry;
+    int locked;
     pid_t pid;
 
-    if (pidfd < PIDFD_BASE_FD || pidfd >= PIDFD_END_FD) return -1;
-    idx = pidfd - PIDFD_BASE_FD;
-    mutex_lock(&pidfd_lock);
-    if (idx < 0 || idx >= pidfd_capacity || !pidfds ||
-        !pidfds[idx].in_use || !current_task ||
-        pidfds[idx].owner_pid != current_task->pid) {
+    pid = -EBADF;
+    locked = task_fd_lock(current_task);
+    descriptor = task_fd_get(current_task, fd);
+    if (descriptor && descriptor->type == FD_TYPE_PIDFD) {
+        entry = descriptor->private_data;
+        mutex_lock(&pidfd_lock);
+        pid = entry->target ? entry->pid : -ESRCH;
         mutex_unlock(&pidfd_lock);
-        return -1;
     }
-    pid = pidfds[idx].exited ? -ESRCH : pidfds[idx].pid;
-    mutex_unlock(&pidfd_lock);
+    task_fd_unlock(locked);
     return pid;
 }
 
-int pidfd_is_fd(int fd) {
-    int idx;
-    int found;
+void pidfd_retain(const task_fd_t *descriptor) {
+    pidfd_entry_t *entry;
 
-    if (fd < PIDFD_BASE_FD || fd >= PIDFD_END_FD) return 0;
-    found = 0;
-    mutex_lock(&pidfd_lock);
-    idx = fd - PIDFD_BASE_FD;
-    if (idx >= 0 && idx < pidfd_capacity && pidfds &&
-        pidfds[idx].in_use && current_task &&
-        pidfds[idx].owner_pid == current_task->pid) found = 1;
-    mutex_unlock(&pidfd_lock);
-    return found;
+    entry = descriptor->private_data;
+    __atomic_add_fetch(&entry->refs, 1, __ATOMIC_RELAXED);
 }
 
-int pidfd_poll_events(int fd) {
+void pidfd_release(const task_fd_t *descriptor) {
     pidfd_entry_t *entry;
-    int index;
+    pidfd_entry_t **link;
+    task_t *target;
+
+    entry = descriptor->private_data;
+    if (__atomic_sub_fetch(&entry->refs, 1, __ATOMIC_ACQ_REL)) return;
+    mutex_lock(&pidfd_lock);
+    target = entry->target;
+    if (target) {
+        link = &target->pidfd_head;
+        while (*link != entry) link = &(*link)->next;
+        __atomic_store_n(link, entry->next, __ATOMIC_RELEASE);
+        task_release_ref(target);
+    }
+    mutex_unlock(&pidfd_lock);
+    descriptor_ready_notify_key((uint64_t)(uintptr_t)entry);
+    kfree(entry);
+}
+
+int pidfd_status(const task_fd_t *descriptor, int *flags) {
+    pidfd_entry_t *entry;
+
+    entry = descriptor->private_data;
+    if (flags) __atomic_store_n(&entry->flags, *flags & PIDFD_NONBLOCK,
+                                __ATOMIC_RELAXED);
+    return __atomic_load_n(&entry->flags, __ATOMIC_RELAXED);
+}
+
+int pidfd_poll_events(const task_fd_t *descriptor) {
+    pidfd_entry_t *entry;
     int events;
 
-    if (fd < PIDFD_BASE_FD || fd >= PIDFD_END_FD) return -EBADF;
-    index = fd - PIDFD_BASE_FD;
-    events = -EBADF;
+    entry = descriptor->private_data;
     mutex_lock(&pidfd_lock);
-    if (index < pidfd_capacity && pidfds[index].in_use && current_task &&
-        pidfds[index].owner_pid == current_task->pid) {
-        entry = &pidfds[index];
-        events = entry->exited || (entry->target && entry->target->state == TASK_DEAD) ?
-                 0x001 : 0;
-    }
+    events = !entry->target || task_process_exited(entry->target) ? 0x001 : 0;
     mutex_unlock(&pidfd_lock);
     return events;
 }
 
 void pidfd_notify_exit(task_t *task) {
-    int index;
+    pidfd_entry_t *entry;
 
     if (!__atomic_load_n(&task->pidfd_head, __ATOMIC_ACQUIRE)) return;
     mutex_lock(&pidfd_lock);
-    while (task->pidfd_head) {
-        index = task->pidfd_head - 1;
-        __atomic_store_n(&task->pidfd_head, pidfds[index].target_next,
-                         __ATOMIC_RELEASE);
-        pidfds[index].target_next = 0;
-        pidfds[index].target = NULL;
-        pidfds[index].exited = 1;
+    while ((entry = task->pidfd_head)) {
+        __atomic_store_n(&task->pidfd_head, entry->next, __ATOMIC_RELEASE);
+        entry->next = NULL;
+        entry->target = NULL;
         task_release_ref(task);
-        descriptor_ready_notify_key((uint64_t)(PIDFD_BASE_FD + index));
-    }
-    mutex_unlock(&pidfd_lock);
-}
-
-static void pidfd_clear(int index) {
-    task_t *target;
-    int *link;
-
-    target = pidfds[index].target;
-    if (target) {
-        link = &target->pidfd_head;
-        while (*link != index + 1) link = &pidfds[*link - 1].target_next;
-        __atomic_store_n(link, pidfds[index].target_next, __ATOMIC_RELEASE);
-        task_release_ref(target);
-    }
-    memset(&pidfds[index], 0, sizeof(pidfd_entry_t));
-}
-
-int pidfd_close_fd(int fd) {
-    int idx;
-    int i;
-    int any;
-
-    mutex_lock(&pidfd_lock);
-    idx = fd - PIDFD_BASE_FD;
-    if (idx < 0 || idx >= pidfd_capacity || !pidfds ||
-        !pidfds[idx].in_use || !current_task ||
-        pidfds[idx].owner_pid != current_task->pid) {
-        mutex_unlock(&pidfd_lock);
-        return -EBADF;
-    }
-    pidfd_clear(idx);
-    any = 0;
-    for (i = 0; i < pidfd_capacity; i++) {
-        if (pidfds[i].in_use) {
-            any = 1;
-            break;
-        }
-    }
-    if (!any) {
-        kfree(pidfds);
-        pidfds = NULL;
-        pidfd_capacity = 0;
-    }
-    mutex_unlock(&pidfd_lock);
-    epoll_forget_special_fd(current_task->pid, fd);
-    descriptor_ready_notify();
-    return 0;
-}
-
-void pidfd_close_range(unsigned int first, unsigned int last, int cloexec) {
-    unsigned int fd;
-    int i;
-
-    if (!current_task) return;
-    if (cloexec) {
-        mutex_lock(&pidfd_lock);
-        for (i = 0; i < pidfd_capacity; i++) {
-            fd = (unsigned int)(PIDFD_BASE_FD + i);
-            if (fd >= first && fd <= last && pidfds[i].in_use &&
-                pidfds[i].owner_pid == current_task->pid)
-                pidfds[i].flags |= PIDFD_CLOEXEC;
-        }
-        mutex_unlock(&pidfd_lock);
-        return;
-    }
-    for (i = pidfd_capacity - 1; i >= 0; i--) {
-        fd = (unsigned int)(PIDFD_BASE_FD + i);
-        if (fd >= first && fd <= last && pidfd_is_fd((int)fd))
-            pidfd_close_fd((int)fd);
-    }
-}
-
-void pidfd_close_cloexec(pid_t pid) {
-    int i;
-    int close;
-
-    if (!current_task || current_task->pid != pid) return;
-    mutex_lock(&pidfd_lock);
-    i = pidfd_capacity;
-    mutex_unlock(&pidfd_lock);
-    while (i > 0) {
-        i--;
-        mutex_lock(&pidfd_lock);
-        close = i < pidfd_capacity && pidfds[i].in_use &&
-                pidfds[i].owner_pid == pid &&
-                (pidfds[i].flags & PIDFD_CLOEXEC);
-        mutex_unlock(&pidfd_lock);
-        if (close) pidfd_close_fd(PIDFD_BASE_FD + i);
-    }
-}
-
-void pidfd_close_task(pid_t pid) {
-    int i;
-    int any;
-
-    mutex_lock(&pidfd_lock);
-    any = 0;
-    for (i = 0; i < pidfd_capacity; i++) {
-        if (pidfds[i].in_use && pidfds[i].owner_pid == pid)
-            pidfd_clear(i);
-        if (pidfds[i].in_use) any = 1;
-    }
-    if (!any) {
-        kfree(pidfds);
-        pidfds = NULL;
-        pidfd_capacity = 0;
+        descriptor_ready_notify_key((uint64_t)(uintptr_t)entry);
     }
     mutex_unlock(&pidfd_lock);
 }

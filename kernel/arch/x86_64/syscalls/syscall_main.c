@@ -210,7 +210,7 @@ static const uint16_t linux_syscall_map[] = {
     LINUX_SYSCALL(187, SYSCALL_SENDFILE),
     LINUX_SYSCALL(239, SYSCALL_SENDFILE),
     LINUX_SYSCALL(103, SYSCALL_SYSLOG),
-    LINUX_SYSCALL(41, SYSCALL_DUP2),
+    LINUX_SYSCALL(41, SYSCALL_DUP),
     LINUX_SYSCALL(42, SYSCALL_PIPE),
     LINUX_SYSCALL(45, SYSCALL_SBRK),
     LINUX_SYSCALL(46, SYSCALL_SETGID),
@@ -222,7 +222,7 @@ static const uint16_t linux_syscall_map[] = {
     LINUX_SYSCALL(57, SYSCALL_SETPGID),
     LINUX_SYSCALL(60, SYSCALL_UMASK),
     LINUX_SYSCALL(61, SYSCALL_CHROOT),
-    LINUX_SYSCALL(63, SYSCALL_DUP),
+    LINUX_SYSCALL(63, SYSCALL_DUP2),
     LINUX_SYSCALL(64, SYSCALL_GETPPID),
     LINUX_SYSCALL(65, SYSCALL_GETPGRP),
     LINUX_SYSCALL(66, SYSCALL_SETSID),
@@ -320,7 +320,7 @@ static const uint16_t linux_syscall_map[] = {
     LINUX_SYSCALL(224, SYSCALL_GETTID),
     LINUX_SYSCALL(238, SYSCALL_TKILL),
     LINUX_SYSCALL(240, SYSCALL_FUTEX),
-    LINUX_SYSCALL(252, SYSCALL_EXIT),
+    LINUX_SYSCALL(252, SYSCALL_EXIT_GROUP),
     LINUX_SYSCALL(254, SYSCALL_EPOLL_CREATE),
     LINUX_SYSCALL(255, SYSCALL_EPOLL_CTL),
     LINUX_SYSCALL(256, SYSCALL_EPOLL_WAIT),
@@ -387,6 +387,8 @@ static const uint16_t linux_syscall_map[] = {
     LINUX_SYSCALL(424, SYSCALL_PIDFD_SEND_SIGNAL),
     LINUX_SYSCALL(434, SYSCALL_PIDFD_OPEN),
     LINUX_SYSCALL(438, SYSCALL_PIDFD_GETFD),
+    LINUX_SYSCALL(314, SYSCALL_SYNC_FILE_RANGE),
+    LINUX_SYSCALL(358, SYSCALL_EXECVEAT),
     LINUX_SYSCALL(377, SYSCALL_COPY_FILE_RANGE),
     LINUX_SYSCALL(435, SYSCALL_CLONE3),
     LINUX_SYSCALL(403, SYSCALL_CLOCK_GETTIME),
@@ -422,7 +424,10 @@ static int syscall_needs_expanded_stack(int num) {
     if (num >= SYSCALL_INITRD_STAT && num <= SYSCALL_VFS_UNLINK &&
         num != SYSCALL_VFS_READ) return 1;
     if (num >= SYSCALL_SATA_TEST && num <= SYSCALL_NET_HTTP_GET) return 1;
-    if (num == SYSCALL_EXECVE || num == SYSCALL_COPY_FILE_RANGE) return 1;
+    if (num == SYSCALL_EXECVE || num == SYSCALL_EXECVEAT ||
+        num == SYSCALL_COPY_FILE_RANGE ||
+        num == SYSCALL_SPLICE || num == SYSCALL_SENDFILE ||
+        num == SYSCALL_SYNC_FILE_RANGE) return 1;
     if (num >= SYSCALL_STAT && num <= SYSCALL_READLINK) return 1;
     if (num >= SYSCALL_OPENAT && num <= SYSCALL_RENAMEAT2) return 1;
     if (num >= SYSCALL_MMAP2 && num <= SYSCALL_MINCORE) return 1;
@@ -440,6 +445,47 @@ static int syscall_needs_expanded_stack(int num) {
         num == SYSCALL_PWRITEV2) return 1;
     if (num >= SYSCALL_SYSLOG && num <= SYSCALL_PIDFD_SEND_SIGNAL) return 1;
     return 0;
+}
+
+static int syscall_restartable(int number, const registers_t *regs) {
+    switch (number) {
+        case SYSCALL_READ:
+        case SYSCALL_VFS_READ:
+        case SYSCALL_READV:
+            return socket_restartable((int)regs->rbx, 0, 1);
+        case SYSCALL_WRITE:
+        case SYSCALL_VFS_WRITE:
+        case SYSCALL_WRITEV:
+            return socket_restartable((int)regs->rbx, 1, 1);
+        case SYSCALL_RECVFROM:
+        case SYSCALL_RECVMSG:
+        case SYSCALL_ACCEPT:
+        case SYSCALL_ACCEPT4:
+            return socket_restartable((int)regs->rbx, 0, 0);
+        case SYSCALL_SENDTO:
+        case SYSCALL_SENDMSG:
+        case SYSCALL_SENDMMSG:
+        case SYSCALL_CONNECT:
+        case SYSCALL_SENDFILE:
+            return socket_restartable((int)regs->rbx, 1, number == SYSCALL_SENDFILE);
+        case SYSCALL_FUTEX:
+            return (regs->rcx & 127) == 9 ||
+                   ((regs->rcx & 127) == 0 && !regs->rsi);
+        case SYSCALL_FCNTL:
+            return regs->rcx == 7 || regs->rcx == 38;
+        case SYSCALL_WAITPID:
+        case SYSCALL_WAIT4:
+        case SYSCALL_WAITID:
+        case SYSCALL_VFS_OPEN:
+        case SYSCALL_OPENAT:
+        case SYSCALL_GETRANDOM:
+        case SYSCALL_TEE:
+            return 1;
+        case SYSCALL_SPLICE:
+            return socket_restartable((int)regs->rdx, 1, 1);
+        default:
+            return 0;
+    }
 }
 
 void do_syscall(registers_t *regs) {
@@ -548,9 +594,9 @@ void do_syscall(registers_t *regs) {
         extern int task_has_pending_signals(void);
         extern void signal_deliver_pending(registers_t *regs);
         if (task_has_pending_signals()) {
-            if (kstack_expand_syscall() == 0) {
-                signal_deliver_pending(regs);
-            }
+            if (kstack_expand_syscall() == 0)
+                signal_deliver_syscall(regs, linux_nr, result == -EINTR &&
+                                       syscall_restartable(num, regs));
         }
     }
 

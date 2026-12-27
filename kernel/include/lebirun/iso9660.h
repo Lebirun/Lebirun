@@ -113,10 +113,17 @@ typedef struct {
 } iso9660_context_t;
 
 typedef struct {
+    uint32_t lba;
+    uint32_t length;
+} iso9660_extent_t;
+
+typedef struct {
     vfs_node_t vfs;
     uint32_t extent_lba;
     uint32_t data_length;
     iso9660_context_t *ctx;
+    size_t extra_count;
+    iso9660_extent_t extra[];
 } iso9660_vfs_node_t;
 
 void iso9660_init(uint64_t mod_start, uint64_t mod_end);

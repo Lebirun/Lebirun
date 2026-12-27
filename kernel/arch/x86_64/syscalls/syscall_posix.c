@@ -13,6 +13,7 @@
 #include <lebirun/overlayfs.h>
 #include <lebirun/squashfs.h>
 #include <string.h>
+#include <stdio.h>
 
 extern int is_socket_fd(int fd);
 extern int socket_fcntl(int fd, int cmd, int arg);
@@ -417,10 +418,12 @@ static void fd_release_entry(task_fd_t *tfd) {
     } else if (FD_TYPE_IS_PTY(tfd->type)) {
         pty_endpoint = (int)(uintptr_t)tfd->private_data;
         pty_type = tfd->type;
+    } else if (tfd->type == FD_TYPE_PATH) {
+        vfs_unpin(tfd->node);
     } else if (tfd->type == FD_TYPE_FILE && tfd->node) {
         node_to_close = (vfs_node_t *)tfd->node;
         if (current_task)
-            file_locks_release_process_node(current_task->pid, node_to_close);
+            file_locks_release_process_node(getpid(), node_to_close);
         if (last) file_flock_release(tfd->identity, node_to_close);
     }
 
@@ -454,6 +457,10 @@ static void fd_retain_entry(task_fd_t *tfd, int cross_table) {
     }
     if (FD_TYPE_IS_PTY(tfd->type)) {
         pty_retain_endpoint((int)(uintptr_t)tfd->private_data);
+        return;
+    }
+    if (tfd->type == FD_TYPE_PATH) {
+        vfs_pin(tfd->node);
         return;
     }
     if (tfd->type == FD_TYPE_FILE && tfd->node) {
@@ -751,10 +758,15 @@ static int sys_stat(uint64_t path_ptr, const char *buf_ptr, int unused) {
                            (uint64_t)(uintptr_t)buf_ptr, 0);
 }
 void vfs_stat_usage(vfs_node_t *node, struct kernel_stat *st) {
+    vfs_mount_t *mount;
+    uint64_t device;
     uint64_t links;
     uint64_t blocks;
 
     links = ramfs_node_link_count(node);
+    mount = vfs_get_mount_for_node(node);
+    device = mount ? mount->device_id : 1;
+    st->st_dev = (device & 0xff) | ((device & ~0xffULL) << 12);
     blocks = node->length / 512 + (node->length % 512 != 0);
     if (node->ops && node->ops->stat_usage)
         node->ops->stat_usage(node, &links, &blocks);
@@ -784,14 +796,17 @@ static int fd_stat_locked(int fd, struct kernel_stat *st) {
         if (FD_TYPE_IS_PIPE(fd_table[fd].type)) {
             node = (vfs_node_t *)fd_table[fd].node;
             if (node && VFS_GET_TYPE(node->flags) == VFS_PIPE) {
-                st->st_dev = 1;
+                vfs_stat_usage(node, st);
                 st->st_ino = node->inode ? node->inode : 1;
                 st->st_mode = vfs_node_to_unix_mode(node);
                 st->st_uid = node->uid;
                 st->st_gid = node->gid;
                 st->st_atim.tv_sec = node->atime;
+                st->st_atim.tv_nsec = node->atime_nsec;
                 st->st_mtim.tv_sec = node->mtime;
+                st->st_mtim.tv_nsec = node->mtime_nsec;
                 st->st_ctim.tv_sec = node->ctime;
+                st->st_ctim.tv_nsec = node->ctime_nsec;
             } else {
                 st->st_mode = S_IFIFO | 0600;
             }
@@ -810,6 +825,13 @@ static int fd_stat_locked(int fd, struct kernel_stat *st) {
             goto done;
         }
 
+        if (event_descriptor_is_entry(&fd_table[fd])) {
+            st->st_mode = 0600;
+            st->st_nlink = 1;
+            st->st_blksize = PAGE_SIZE;
+            goto done;
+        }
+
         if (fd_table[fd].type == FD_TYPE_SOCKET) {
             st->st_mode = S_IFSOCK | 0600;
             st->st_blksize = 4096;
@@ -825,7 +847,6 @@ static int fd_stat_locked(int fd, struct kernel_stat *st) {
             }
         }
         if (node) {
-            st->st_dev = 1;
             st->st_ino = node->inode ? node->inode : 1;
 
             st->st_mode = vfs_node_to_unix_mode(node);
@@ -835,8 +856,11 @@ static int fd_stat_locked(int fd, struct kernel_stat *st) {
             st->st_size = node->length;
             st->st_blksize = 4096;
             st->st_atim.tv_sec = node->atime;
+            st->st_atim.tv_nsec = node->atime_nsec;
             st->st_mtim.tv_sec = node->mtime;
+            st->st_mtim.tv_nsec = node->mtime_nsec;
             st->st_ctim.tv_sec = node->ctime;
+            st->st_ctim.tv_nsec = node->ctime_nsec;
             goto done;
         }
     }
@@ -927,17 +951,50 @@ static int64_t sys_lseek_new(int fd, const char *offset_ptr, int whence) {
 extern volatile uint64_t tick_count;
 #define pit_ticks tick_count
 
+static int syscall_cpu_clock(int clock_id, uint64_t *nanoseconds) {
+    task_usage_t usage;
+    uint64_t frequency;
+    uint64_t ticks;
+    pid_t pid;
+    int thread;
+    int mode;
+
+    pid = 0;
+    mode = 2;
+    if (clock_id == 2 || clock_id == 3) {
+        thread = clock_id == 3;
+    } else if (clock_id < 0) {
+        pid = ~(clock_id >> 3);
+        thread = (clock_id & 4) != 0;
+        mode = clock_id & 3;
+        if (mode == 3) return -EINVAL;
+    } else {
+        return -EINVAL;
+    }
+    if (task_get_usage(pid, thread, 0, &usage) < 0) return -EINVAL;
+    frequency = pit_freq ? pit_freq : 1000;
+    ticks = usage.utime + (mode == 1 ? 0 : usage.stime);
+    if (ticks / frequency > UINT64_MAX / 1000000000ULL) return -EOVERFLOW;
+    *nanoseconds = ticks / frequency * 1000000000ULL +
+        ticks % frequency * 1000000000ULL / frequency;
+    return 0;
+}
+
 static int sys_clock_gettime(int clock_id, const char *tp_ptr, int unused) {
     uint64_t tp_addr;
     struct kernel_timespec *ts;
     uint64_t nanoseconds;
     struct kernel_timespec value;
+    int result;
     
     (void)unused;
     tp_addr = (uint64_t)(uintptr_t)tp_ptr;
     if (!tp_addr || tp_addr >= KERNEL_VMA || tp_addr < 0x1000)
         return -EFAULT;
-    if (timekeeping_get_ns(clock_id, &nanoseconds) != 0) return -EINVAL;
+    if (timekeeping_get_ns(clock_id, &nanoseconds) != 0) {
+        result = syscall_cpu_clock(clock_id, &nanoseconds);
+        if (result < 0) return result;
+    }
     ts = (struct kernel_timespec *)tp_addr;
     value.tv_sec = (long)(nanoseconds / 1000000000ULL);
     value.tv_nsec = (long)(nanoseconds % 1000000000ULL);
@@ -994,6 +1051,8 @@ static int sys_clock_settime(int clock_id, const char *tp_ptr, int unused) {
     result = timespec_to_ns(&value, &nanoseconds);
     if (result != 0) return result;
     if (timekeeping_set_realtime_ns(nanoseconds) != 0) return -EINVAL;
+    task_futex_realtime_changed();
+    task_timers_realtime_changed();
     return 0;
 }
 
@@ -1017,6 +1076,8 @@ static int sys_settimeofday(uint64_t tv_ptr, const char *tz_ptr, int unused) {
     nanoseconds = seconds * 1000000000ULL +
                   (uint64_t)value.tv_usec * 1000ULL;
     if (timekeeping_set_realtime_ns(nanoseconds) != 0) return -EINVAL;
+    task_futex_realtime_changed();
+    task_timers_realtime_changed();
     return 0;
 }
 
@@ -1025,9 +1086,13 @@ static int sys_clock_getres(int clock_id, const char *tp_ptr, int unused) {
     uint64_t resolution;
 
     (void)unused;
-    if (timekeeping_get_ns(clock_id, &resolution) != 0) return -EINVAL;
+    if (timekeeping_get_ns(clock_id, &resolution) == 0) {
+        resolution = tsc_available() || hpet_available() ? 1 : 1000;
+    } else {
+        if (syscall_cpu_clock(clock_id, &resolution) < 0) return -EINVAL;
+        resolution = 1000000000ULL / (pit_freq ? pit_freq : 1000);
+    }
     if (!tp_ptr) return 0;
-    resolution = tsc_available() || hpet_available() ? 1 : 1000;
     value.tv_sec = (long)(resolution / 1000000000ULL);
     value.tv_nsec = (long)(resolution % 1000000000ULL);
     if (copy_to_user((void *)tp_ptr, &value, sizeof(value)) != 0)
@@ -1102,13 +1167,14 @@ static int sys_clock_nanosleep(int clock_id, const char *flags_ptr,
     return -EINTR;
 }
 
-static int sys_execve(uint64_t path_ptr, const char *argv_ptr,
-                      uint64_t envp_ptr) {
+static int execve_at(int dirfd, const char *path_ptr, const char *argv_ptr,
+                      uint64_t envp_ptr, unsigned int flags) {
     char **argv;
     char **envp;
     char **new_argv;
     char *path;
-    uint64_t path_addr;
+    char *script_path;
+    size_t script_size;
     uint64_t argv_addr;
     uint64_t envp_addr;
     uint64_t size;
@@ -1126,6 +1192,11 @@ static int sys_execve(uint64_t path_ptr, const char *argv_ptr,
     char *shebang_interp;
     char *shebang_arg;
     int shebang_has_arg;
+    int relative_fd;
+    int close_on_exec;
+    int locked;
+    task_fd_t *entry;
+    vfs_node_t *base;
     registers_t *regs;
     vfs_node_t *node;
     vfs_node_t *interp_node;
@@ -1142,27 +1213,56 @@ static int sys_execve(uint64_t path_ptr, const char *argv_ptr,
     argc = 0;
     envc = 0;
 
-    path_addr = (uint64_t)path_ptr;
+    if (!current_task) return -ESRCH;
+    if (flags & ~0x1100u) return -EINVAL;
     argv_addr = (uint64_t)argv_ptr;
     envp_addr = (uint64_t)envp_ptr;
 
     stack_limit = task_rlimit_get(current_task, 3, 0);
     exec_budget = USER_STACK_TOP - USER_STACK_FLOOR;
     if (stack_limit < exec_budget) exec_budget = stack_limit;
-    ret = posix_copy_user_string(&path, (const char *)path_addr, exec_budget, NULL);
+    ret = posix_copy_user_string(&path, path_ptr, exec_budget, NULL);
     if (ret != 0) return ret;
-
-    node = vfs_namei(path);
-    if (!node) {
+    if (!*path && !(flags & 0x1000u)) {
         kfree(path);
         return -ENOENT;
     }
-    if (vfs_get_mount_flags_for_node(node) & VFS_MS_NOEXEC) {
-        vfs_release(node);
+    relative_fd = *path != '/' && dirfd != POSIX_AT_FDCWD;
+    close_on_exec = 0;
+    base = NULL;
+    if (relative_fd) {
+        locked = task_fd_lock(current_task);
+        entry = task_fd_get(current_task, dirfd);
+        if (!entry || !entry->node) {
+            task_fd_unlock(locked);
+            kfree(path);
+            return -EBADF;
+        }
+        base = entry->node;
+        close_on_exec = (entry->flags & VFS_O_CLOEXEC) != 0;
+        vfs_pin(base);
+        task_fd_unlock(locked);
+    }
+    if (!*path && base) {
+        node = base;
+        base = NULL;
+    } else {
+        node = vfs_resolve_at(base, *path ? path : ".", !(flags & 0x100u), 0, &ret);
+    }
+    vfs_unpin(base);
+    if (!node) {
         kfree(path);
-        return -EACCES;
+        return ret;
+    }
+    if (vfs_get_mount_flags_for_node(node) & VFS_MS_NOEXEC ||
+        VFS_GET_TYPE(node->flags) == VFS_SYMLINK) {
+        ret = VFS_GET_TYPE(node->flags) == VFS_SYMLINK ? -ELOOP : -EACCES;
+        vfs_unpin(node);
+        kfree(path);
+        return ret;
     }
     vfs_open(node, 0);
+    vfs_unpin(node);
     if (VFS_GET_TYPE(node->flags) == VFS_DIRECTORY ||
         ((node->mask & ~7ULL) && vfs_check_perm(node, VFS_PERM_EXEC) < 0)) {
         vfs_close(node);
@@ -1209,6 +1309,29 @@ static int sys_execve(uint64_t path_ptr, const char *argv_ptr,
     }
 
     if (header_size >= 2 && header[0] == '#' && header[1] == '!') {
+        if (relative_fd) {
+            script_path = NULL;
+            ret = -ENOENT;
+            if (!close_on_exec) {
+                script_size = strlen(path) + sizeof("/proc/self/fd/") + 12;
+                script_path = kmalloc(script_size);
+                ret = -ENOMEM;
+                if (script_path) {
+                    snprintf(script_path, script_size, "/proc/self/fd/%d%s%s",
+                             dirfd, *path ? "/" : "", path);
+                    ret = 0;
+                }
+            }
+            if (ret < 0) {
+                vfs_close(node);
+                posix_free_string_array(envp, envc);
+                posix_free_string_array(argv, argc);
+                kfree(path);
+                return ret;
+            }
+            kfree(path);
+            path = script_path;
+        }
         ret = posix_read_shebang(node, size, header, header_size,
                                  &shebang_interp, &shebang_arg);
         if (ret != 0) {
@@ -1311,6 +1434,16 @@ static int sys_execve(uint64_t path_ptr, const char *argv_ptr,
     }
 
     return result;
+}
+
+static int sys_execve(uint64_t path_ptr, const char *argv_ptr, uint64_t envp_ptr) {
+    return execve_at(POSIX_AT_FDCWD, (const char *)(uintptr_t)path_ptr,
+                     argv_ptr, envp_ptr, 0);
+}
+
+static int sys_execveat(int dirfd, const char *path, const char *argv,
+                        uint64_t envp, unsigned int flags) {
+    return execve_at(dirfd, path, argv, envp, flags);
 }
 
 #define F_DUPFD  0
@@ -1598,6 +1731,8 @@ static int sys_fcntl(int fd, const char *cmd_ptr, uint64_t arg_value) {
     if (!current_task) return -ESRCH;
     if (is_socket_fd(fd)) return socket_fcntl(fd, cmd, arg);
     if (fd < 0 || fd >= current_task->fds_capacity || !fd_table[fd].in_use) return -EBADF;
+    if (fd_table[fd].type == FD_TYPE_PATH && cmd != F_GETFD && cmd != F_SETFD &&
+        cmd != F_DUPFD && cmd != F_DUPFD_CLOEXEC && cmd != F_GETFL) return -EBADF;
     if (cmd == F_GETFL || cmd == F_SETFL) {
         locked = task_fd_lock(current_task);
         if (event_descriptor_is_entry(task_fd_get(current_task, fd))) {
@@ -1663,7 +1798,7 @@ static int sys_fcntl(int fd, const char *cmd_ptr, uint64_t arg_value) {
             if (result != 0) return result;
             if (cmd == F_GETLK) {
                 spin_lock(&file_locks_lock);
-                conflict = file_lock_conflict(node, current_task->pid, start,
+                conflict = file_lock_conflict(node, getpid(), start,
                                               end, flock.l_type,
                                               FILE_LOCK_POSIX);
                 if (conflict) {
@@ -1686,7 +1821,7 @@ static int sys_fcntl(int fd, const char *cmd_ptr, uint64_t arg_value) {
             if ((flock.l_type == F_RDLCK && access == VFS_O_WRONLY) ||
                 (flock.l_type == F_WRLCK && access == VFS_O_RDONLY))
                 return -EBADF;
-            return file_lock_set(node, current_task->pid, start, end,
+            return file_lock_set(node, getpid(), start, end,
                                  flock.l_type, FILE_LOCK_POSIX,
                                  cmd == F_SETLKW);
         case F_ADD_SEALS: {
@@ -2067,12 +2202,14 @@ static int sys_fchdir(int fd) {
 }
 
 static int sys_fchmod(int fd, int mode) {
-    if (fd < 0) return -EBADF;
+    if (fd < 0 || (task_fd_get(current_task, fd) && fd_table[fd].type == FD_TYPE_PATH))
+        return -EBADF;
     return syscall_fchmodat2(fd, NULL, mode, 0x1000);
 }
 
 static int sys_fchown(int fd, int uid, int gid) {
-    if (fd < 0) return -EBADF;
+    if (fd < 0 || (task_fd_get(current_task, fd) && fd_table[fd].type == FD_TYPE_PATH))
+        return -EBADF;
     return syscall_fchownat(fd, NULL, uid, gid, 0x1000);
 }
 
@@ -2100,6 +2237,44 @@ static int sync_fd(int fd, int data_only, int allow_fifo) {
     result = vfs_sync_node(node, data_only);
     vfs_close(node);
     return result == 0 ? 0 : -EIO;
+}
+
+static int sys_sync_file_range(int fd, int64_t offset, int64_t count,
+                               unsigned int flags) {
+    task_fd_t *entry;
+    vfs_node_t *node;
+    vfs_mount_t *mount;
+    uint64_t end;
+    int locked;
+    int result;
+
+    if ((flags & ~7u) || offset < 0 || count < 0 || count > INT64_MAX - offset)
+        return -EINVAL;
+    locked = task_fd_lock(current_task);
+    entry = task_fd_get(current_task, fd);
+    if (!entry || entry->type == FD_TYPE_PATH) {
+        task_fd_unlock(locked);
+        return -EBADF;
+    }
+    node = entry->node;
+    if (entry->type != FD_TYPE_FILE || !node || VFS_GET_TYPE(node->flags) != VFS_FILE) {
+        task_fd_unlock(locked);
+        return -ESPIPE;
+    }
+    vfs_pin(node);
+    task_fd_unlock(locked);
+    end = count ? (uint64_t)(offset + count) : node->length;
+    if (end > node->length) end = node->length;
+    result = 0;
+    if (flags && (uint64_t)offset < end) {
+        if (flags & 2u) result = pfa_writeback_file_range(node, (uint64_t)offset, end);
+        mount = vfs_get_mount_for_node(node);
+        if (!result && mount && mount->fs_type &&
+            !strcmp(mount->fs_type->name, "ext4"))
+            result = ext4_sync_file_range(node, (uint64_t)offset, end, flags);
+    }
+    vfs_unpin(node);
+    return result;
 }
 
 static int sys_fsync(int fd) {
@@ -2777,7 +2952,8 @@ static int sys_statx(int dirfd, const char *path, int flags,
     struct kernel_statx out;
     int error;
 
-    (void)mask;
+    if ((mask & 0x80000000u) || (flags & 0x6000) == 0x6000)
+        return -EINVAL;
     if (!buf) return -EFAULT;
     error = vfs_stat_path(dirfd, path, &kst, flags & ~0x6000);
     if (error < 0) return error;
@@ -2805,6 +2981,10 @@ static int sys_statx(int dirfd, const char *path, int flags,
     return 0;
 }
 
+static void sendfile_release_pipe(pipe_t **pipe) {
+    if (*pipe) pipe_release_reference(*pipe, FD_TYPE_PIPE_W);
+}
+
 static int sys_sendfile(int out_fd, int in_fd, int64_t *offset_ptr,
                         size_t count) {
     task_fd_io_t io __attribute__((cleanup(task_fd_io_end))) = {0};
@@ -2812,13 +2992,18 @@ static int sys_sendfile(int out_fd, int in_fd, int64_t *offset_ptr,
     task_fd_t *out_entry;
     vfs_node_t *in_node;
     vfs_node_t *out_node;
+    pipe_t *pipe __attribute__((cleanup(sendfile_release_pipe))) = NULL;
+    task_fd_t *pipe_entry;
+    int locked;
+    int socket_output;
+    int nonblocking;
     uint8_t chunk[4096];
     uint64_t in_pos;
     uint64_t out_pos;
     uint64_t total;
     uint64_t want;
     uint64_t got;
-    uint64_t put;
+    int64_t put;
     int64_t off_value;
     int error;
 
@@ -2830,27 +3015,42 @@ static int sys_sendfile(int out_fd, int in_fd, int64_t *offset_ptr,
     in_entry = &fd_table[in_fd];
     out_entry = &fd_table[out_fd];
     if (!in_entry->in_use || !out_entry->in_use) return -EBADF;
-    if (in_entry->type != FD_TYPE_FILE ||
-        out_entry->type != FD_TYPE_FILE) return -EINVAL;
-    if (!in_entry->node || !out_entry->node) return -EBADF;
+    if (in_entry->type != FD_TYPE_FILE || !in_entry->node) return -EINVAL;
     if ((in_entry->flags & 3) == VFS_O_WRONLY) return -EBADF;
-    if ((out_entry->flags & 3) == VFS_O_RDONLY) return -EBADF;
-    if (task_fd_status_flags(out_entry) & VFS_O_APPEND) return -EINVAL;
-    in_node = (vfs_node_t *)in_entry->node;
-    out_node = (vfs_node_t *)out_entry->node;
-    if (VFS_GET_TYPE(in_node->flags) != VFS_FILE ||
-        VFS_GET_TYPE(out_node->flags) != VFS_FILE) return -EINVAL;
-    if (in_node == out_node) return -EINVAL;
-    if (vfs_get_mount_flags_for_node(out_node) & VFS_MS_RDONLY)
-        return -EROFS;
+    in_node = in_entry->node;
+    if (VFS_GET_TYPE(in_node->flags) != VFS_FILE) return -EINVAL;
+    out_node = NULL;
+    socket_output = out_entry->type == FD_TYPE_SOCKET;
+    nonblocking = (task_fd_status_flags(out_entry) & VFS_O_NONBLOCK) != 0;
+    if (out_entry->type == FD_TYPE_FILE) {
+        if ((out_entry->flags & 3) == VFS_O_RDONLY) return -EBADF;
+        if (task_fd_status_flags(out_entry) & VFS_O_APPEND) return -EINVAL;
+        out_node = out_entry->node;
+        if (!out_node || VFS_GET_TYPE(out_node->flags) != VFS_FILE ||
+            in_node == out_node) return -EINVAL;
+        if (vfs_get_mount_flags_for_node(out_node) & VFS_MS_RDONLY) return -EROFS;
+        error = vfs_check_perm(out_node, VFS_PERM_WRITE);
+        if (error < 0) return error;
+    } else if (out_entry->type == FD_TYPE_PIPE_W || out_entry->type == FD_TYPE_PIPE_RW) {
+        locked = task_fd_lock(current_task);
+        pipe_entry = task_fd_get(current_task, out_fd);
+        if (pipe_entry && (pipe_entry->type == FD_TYPE_PIPE_W ||
+                           pipe_entry->type == FD_TYPE_PIPE_RW)) {
+            pipe = pipe_entry->private_data;
+            if (pipe) pipe_retain_reference(pipe, FD_TYPE_PIPE_W);
+        }
+        task_fd_unlock(locked);
+        if (!pipe) return -EBADF;
+    } else if (!socket_output) {
+        return -EINVAL;
+    }
     error = vfs_check_perm(in_node, VFS_PERM_READ);
     if (error < 0) return error;
-    error = vfs_check_perm(out_node, VFS_PERM_WRITE);
-    if (error < 0) return error;
-    task_fd_io_begin(&io, offset_ptr ? NULL : in_entry, out_entry);
+    task_fd_io_begin(&io, offset_ptr ? NULL : in_entry, out_node ? out_entry : NULL);
     if (offset_ptr) {
-        if (!posix_user_range_mapped((uint64_t)offset_ptr, sizeof(off_value)))
+        if (!user_access_ok(offset_ptr, sizeof(off_value), UACCESS_WRITE))
             return -EFAULT;
+        user_access_end();
         if (copy_from_user(&off_value, offset_ptr, sizeof(off_value)) < 0)
             return -EFAULT;
         if (off_value < 0) return -EINVAL;
@@ -2858,7 +3058,7 @@ static int sys_sendfile(int out_fd, int in_fd, int64_t *offset_ptr,
     } else {
         in_pos = task_fd_position_get(in_entry);
     }
-    out_pos = task_fd_position_get(out_entry);
+    out_pos = out_node ? task_fd_position_get(out_entry) : 0;
     total = 0;
     while (total < count) {
         want = count - total;
@@ -2869,15 +3069,28 @@ static int sys_sendfile(int out_fd, int in_fd, int64_t *offset_ptr,
                 want = in_node->length - (in_pos + total);
         }
         got = vfs_read(in_node, in_pos + total, want, chunk);
+        if ((int64_t)got < 0) {
+            if (total) break;
+            return (int)got;
+        }
         if (got > want) got = want;
         if (got == 0) break;
-        put = vfs_write(out_node, out_pos + total, got, chunk);
-        if (put == 0 || put > got) {
-            if (total > 0) break;
-            return (int64_t)put < 0 ? (int)put : -EIO;
+        if (pipe) {
+            put = syscall_pipe_write_kernel(pipe, chunk, got,
+                                            count <= PIPE_BUF_SIZE ? got : 0,
+                                            nonblocking);
+        } else if (socket_output) {
+            put = socket_write(out_fd, chunk, (int)got);
+        } else {
+            put = (int64_t)vfs_write(out_node, out_pos + total, got, chunk);
         }
-        total += put;
-        if (put < got) break;
+        if (put <= 0 || (uint64_t)put > got) {
+            if (total > 0) break;
+            if (put == -EPIPE) deliver_signal_to_task(current_task, 13);
+            return put < 0 ? (int)put : -EIO;
+        }
+        total += (uint64_t)put;
+        if ((uint64_t)put < got) break;
     }
     if (offset_ptr) {
         off_value = (int64_t)(in_pos + total);
@@ -2886,7 +3099,7 @@ static int sys_sendfile(int out_fd, int in_fd, int64_t *offset_ptr,
     } else {
         task_fd_position_set(in_entry, in_pos + total);
     }
-    task_fd_position_set(out_entry, out_pos + total);
+    if (out_node) task_fd_position_set(out_entry, out_pos + total);
     return (int)total;
 }
 
@@ -2957,6 +3170,7 @@ void syscalls_posix_init(void) {
     syscall_table_set(SYSCALL_CLOCK_NANOSLEEP, (void *)(sys_clock_nanosleep));
     syscall_table_set(SYSCALL_GETTIMEOFDAY, (void *)(sys_gettimeofday));
     syscall_table_set(SYSCALL_EXECVE, (void *)(sys_execve));
+    syscall_table_set(SYSCALL_EXECVEAT, (void *)(sys_execveat));
     syscall_table_set(SYSCALL_LSEEK, (void *)(sys_lseek_new));
     syscall_table_set(SYSCALL_FCNTL, (void *)(sys_fcntl));
     syscall_table_set(SYSCALL_TRUNCATE, (void *)(sys_truncate));
@@ -2973,6 +3187,7 @@ void syscalls_posix_init(void) {
     syscall_table_set(SYSCALL_FCHOWN, (void *)(sys_fchown));
     syscall_table_set(SYSCALL_FSYNC, (void *)(sys_fsync));
     syscall_table_set(SYSCALL_FDATASYNC, (void *)(sys_fdatasync));
+    syscall_table_set(SYSCALL_SYNC_FILE_RANGE, (void *)(sys_sync_file_range));
     syscall_table_set(SYSCALL_SYNC, (void *)(sys_sync));
     syscall_table_set(SYSCALL_SYNCFS, (void *)(sys_syncfs));
     syscall_table_set(SYSCALL_FLOCK, (void *)(sys_flock));

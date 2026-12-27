@@ -55,6 +55,10 @@ int dns6_set_servers(const ipv6_addr_t *servers, int count)
     return 0;
 }
 
+void smp_tlb_flush_poll(void)
+{
+}
+
 uint64_t pit_get_ticks(void)
 {
     return ticks;

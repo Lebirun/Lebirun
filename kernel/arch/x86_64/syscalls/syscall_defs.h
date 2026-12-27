@@ -39,7 +39,7 @@ int socket_datagram_fd(int fd);
 int socket_write_user(int fd, const char *buf, int len);
 int socket_write_vectors(int fd, const void *iov, int count);
 int vfs_dir_write_check(vfs_node_t *dir, const char *name);
-int syscall_vfs_open_resolved(char *path, int flags, int mode);
+int syscall_vfs_open_resolved(vfs_node_t *base, char *path, int flags, int mode);
 int syscall_openat(int dirfd, const char *path, int flags, int mode);
 int syscall_fchmodat2(int dirfd, const char *path, int mode, int flags);
 int syscall_fchownat(int dirfd, const char *path, int owner, int group, int flags);
@@ -141,6 +141,7 @@ int syscall_faccessat(int dirfd, const char *path, int mode);
 #define EALREADY 114
 #define EINPROGRESS 115
 #define ESTALE   116
+#define ECANCELED 125
 
 #define SYSCALL_EXIT 0
 #define SYSCALL_WRITE 1
@@ -400,7 +401,6 @@ int syscall_faccessat(int dirfd, const char *path, int mode);
 #define SYSCALL_SHMDT 240
 #define SYSCALL_SHMCTL 241
 #define SYSCALL_SHM_OPEN 242
-#define SYSCALL_SHM_UNLINK 243
 
 #define SYSCALL_DLOPEN 244
 #define SYSCALL_DLSYM 245
@@ -509,10 +509,20 @@ int syscall_faccessat(int dirfd, const char *path, int mode);
 #define SYSCALL_RMDIR 359
 #define SYSCALL_FACCESSAT2 360
 #define SYSCALL_FCHMODAT2 361
+#define SYSCALL_EXIT_GROUP 362
+#define SYSCALL_SHM_UNLINK 363
+#define SYSCALL_VFS_UMOUNT2 364
 #define SYSCALL_PREADV 10035
 #define SYSCALL_PWRITEV 10036
 #define SYSCALL_PWRITEV2 10057
 #define SYSCALL_SENDMMSG 10059
+#define SYSCALL_SYNC_FILE_RANGE 10072
+#define SYSCALL_EXECVEAT 10052
+#define SYSCALL_TIMER_CREATE_ABI 10040
+#define SYSCALL_TIMER_SETTIME_ABI 10041
+#define SYSCALL_TIMER_GETTIME_ABI 10042
+#define SYSCALL_TIMER_GETOVERRUN_ABI 10043
+#define SYSCALL_TIMER_DELETE_ABI 10044
 
 #define NR_SYSCALLS 300
 
@@ -625,15 +635,27 @@ extern int tty_count;
 
 void syscall_table_set(int number, void *handler);
 void *syscall_table_get(int number);
-#define PIDFD_BASE_FD 0x68000000
-#define PIDFD_END_FD 0x70000000
-
-int pidfd_is_fd(int fd);
-int pidfd_poll_events(int fd);
-int pidfd_close_fd(int fd);
-void pidfd_close_range(unsigned int first, unsigned int last, int cloexec);
-void pidfd_close_cloexec(pid_t pid);
-void pidfd_close_task(pid_t pid);
+int socket_write(int fd, const void *buf, int len);
+int socket_restartable(int fd, int sending, int default_result);
+int socket_write_mode(int fd, const void *buf, int len, int nonblock);
+int socket_write_entry(const task_fd_t *entry, const void *buf, int len, int nonblock);
+void socket_retain_task_fd(task_fd_t *descriptor);
+void socket_release_task_fd(task_fd_t *descriptor);
+int syscall_pipe_peek_kernel(pipe_t *pipe, void *buffer, size_t count, int nonblock);
+void syscall_pipe_finish_read(pipe_t *pipe, size_t count);
+int syscall_pipe_transfer(pipe_t *in, pipe_t *out, size_t len, int nonblock,
+                          int consume);
+int syscall_pipe_write_kernel(pipe_t *pipe, const uint8_t *buffer, uint64_t chunk,
+                              uint64_t atomic_size, int nonblocking);
+void inotify_retain(const task_fd_t *descriptor);
+void inotify_release(const task_fd_t *descriptor);
+int inotify_status(const task_fd_t *descriptor, int *flags);
+int inotify_poll(const task_fd_t *descriptor);
+uint64_t inotify_poll_sequence(const task_fd_t *descriptor);
+void pidfd_retain(const task_fd_t *descriptor);
+void pidfd_release(const task_fd_t *descriptor);
+int pidfd_status(const task_fd_t *descriptor, int *flags);
+int pidfd_poll_events(const task_fd_t *descriptor);
 pid_t pidfd_lookup(int pidfd);
 void sysrq_handle_key(char c, int from_irq);
 

@@ -7,13 +7,7 @@ struct vfs_node;
 
 int inotify_is_fd(int fd);
 int inotify_read_fd(int fd, void *buffer, int length);
-int inotify_close_fd(int fd);
-void inotify_close_range(unsigned int first, unsigned int last, int cloexec);
-void inotify_close_cloexec(pid_t pid);
-int inotify_poll_fd(int fd);
 int inotify_pending_bytes(int fd);
-uint64_t inotify_poll_sequence(int fd);
-void inotify_close_task(pid_t pid);
 void inotify_notify(struct vfs_node *node, uint32_t mask, const char *name);
 void inotify_rename(struct vfs_node *node, struct vfs_node *old_parent,
                     const char *old_name, struct vfs_node *new_parent,

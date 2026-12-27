@@ -11,6 +11,7 @@
 uint64_t timekeeping_monotonic_ns(void);
 uint64_t timekeeping_realtime_ns(void);
 int timekeeping_get_ns(int clock_id, uint64_t *value);
+uint64_t timekeeping_realtime_generation(void);
 int timekeeping_set_realtime_ns(uint64_t value);
 
 void tsc_init(void);

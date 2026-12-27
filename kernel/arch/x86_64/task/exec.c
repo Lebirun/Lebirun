@@ -359,7 +359,6 @@ static int task_exec_with_args_common(
     int envp_table_index;
     task_vm_t *old_vm;
     task_vm_t *new_vm;
-    task_t *leader;
     int load_errno;
     uint64_t new_user_brk;
     uint64_t exec_euid;
@@ -693,6 +692,15 @@ static int task_exec_with_args_common(
         task_set_exec_state(current_task, 0);
         return -KERR_ENOMEM;
     }
+    load_result = task_exec_thread_group(current_task);
+    if (load_result < 0) {
+        task_file_map_list_release(&new_file_maps);
+        kfree(new_vm);
+        vmm_free_pml4(new_pd);
+        task_free_owned_exec_args(argc, k_argv, envc, k_envp);
+        task_set_exec_state(current_task, 0);
+        return load_result;
+    }
 
     if (base) {
         for (n = 0; n < 15 && base[n]; n++)
@@ -731,6 +739,7 @@ static int task_exec_with_args_common(
     regs->rip = final_entry;
 
     task_fd_close_cloexec(current_task);
+    posix_timers_release_task(current_task);
 
     {
         extern void task_reset_signals_on_exec(void);
@@ -784,14 +793,10 @@ static int task_exec_with_args_common(
         kfree(old_vm);
     }
     current_task->shares_address_space = false;
-    if (current_task->thread) {
-        lock_scheduler();
-        leader = task_find(current_task->ppid);
-        if (leader) current_task->ppid = leader->ppid;
-        unlock_scheduler();
-    }
-    current_task->thread = 0;
     current_task->sighand_private = false;
+    current_task->clear_child_tid = NULL;
+    current_task->robust_list = NULL;
+    current_task->robust_list_len = 0;
 
     current_task->tls_base = 0;
     current_task->tls_limit = 0;
@@ -804,6 +809,10 @@ static int task_exec_with_args_common(
     }
     creds_apply_exec_ids(current_task, exec_euid, exec_egid);
     task_trace_exec();
+    if (current_task->vfork_pending) {
+        current_task->vfork_pending = 0;
+        waitq_wake_all(&current_task->join_waiters);
+    }
     unlock_scheduler();
     task_reset_fpu_state(current_task);
 

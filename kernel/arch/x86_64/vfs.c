@@ -23,14 +23,18 @@ extern void pfa_ref_gc(void);
 extern void copy_file_range_release_mount(vfs_node_t *root);
 extern int vfs_check_perm_ids(vfs_node_t *node, int want, int real_ids);
 
+static uint64_t vfs_next_mount_id = 2;
 static vfs_node_t *vfs_root = NULL;
 static vfs_fs_type_t *registered_fs = NULL;
 static mutex_t vfs_lock;
+static mutex_t vfs_mount_lock;
 static int squashfs_access_blocked = 0;
 
 static int vfs_mount_set_strings(vfs_mount_t *mount, const char *path,
                                  const char *device);
 static void vfs_mount_clear_strings(vfs_mount_t *mount);
+static vfs_node_t *vfs_namei_lookup(const char *path, int follow_final,
+                                    int real_ids, int mark_used, int *error);
 
 struct vfs_mnt_ns {
     vfs_mount_t *mounts;
@@ -73,6 +77,7 @@ int vfs_unshare_ns(task_t *task) {
             if (!old_ns->mounts[i].in_use) continue;
             ns->mounts[i].in_use = 1;
             ns->mounts[i].flags = old_ns->mounts[i].flags;
+            ns->mounts[i].device_id = old_ns->mounts[i].device_id;
             ns->mounts[i].root = old_ns->mounts[i].root;
             ns->mounts[i].fs_type = old_ns->mounts[i].fs_type;
             if (vfs_mount_set_strings(&ns->mounts[i],
@@ -251,6 +256,7 @@ static int vfs_grow_mounts(vfs_mnt_ns_t *ns) {
 
 void KERNEL_INIT vfs_init(void) {
     mutex_init(&vfs_lock);
+    mutex_init(&vfs_mount_lock);
 
     vfs_init_ns.mounts = NULL;
     vfs_init_ns.capacity = 0;
@@ -450,7 +456,8 @@ static const char *vfs_detect_fs(const char *device) {
     return NULL;
 }
 
-int vfs_mount_flags(const char *device, const char *mountpoint, const char *fs_type, uint64_t flags, const char *data) {
+static int vfs_mount_locked(const char *device, const char *mountpoint,
+                             const char *fs_type, uint64_t flags, const char *data) {
     int slot;
     int i;
     const char *end;
@@ -548,6 +555,9 @@ int vfs_mount_flags(const char *device, const char *mountpoint, const char *fs_t
         root->flags |= VFS_MOUNTPOINT;
     }
 
+    ns->mounts[slot].device_id =
+        __atomic_fetch_add(&vfs_next_mount_id, 1, __ATOMIC_RELAXED);
+    ns->mounts[slot].expiry_marked = 0;
     ns->mounts[slot].in_use = 1;
     ns->mounts[slot].flags = flags | (fs->mount_flags ? fs->mount_flags(root) : 0);
     ns->mounts[slot].root = root;
@@ -607,6 +617,16 @@ int vfs_mount_flags(const char *device, const char *mountpoint, const char *fs_t
     return 0;
 }
 
+int vfs_mount_flags(const char *device, const char *mountpoint, const char *fs_type,
+                    uint64_t flags, const char *data) {
+    int result;
+
+    mutex_lock(&vfs_mount_lock);
+    result = vfs_mount_locked(device, mountpoint, fs_type, flags, data);
+    mutex_unlock(&vfs_mount_lock);
+    return result;
+}
+
 int vfs_mount(const char *device, const char *mountpoint, const char *fs_type) {
     return vfs_mount_flags(device, mountpoint, fs_type, 0, NULL);
 }
@@ -616,16 +636,75 @@ uint64_t vfs_readonly_mount_flags(vfs_node_t *root) {
     return VFS_MS_RDONLY;
 }
 
-int vfs_unmount(const char *mountpoint) {
+static int vfs_path_within_mount(const char *path, const char *mountpoint,
+                                 size_t length) {
+    return path && !strncmp(path, mountpoint, length) &&
+           (!path[length] || path[length] == '/');
+}
+
+static int vfs_mount_has_task_paths(vfs_mnt_ns_t *ns, const char *mountpoint,
+                                    size_t length) {
+    task_t *task;
+    const char *relative;
+    size_t root_length;
+    int busy;
+
+    busy = 0;
+    lock_scheduler();
+    for (task = all_tasks_head; task; task = task->all_next) {
+        if (task->state == TASK_DEAD ||
+            (task->mnt_ns ? task->mnt_ns : &vfs_init_ns) != ns) continue;
+        if (vfs_path_within_mount(task->root, mountpoint, length)) {
+            busy = 1;
+            break;
+        }
+        relative = mountpoint;
+        if (task->root) {
+            root_length = strlen(task->root);
+            if (!vfs_path_within_mount(mountpoint, task->root, root_length)) continue;
+            relative += root_length;
+        }
+        if (vfs_path_within_mount(task->cwd, relative, strlen(relative))) {
+            busy = 1;
+            break;
+        }
+    }
+    unlock_scheduler();
+    return busy;
+}
+
+static int vfs_unmount_locked(const char *mountpoint, vfs_node_t *node,
+                               unsigned int flags) {
     vfs_mnt_ns_t *ns;
+    vfs_mount_t *mount;
     int i;
+    int j;
     int ret;
-    
-    if (!mountpoint) return -1;
     
     ns = vfs_task_ns();
     for (i = 0; i < ns->capacity; i++) {
-        if (ns->mounts[i].in_use && strcmp(ns->mounts[i].path, mountpoint) == 0) {
+        if (ns->mounts[i].in_use && (node ? ns->mounts[i].root == node :
+            !strcmp(ns->mounts[i].path, mountpoint))) {
+            mount = &ns->mounts[i];
+            mountpoint = mount->path;
+            if (flags) {
+                if (mount->path_length == 1 && mountpoint[0] == '/') return -EBUSY;
+                if (!mount->fs_type || strcmp(mount->fs_type->name, "tmpfs"))
+                    return -EOPNOTSUPP;
+                for (j = 0; j < ns->capacity; j++) {
+                    if (j != i && ns->mounts[j].in_use &&
+                        vfs_path_within_mount(ns->mounts[j].path, mountpoint,
+                                              mount->path_length))
+                        return -EBUSY;
+                }
+                if (vfs_mount_has_task_paths(ns, mountpoint, mount->path_length))
+                    return -EBUSY;
+                if (!(flags & VFS_MNT_DETACH) && ramfs_mount_busy(mount->root))
+                    return -EBUSY;
+                if ((flags & VFS_MNT_EXPIRE) &&
+                    !__atomic_exchange_n(&mount->expiry_marked, 1, __ATOMIC_ACQ_REL))
+                    return -EAGAIN;
+            }
             copy_file_range_release_mount(ns->mounts[i].root);
             overlay_flush_cache();
             squashfs_flush_cache();
@@ -642,13 +721,17 @@ int vfs_unmount(const char *mountpoint) {
                 vfs_close(ns->mounts[i].covered);
                 ns->mounts[i].covered = NULL;
             }
+            if (flags & VFS_MNT_DETACH)
+                __atomic_fetch_or(&mount->root->flags, VFS_DETACHED_ROOT |
+                    ((uint32_t)(mount->flags & 15u) << VFS_DETACHED_FLAGS_SHIFT),
+                    __ATOMIC_RELEASE);
             
+            printf("VFS: Unmounted %s\n", mountpoint);
             ns->mounts[i].in_use = 0;
             vfs_mount_clear_strings(&ns->mounts[i]);
             ns->mounts[i].root = NULL;
             ns->mounts[i].fs_type = NULL;
             
-            printf("VFS: Unmounted %s\n", mountpoint);
             overlay_flush_cache();
             squashfs_flush_cache();
             kstack_reclaim_unused();
@@ -658,7 +741,32 @@ int vfs_unmount(const char *mountpoint) {
         }
     }
     
-    return -1; 
+    return -EINVAL;
+}
+
+int vfs_unmount(const char *mountpoint) {
+    int result;
+
+    if (!mountpoint) return -EINVAL;
+    mutex_lock(&vfs_mount_lock);
+    result = vfs_unmount_locked(mountpoint, NULL, 0);
+    mutex_unlock(&vfs_mount_lock);
+    return result;
+}
+
+int vfs_unmount_path(const char *path, unsigned int flags) {
+    vfs_node_t *node;
+    int result;
+
+    mutex_lock(&vfs_mount_lock);
+    node = vfs_namei_lookup(path, !(flags & VFS_UMOUNT_NOFOLLOW), 0, 0, &result);
+    if (node) {
+        result = VFS_GET_TYPE(node->flags) == VFS_SYMLINK ? -EINVAL : 0;
+        vfs_release(node);
+        if (!result) result = vfs_unmount_locked(NULL, node, flags & ~VFS_UMOUNT_NOFOLLOW);
+    }
+    mutex_unlock(&vfs_mount_lock);
+    return result;
 }
 
 int KERNEL_INIT vfs_remove_mount(const char *mountpoint) {
@@ -688,6 +796,7 @@ uint64_t vfs_read(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buf
     read = node->read(node, offset, size, buffer);
     if (read <= size && VFS_GET_TYPE(node->flags) == VFS_FILE)
         pfa_copy_mapped_file(node, offset, read, buffer, 0);
+    if (read && read <= size) inotify_notify(node, 0x00000001U, NULL);
     return read;
 }
 
@@ -931,13 +1040,23 @@ uint64_t vfs_transfer_write(vfs_node_t *node, uint64_t offset, uint64_t size,
     return vfs_write(node, offset, size, buffer);
 }
 
+void vfs_pin(vfs_node_t *node) {
+    if (!node) return;
+    __atomic_add_fetch(&node->ref_count, 1, __ATOMIC_ACQ_REL);
+    vfs_lookup_hazard_clear(node);
+}
+
+void vfs_unpin(vfs_node_t *node) {
+    if (node && __atomic_sub_fetch(&node->ref_count, 1, __ATOMIC_ACQ_REL) == 0)
+        vfs_release(node);
+}
+
 void vfs_open(vfs_node_t *node, uint64_t flags) {
     open_type_t open;
     uintptr_t open_addr;
 
     if (!node) return;
-    __atomic_add_fetch(&node->ref_count, 1, __ATOMIC_ACQ_REL);
-    vfs_lookup_hazard_clear(node);
+    vfs_pin(node);
     open = node->open;
     open_addr = (uintptr_t)open;
     if (open && open_addr >= KERNEL_VMA) open(node, flags);
@@ -1259,6 +1378,7 @@ int vfs_create(vfs_node_t *parent, const char *name, uint64_t flags) {
 
     if (!parent || !name) return -1;
     if (VFS_GET_TYPE(parent->flags) != VFS_DIRECTORY) return -1;
+    if (parent->flags & VFS_UNLINKED) return -ENOENT;
     create = parent->ops ? parent->ops->create : NULL;
     if (create) {
         result = create(parent, name, flags);
@@ -1272,6 +1392,9 @@ int vfs_create(vfs_node_t *parent, const char *name, uint64_t flags) {
 int vfs_unlink(vfs_node_t *parent, const char *name) {
     unlink_type_t unlink;
     vfs_node_t *target;
+    uint64_t links;
+    uint64_t blocks;
+    uint32_t mask;
     int result;
 
     if (!parent || !name) return -1;
@@ -1282,8 +1405,19 @@ int vfs_unlink(vfs_node_t *parent, const char *name) {
         vfs_open(target, 0);
         result = unlink(parent, name);
         if (result == 0) {
-            if (target) inotify_invalidate_node(target);
-            inotify_notify(parent, 0x00000200U, name);
+            mask = 0x00000200U;
+            if (target) {
+                if (VFS_GET_TYPE(target->flags) == VFS_DIRECTORY) mask |= 0x40000000U;
+                __atomic_fetch_or(&target->flags, VFS_UNLINKED, __ATOMIC_RELEASE);
+                links = target->flags & VFS_LINGER_PARENT ?
+                        ramfs_node_link_count(target) : 0;
+                blocks = 0;
+                if (target->ops && target->ops->stat_usage)
+                    target->ops->stat_usage(target, &links, &blocks);
+                if (!links || VFS_GET_TYPE(target->flags) == VFS_DIRECTORY)
+                    inotify_invalidate_node(target);
+            }
+            inotify_notify(parent, mask, name);
         }
         vfs_close(target);
         return result;
@@ -1586,10 +1720,16 @@ static char *vfs_build_symlink_path(const char *base_dir, size_t base_len,
 }
 
 
+static void vfs_mount_used(vfs_mount_t *mount) {
+    if (__atomic_load_n(&mount->expiry_marked, __ATOMIC_RELAXED))
+        __atomic_store_n(&mount->expiry_marked, 0, __ATOMIC_RELEASE);
+}
+
 static vfs_node_t *vfs_namei_once_dynamic(char *resolved,
                                           int follow_final,
                                           int redirected_before,
                                           int real_ids,
+                                          int mark_used,
                                           char **redirect,
                                           int *did_redirect, int *error) {
     char *component;
@@ -1631,6 +1771,7 @@ static vfs_node_t *vfs_namei_once_dynamic(char *resolved,
     node_is_transient = 0;
     mount = find_mount_for_path(resolved);
     if (mount && mount->root) {
+        if (mark_used) vfs_mount_used(mount);
         node = mount->root;
         remaining = resolved + mount->path_length;
         if (*remaining == '/') {
@@ -1703,6 +1844,7 @@ static vfs_node_t *vfs_namei_once_dynamic(char *resolved,
             for (i = 0; i < ns->capacity; i++) {
                 mount = &ns->mounts[i];
                 if (!mount->in_use || mount->covered != next) continue;
+                if (mark_used) vfs_mount_used(mount);
                 if (next->flags & VFS_DYNAMIC) vfs_release(next);
                 next = mount->root;
                 vfs_lookup_hazard_set(next);
@@ -1749,8 +1891,8 @@ not_directory:
 
 #define VFS_SYMLOOP_MAX 40
 
-vfs_node_t *vfs_namei_access(const char *path, int follow_final,
-                            int real_ids, int *error) {
+static vfs_node_t *vfs_namei_lookup(const char *path, int follow_final,
+                                    int real_ids, int mark_used, int *error) {
     char *redirect;
     char *current;
     vfs_node_t *result;
@@ -1765,7 +1907,7 @@ vfs_node_t *vfs_namei_access(const char *path, int follow_final,
     did_redirect = 0;
     for (;;) {
         result = vfs_namei_once_dynamic(current, follow_final, did_redirect,
-                                        real_ids, &redirect, &did_redirect, error);
+                                        real_ids, mark_used, &redirect, &did_redirect, error);
         if (!did_redirect) return result;
         if (did_redirect == 1 && ++links > VFS_SYMLOOP_MAX) {
             if (error) *error = -ELOOP;
@@ -1774,6 +1916,138 @@ vfs_node_t *vfs_namei_access(const char *path, int follow_final,
         }
         current = redirect;
     }
+}
+
+vfs_node_t *vfs_namei_access(const char *path, int follow_final,
+                            int real_ids, int *error) {
+    return vfs_namei_lookup(path, follow_final, real_ids, 1, error);
+}
+
+vfs_node_t *vfs_resolve_at(vfs_node_t *base, const char *path, int follow_final,
+                           int real_ids, int *error) {
+    vfs_node_t *node;
+    vfs_node_t *next;
+    vfs_node_t *root;
+    vfs_mnt_ns_t *ns;
+    char *storage;
+    char *component;
+    char *rest;
+    char *target;
+    char *joined;
+    char separator;
+    size_t target_len;
+    size_t rest_len;
+    int links;
+    int i;
+
+    if (!base || path[0] == '/') {
+        node = vfs_namei_access(path, follow_final, real_ids, error);
+        vfs_pin(node);
+        return node;
+    }
+    storage = kmalloc(strlen(path) + 1);
+    if (!storage) {
+        *error = -ENOMEM;
+        return NULL;
+    }
+    strcpy(storage, path);
+    root = current_task && current_task->root ?
+           vfs_namei_access("/", 1, real_ids, error) : vfs_root;
+    vfs_pin(root);
+    node = base;
+    vfs_pin(node);
+    rest = storage;
+    ns = vfs_task_ns();
+    links = 0;
+    while (*rest) {
+        if (VFS_GET_TYPE(node->flags) != VFS_DIRECTORY) {
+            *error = -ENOTDIR;
+            goto fail;
+        }
+        if (current_task && current_task->is_user && (node->mask & ~7ULL) &&
+            vfs_check_perm_ids(node, VFS_PERM_EXEC, real_ids) < 0) {
+            *error = -EACCES;
+            goto fail;
+        }
+        component = rest;
+        while (*rest && *rest != '/') rest++;
+        separator = *rest;
+        *rest = '\0';
+        if (!strcmp(component, ".")) {
+            next = node;
+        } else if (!strcmp(component, "..")) {
+            next = node == root || !node->parent ? node : node->parent;
+        } else {
+            next = vfs_finddir(node, component);
+            if (!next) {
+                *error = -ENOENT;
+                goto fail;
+            }
+            if (next->flags & VFS_MOUNTPOINT) {
+                for (i = 0; i < ns->capacity; i++) {
+                    if (!ns->mounts[i].in_use || ns->mounts[i].covered != next) continue;
+                    vfs_mount_used(&ns->mounts[i]);
+                    vfs_release(next);
+                    next = ns->mounts[i].root;
+                    break;
+                }
+            }
+        }
+        vfs_pin(next);
+        *rest = separator;
+        if (VFS_GET_TYPE(next->flags) == VFS_SYMLINK && (separator || follow_final)) {
+            if (++links > VFS_SYMLOOP_MAX) {
+                vfs_unpin(next);
+                *error = -ELOOP;
+                goto fail;
+            }
+            target = vfs_readlink_node(next);
+            vfs_unpin(next);
+            if (!target) {
+                *error = -ENOENT;
+                goto fail;
+            }
+            target_len = strlen(target);
+            rest_len = strlen(rest);
+            joined = rest_len < SIZE_MAX - target_len ?
+                     kmalloc(target_len + rest_len + 1) : NULL;
+            if (joined) {
+                memcpy(joined, target, target_len);
+                memcpy(joined + target_len, rest, rest_len + 1);
+            }
+            kfree(target);
+            if (!joined) {
+                *error = -ENOMEM;
+                goto fail;
+            }
+            kfree(storage);
+            storage = joined;
+            rest = storage;
+            if (*rest == '/') {
+                vfs_unpin(node);
+                node = vfs_namei_access(rest, follow_final, real_ids, error);
+                vfs_pin(node);
+                break;
+            }
+            continue;
+        }
+        vfs_unpin(node);
+        node = next;
+        if (separator && VFS_GET_TYPE(node->flags) != VFS_DIRECTORY) {
+            *error = -ENOTDIR;
+            goto fail;
+        }
+        while (*rest == '/') rest++;
+    }
+    vfs_unpin(root);
+    kfree(storage);
+    return node;
+
+fail:
+    vfs_unpin(node);
+    vfs_unpin(root);
+    kfree(storage);
+    return NULL;
 }
 
 vfs_node_t *vfs_namei_error(const char *path, int follow_final, int *error) {
@@ -1968,6 +2242,7 @@ vfs_mount_t *vfs_get_mount_for_node(vfs_node_t *node) {
             if (ns->mounts[i].in_use && ns->mounts[i].root == ancestor)
                 return &ns->mounts[i];
         }
+        if (ancestor->flags & VFS_DETACHED_ROOT) break;
         ancestor = ancestor->parent;
     }
     return NULL;
@@ -1977,7 +2252,13 @@ uint64_t vfs_get_mount_flags_for_node(vfs_node_t *node) {
     vfs_mount_t *mount;
 
     mount = vfs_get_mount_for_node(node);
-    return mount ? mount->flags : 0;
+    if (mount) return mount->flags;
+    while (node) {
+        if (node->flags & VFS_DETACHED_ROOT)
+            return (node->flags >> VFS_DETACHED_FLAGS_SHIFT) & 15u;
+        node = node->parent;
+    }
+    return 0;
 }
 
 int vfs_sync_node(vfs_node_t *node, int data_only) {
@@ -2006,20 +2287,19 @@ int vfs_sync_all(int data_only) {
     return result;
 }
 
-int vfs_set_times(vfs_node_t *node, uint64_t atime, uint64_t mtime,
-                  uint64_t ctime) {
+int vfs_set_times(vfs_node_t *node, const vfs_time_t times[3]) {
     vfs_mount_t *mount;
 
     if (!node) return -1;
     if (node->ops && node->ops->set_times)
-        return node->ops->set_times(node, atime, mtime, ctime);
+        return node->ops->set_times(node, times);
     mount = vfs_get_mount_for_node(node);
     if (!mount || !mount->fs_type || !mount->fs_type->name) return -1;
     if (strcmp(mount->fs_type->name, "ramfs") == 0 ||
         strcmp(mount->fs_type->name, "tmpfs") == 0)
-        return ramfs_set_times_node(node, atime, mtime, ctime);
+        return ramfs_set_times_node(node, times);
     if (strcmp(mount->fs_type->name, "ext4") == 0)
-        return ext4_set_times_node(node, atime, mtime, ctime);
+        return ext4_set_times_node(node, times);
     return -1;
 }
 

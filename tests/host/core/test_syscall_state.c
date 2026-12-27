@@ -10,6 +10,20 @@ static task_t parent = {.pid = 20, .pml4_phys = 0x1000};
 static task_t child = {.pid = 21, .pml4_phys = 0x2000};
 static task_t *running = &parent;
 static unsigned wakeups;
+uint64_t pit_freq = 1000;
+
+int socket_restartable(int fd, int sending, int default_result)
+{
+    (void)fd;
+    (void)sending;
+    return default_result;
+}
+
+void task_timer_signal_delivered(int id, int overrun)
+{
+    (void)id;
+    (void)overrun;
+}
 
 task_t *task_current(void)
 {

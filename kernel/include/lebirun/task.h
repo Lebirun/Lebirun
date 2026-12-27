@@ -7,8 +7,11 @@
 
 struct vfs_node;
 struct cpu_info;
+struct pidfd_entry;
 
 #define TASK_INIT_FDS 3
+#define TASK_SIGCHLD_REAP 1
+#define TASK_SIGCHLD_IGNORE 2
 #define TASK_EXIT_PENDING (1ULL << 61)
 #define TASK_EXIT_SIGNAL (1ULL << 59)
 #define USER_DYNAMIC_BASE 0x00500000u
@@ -32,6 +35,9 @@ struct cpu_info;
 #define FD_TYPE_TIMER  11
 #define FD_TYPE_EPOLL  12
 #define FD_TYPE_SIGNAL 13
+#define FD_TYPE_PIDFD  14
+#define FD_TYPE_INOTIFY 15
+#define FD_TYPE_PATH    16
 
 #define FD_TYPE_IS_PTY(type) ((type) == FD_TYPE_PTY_MASTER || \
                               (type) == FD_TYPE_PTY_SLAVE)
@@ -122,6 +128,16 @@ typedef struct task_vm {
 #define TASK_KERNEL_STAGE_FILE_FAULT 5
 #define TASK_KERNEL_STAGE_MUTEX      6
 
+typedef struct {
+    uint64_t utime;
+    uint64_t stime;
+    uint64_t maxrss;
+    uint64_t minflt;
+    uint64_t majflt;
+    uint64_t nvcsw;
+    uint64_t nivcsw;
+} task_usage_t;
+
 typedef struct task {
     uint64_t id;
     pid_t pid;
@@ -191,6 +207,12 @@ typedef struct task {
     uint8_t job_stop_signal;
     uint8_t job_event;
     uint8_t thread;
+    uint8_t vfork_pending;
+    uint8_t clone_exit_signal;
+    uint8_t sigchld_reap;
+    unsigned int live_threads;
+    pid_t creator_tid;
+    pid_t exec_owner;
 
     void *signal_data;
     void *creds_data;
@@ -199,8 +221,9 @@ typedef struct task {
     void *robust_list;
     size_t robust_list_len;
     uint32_t futex_bitset;
+    uint64_t futex_realtime_deadline;
     char name[16];
-    int pidfd_head;
+    struct pidfd_entry *pidfd_head;
 
     uint64_t start_tick;
     uint64_t utime;
@@ -233,6 +256,7 @@ typedef struct task {
     uint64_t exec_old_pages_count;
     struct vfs_node *vfs_lookup_node;
 
+    task_usage_t *exited_threads_usage;
     void *timer_data;
     void *limits_data;
     uint64_t alarm_tick;
@@ -324,6 +348,9 @@ task_t* task_find_by_pml4(uint64_t pml4_phys);
 #define TASK_WCONTINUED 8
 #define TASK_WTRACE 16
 #define TASK_WNOWAIT 0x1000000
+#define TASK_WNOTHREAD 0x20000000u
+#define TASK_WALL 0x40000000u
+#define TASK_WCLONE 0x80000000u
 
 typedef struct {
     uint64_t status;
@@ -337,8 +364,19 @@ typedef struct {
     uint64_t nivcsw;
 } task_wait_result_t;
 
+int task_process_exited(task_t *task);
+int task_exec_promote_locked(task_t *task, task_t *leader);
+int pidfd_transfer_exec(task_t *task, task_t *leader);
+void signal_rebind_exec(task_t *task, pid_t old_tid);
+int task_get_usage(pid_t pid, int thread, int children, task_usage_t *usage);
+void signal_notify_child(task_t *parent, task_t *child);
+void signal_notify_timer(task_t *task, int signum, int id, uint64_t value,
+                         int overrun);
+void task_timer_signal_delivered(int id, int overrun);
+void task_timers_realtime_changed(void);
 int task_wait_child(pid_t pid, pid_t pgid, int options,
-                    task_wait_result_t *result);
+                    int (*report)(pid_t, const task_wait_result_t *, void *),
+                    void *context);
 void task_job_stop(int sig);
 int task_job_continue(task_t *task);
 int task_pgrp_orphaned(pid_t pgid);
@@ -368,6 +406,7 @@ void reap_request(void);
 void exec_drain_request(void);
 void task_deferred_work(void);
 void task_exit(uint64_t exit_code);
+void task_exit_group(uint64_t exit_code);
 void task_exit_deferred(uint64_t exit_code);
 void sleep_ms(uint64_t ms);
 
@@ -454,8 +493,6 @@ int task_memory_total_allows(task_t *task, uint64_t total_bytes);
 int task_data_allows(task_t *task, uint64_t new_brk);
 int task_stack_allows(task_t *task, uint64_t additional_bytes);
 unsigned long task_rlimit_get(task_t *task, int resource, int maximum);
-int task_rlimit_set(task_t *task, int resource, unsigned long current,
-                    unsigned long maximum);
 int task_rlimit_copy(task_t *dest, task_t *src);
 void task_rlimit_free(task_t *task);
 int task_get_nice(task_t *task);
@@ -472,6 +509,9 @@ int signal_take_pending_info(task_t *task, uint64_t mask, uint8_t info[128]);
 uint64_t task_futex_key(task_t *task, const int *uaddr, int private_futex);
 int task_futex_wait(uint64_t key, const int *uaddr, int expected,
                     uint64_t timeout_ticks, uint32_t bitset);
+int task_futex_wait_absolute(uint64_t key, const int *uaddr, int expected,
+                             uint64_t deadline, uint32_t bitset, int realtime);
+void task_futex_realtime_changed(void);
 int task_futex_wake(uint64_t key, int count);
 int task_futex_wake_bitset(uint64_t key, int count, uint32_t bitset);
 int task_futex_wake_in(task_t *task, const int *uaddr, int count);
@@ -490,6 +530,7 @@ int task_fd_alloc(task_t *task, int start);
 int task_fd_reserve(task_t *task);
 void task_fd_install_file(task_t *task, int fd, void *node, uint64_t flags,
                           uint64_t offset);
+int task_fd_unshare(task_t *task);
 int task_fd_lock(task_t *task);
 void task_fd_unlock(int locked);
 int task_fd_ensure_capacity(task_t *task, int min_fd);
@@ -542,9 +583,15 @@ int task_set_cwd(task_t *task, const char *cwd);
 int task_copy_cwd(task_t *task, const task_t *source);
 int task_set_root(task_t *task, const char *root);
 
-pid_t task_fork(registers_t *parent_regs, int share_address_space,
+#define TASK_FORK_SHARE_FILES 4
+#define TASK_FORK_THREAD 8
+#define TASK_FORK_VFORK 16
+#define TASK_FORK_CHILD_SETTID 32
+#define TASK_FORK_CHILD_CLEARTID 64
+
+pid_t task_fork(registers_t *parent_regs, int options,
                 uint64_t child_stack, uint64_t tls_base,
-                int *parent_tid, int *child_tid);
+                int *parent_tid, int *child_tid, int exit_signal);
 int task_exec(const uint8_t *bin_start, uint64_t bin_size, registers_t *regs);
 int task_exec_with_args(const uint8_t *bin_start, uint64_t bin_size, registers_t *regs,
                         int argc, char **argv, int envc, char **envp);
@@ -561,6 +608,7 @@ void task_set_vring(task_t *task, uint8_t vring_minor);
 int deliver_signal_to_task(task_t *target, int sig);
 int deliver_signal_to_pgrp(pid_t pgid, int sig);
 void signal_deliver_pending(registers_t *regs);
+void signal_deliver_syscall(registers_t *regs, uint64_t number, int restartable);
 void signals_init_task(struct task *task);
 int signals_copy_task(task_t *child, task_t *parent);
 int task_has_pending_signals(void);

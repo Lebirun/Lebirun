@@ -137,7 +137,7 @@ static int ipv4_send_frame_mode(netif_t *netif, ipv4_addr_t dest,
 
     next_hop = dest;
 
-    if (ipv4_eq(dest, IPV4_BROADCAST)) {
+    if (ipv4_is_broadcast(netif, dest)) {
         dest_mac = MAC_BROADCAST;
     } else {
         if (!ipv4_is_local(netif, dest)) {
@@ -222,7 +222,7 @@ void ipv4_receive(netif_t *netif, uint8_t *packet, uint64_t len) {
     ip->checksum = checksum;
 
     if (!ipv4_eq(ip->dest, netif->ipv4) &&
-        !ipv4_eq(ip->dest, IPV4_BROADCAST) &&
+        !ipv4_is_broadcast(netif, ip->dest) &&
         !(netif->loopback && ip->dest.octets[0] == 127) &&
         !(ipv4_eq(netif->ipv4, IPV4_ZERO) && !netif->dhcp_configured) &&
         !(!netif->dhcp_configured && dhcp_is_negotiating())) {

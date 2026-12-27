@@ -852,6 +852,33 @@ int vmm_copy_user_page(uint64_t pml4_phys, uint64_t addr, void *buf,
     return phys ? 0 : -1;
 }
 
+int vmm_cmpxchg_user_int(uint64_t pml4_phys, uint64_t address,
+                         int *expected, int replacement) {
+    uint64_t phys;
+    uint64_t saved_flags;
+    void *view;
+    int *word;
+    int result;
+
+    if ((address & (sizeof(int) - 1)) || address < PAGE_SIZE ||
+        address >= KERNEL_VMA) return -1;
+    result = -1;
+    __asm__ volatile ("pushfq; pop %0; cli" : "=r"(saved_flags) :: "memory");
+    spin_lock(&vmm_user_lock);
+    phys = vmm_get_user_page_in_pml4(pml4_phys, address & ~(PAGE_SIZE - 1), 1);
+    if (phys) {
+        view = vmm_phys_map(phys, TEMP_SLOT(3));
+        word = (int *)((uint8_t *)view + (address & (PAGE_SIZE - 1)));
+        result = __atomic_compare_exchange_n(word, expected, replacement, 0,
+                                             __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        if (result) pfa_mark_mapped_file_dirty(phys);
+        vmm_phys_unmap(view, TEMP_SLOT(3));
+    }
+    spin_unlock(&vmm_user_lock);
+    if (saved_flags & (1 << 9)) __asm__ volatile ("sti" ::: "memory");
+    return result;
+}
+
 int vmm_clear_user_page(uint64_t pml4_phys, uint64_t addr, uint64_t size) {
     uint64_t phys;
     uint64_t saved_flags;

@@ -220,6 +220,7 @@ typedef int (*netif_poll_t)(netif_t *netif);
 
 struct netif {
     char name[16];
+    uint32_t index;
     mac_addr_t mac;
     ipv4_addr_t ipv4;
     ipv4_addr_t netmask;
@@ -228,6 +229,7 @@ struct netif {
     ipv4_addr_t dns_server2;
     ipv6_addr_t ipv6;
     ipv6_addr_t ipv6_gateway;
+    uint64_t ipv6_gateway_expiry;
     uint8_t ipv6_prefix;
     uint64_t mtu;
     uint8_t link_up;
@@ -340,6 +342,13 @@ typedef struct udp_mcast {
 
 typedef struct udp_socket {
     ipv4_addr_t local_ip;
+    ipv6_addr_t local_ip6;
+    ipv6_addr_t peer_ip;
+    uint32_t local_scope;
+    uint32_t peer_scope;
+    uint16_t peer_port;
+    uint8_t ipv4_enabled;
+    uint8_t ipv6_enabled;
     uint16_t local_port;
     uint8_t ttl;
     struct udp_datagram *recv_head;
@@ -411,6 +420,27 @@ static inline int ipv6_eq(ipv6_addr_t a, ipv6_addr_t b) {
         if (a.octets[i] != b.octets[i]) return 0;
     }
     return 1;
+}
+
+static inline int ipv6_is_mapped(ipv6_addr_t ip) {
+    ipv6_addr_t prefix = {{[10] = 0xff, [11] = 0xff}};
+
+    ip.octets[12] = ip.octets[13] = ip.octets[14] = ip.octets[15] = 0;
+    return ipv6_eq(ip, prefix);
+}
+
+static inline ipv6_addr_t ipv4_mapped_address(ipv4_addr_t ip) {
+    ipv6_addr_t result = {{[10] = 0xff, [11] = 0xff}};
+    int i;
+
+    for (i = 0; i < 4; i++) result.octets[i + 12] = ip.octets[i];
+    return result;
+}
+
+static inline ipv4_addr_t ipv6_mapped_address(ipv6_addr_t ip) {
+    ipv4_addr_t result = {{ip.octets[12], ip.octets[13], ip.octets[14], ip.octets[15]}};
+
+    return result;
 }
 
 #define IPV4_ADDR(a,b,c,d) ((ipv4_addr_t){{a,b,c,d}})

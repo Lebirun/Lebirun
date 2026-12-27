@@ -519,8 +519,11 @@ static void f_fill(f_node_t *n, const f_attr_t *a) {
     n->vfs.inode = a->ino;
     n->vfs.length = !a->size && t == VFS_SYMLINK ? 4095 : a->size;
     n->vfs.atime = a->atime;
+    n->vfs.atime_nsec = a->atimens;
     n->vfs.mtime = a->mtime;
+    n->vfs.mtime_nsec = a->mtimens;
     n->vfs.ctime = a->ctime;
+    n->vfs.ctime_nsec = a->ctimens;
     n->vfs.mask = a->mode & 07777;
     n->vfs.uid = a->uid;
     n->vfs.gid = a->gid;
@@ -848,11 +851,21 @@ static int f_chown(vfs_node_t *v, uint64_t uid, uint64_t gid) {
         .uid = (uint32_t)uid, .gid = (uint32_t)gid });
 }
 
-static int f_set_times(vfs_node_t *v, uint64_t atime, uint64_t mtime,
-                       uint64_t ctime) {
-    (void)ctime;
-    return f_setattr(v, &(f_setattr_t){ .valid = 16 | 32, .atime = atime,
-                                        .mtime = mtime });
+static int f_set_times(vfs_node_t *v, const vfs_time_t times[3]) {
+    f_setattr_t attr;
+
+    memset(&attr, 0, sizeof(attr));
+    if (times[0].nsec != VFS_TIME_OMIT) {
+        attr.valid |= 16;
+        attr.atime = times[0].sec;
+        attr.atimens = times[0].nsec;
+    }
+    if (times[1].nsec != VFS_TIME_OMIT) {
+        attr.valid |= 32;
+        attr.mtime = times[1].sec;
+        attr.mtimens = times[1].nsec;
+    }
+    return f_setattr(v, &attr);
 }
 
 static const vfs_node_ops_t f_ops = {

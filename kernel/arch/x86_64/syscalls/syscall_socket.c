@@ -12,6 +12,7 @@
 tcp_socket_t *tcp_socket_create(void) { return NULL; }
 void tcp_socket_close(tcp_socket_t *sock) { (void)sock; }
 int tcp_listen(uint16_t port, int backlog) { (void)port; (void)backlog; return -1; }
+int tcp_update_listen(uint16_t port, int backlog) { (void)port; (void)backlog; return -1; }
 void tcp_unlisten(uint16_t port) { (void)port; }
 int tcp_accept_pending(uint16_t port) { (void)port; return 0; }
 tcp_socket_t *tcp_accept(uint16_t port) { (void)port; return NULL; }
@@ -38,8 +39,32 @@ int tcp_disconnect(tcp_socket_t *sock, uint64_t timeout_ms) {
     (void)sock; (void)timeout_ms;
     return -1;
 }
-udp_socket_t *udp_socket_create(uint16_t port, size_t recv_limit) {
+udp_socket_t *udp_socket_create(ipv4_addr_t local_ip, uint16_t port, size_t recv_limit) {
+    (void)local_ip;
     (void)port; (void)recv_limit; return NULL;
+}
+int udp_socket_create6(ipv6_addr_t addr, uint32_t scope, uint16_t port,
+                       size_t limit, int v6only, udp_socket_t **result) {
+    (void)addr; (void)scope; (void)port; (void)limit; (void)v6only; (void)result;
+    return -EAFNOSUPPORT;
+}
+void udp_socket_set_peer(udp_socket_t *sock, ipv6_addr_t addr, uint32_t scope,
+                         uint16_t port) {
+    (void)sock; (void)addr; (void)scope; (void)port;
+}
+int udp_socket_send6(udp_socket_t *sock, ipv6_addr_t addr, uint32_t scope,
+                      uint16_t port, uint8_t *data, uint64_t len) {
+    (void)sock; (void)addr; (void)scope; (void)port; (void)data; (void)len;
+    return -EAFNOSUPPORT;
+}
+int udp_socket_recv6(udp_socket_t *sock, uint8_t *buffer, uint64_t len,
+                     ipv6_addr_t *from, uint32_t *scope, uint16_t *port,
+                     uint64_t timeout_ms, int peek, uint64_t *full_len,
+                     uint64_t *timestamp) {
+    (void)timestamp;
+    (void)sock; (void)buffer; (void)len; (void)from; (void)scope; (void)port;
+    (void)timeout_ms; (void)peek; (void)full_len;
+    return -EAFNOSUPPORT;
 }
 int udp_socket_pending(udp_socket_t *sock, uint64_t *length) {
     (void)sock; (void)length; return 0;
@@ -57,6 +82,8 @@ int udp_socket_recv(udp_socket_t *sock, uint8_t *buffer, uint64_t len, ipv4_addr
 void netif_poll_all(void) { }
 netif_t *netif_get_default(void) { return NULL; }
 netif_t *netif_find(const char *name) { (void)name; return NULL; }
+netif_t *netif_find_index(uint32_t index) { (void)index; return NULL; }
+netif_t *netif_find_ipv4(ipv4_addr_t ip) { (void)ip; return NULL; }
 void icmp_register_error_hook(icmp_error_hook_t hook) { (void)hook; }
 #endif
 
@@ -118,6 +145,7 @@ void icmp_register_error_hook(icmp_error_hook_t hook) { (void)hook; }
 #define MSG_NOSIGNAL  0x4000
 #define MSG_WAITALL   0x100
 #define MSG_TRUNC     0x20
+#define MSG_EOR       0x80
 #define MSG_CTRUNC    0x08
 #define MSG_WAITFORONE 0x10000
 #define MSG_CMSG_CLOEXEC 0x40000000
@@ -239,6 +267,26 @@ struct cmsghdr {
     int cmsg_type;
 };
 
+typedef struct socket_rights {
+    struct socket_rights *next;
+    uint64_t first;
+    uint64_t end;
+    int count;
+    task_fd_t entries[];
+} socket_rights_t;
+
+typedef struct {
+    uint64_t length;
+    uint64_t timestamp;
+} socket_record_t;
+
+typedef struct {
+    socket_rights_t *rights;
+    uint64_t timestamp;
+    int record;
+    int truncated;
+} socket_ancillary_t;
+
 typedef struct pending_conn {
     uint64_t remote_addr;
     uint16_t remote_port;
@@ -255,6 +303,8 @@ typedef struct {
     uint16_t local_port;
     pid_t owner_pid;
     uint64_t remote_addr;
+    ipv6_addr_t remote_ip6;
+    uint32_t remote_scope;
     uint16_t remote_port;
     uint8_t *recv_buf;
     uint32_t recv_capacity;
@@ -300,9 +350,10 @@ typedef struct {
     sock_state_t state;
     pending_conn_t *backlog;
     char *sun_path;
-    task_fd_t *pending_fds;
-    int pending_fd_count;
-    int pending_fd_capacity;
+    uint8_t abstract_length;
+    socket_rights_t *rights_head;
+    socket_rights_t *rights_tail;
+    uint64_t receive_position;
 } socket_t;
 
 static socket_t *sockets = NULL;
@@ -312,6 +363,20 @@ static spinlock_t socket_table_lock;
 
 static socket_t *get_socket(int fd);
 static void free_socket(int idx, int graceful);
+int socket_restartable(int fd, int sending, int default_result) {
+    socket_t *sock;
+    struct timeval *timeout;
+
+    spin_lock(&socket_table_lock);
+    sock = get_socket(fd);
+    if (sock) {
+        timeout = sending ? &sock->so_sndtimeo : &sock->so_rcvtimeo;
+        default_result = !timeout->tv_sec && !timeout->tv_usec;
+    }
+    spin_unlock(&socket_table_lock);
+    return default_result;
+}
+
 int is_socket_fd(int fd);
 extern int task_has_pending_signals(void);
 
@@ -399,7 +464,9 @@ static void socket_release_pending_fd(task_fd_t *fd) {
 
     if (!fd || !fd->in_use) return;
     last = task_fd_position_release(fd);
-    if (fd->type == FD_TYPE_FILE && fd->node) {
+    if (fd->type == FD_TYPE_PATH) {
+        vfs_unpin(fd->node);
+    } else if (fd->type == FD_TYPE_FILE && fd->node) {
         if (last) file_flock_release(fd->identity, fd->node);
         vfs_close((vfs_node_t *)fd->node);
     } else if (event_descriptor_is_entry(fd)) {
@@ -420,111 +487,101 @@ static void socket_release_pending_fd(task_fd_t *fd) {
     memset(fd, 0, sizeof(task_fd_t));
 }
 
-static int socket_ensure_pending_fd_capacity(socket_t *sock, int needed) {
-    task_fd_t *new_fds;
-    int new_capacity;
+static void socket_free_rights_locked(socket_rights_t *rights) {
+    int i;
 
-    if (!sock || needed < 0 ||
-        (size_t)needed > SIZE_MAX / sizeof(task_fd_t)) return -ENOMEM;
-    if (needed <= sock->pending_fd_capacity) return 0;
-    new_capacity = needed;
-    new_fds = (task_fd_t *)kmalloc((size_t)new_capacity * sizeof(task_fd_t));
-    if (!new_fds) return -ENOMEM;
-    memset(new_fds, 0, (size_t)new_capacity * sizeof(task_fd_t));
-    if (sock->pending_fds && sock->pending_fd_count > 0) {
-        memcpy(new_fds, sock->pending_fds,
-               (size_t)sock->pending_fd_count * sizeof(task_fd_t));
+    if (!rights) return;
+    for (i = 0; i < rights->count; i++)
+        socket_release_pending_fd(&rights->entries[i]);
+    kfree(rights);
+}
+
+static void socket_free_rights(socket_rights_t **rights) {
+    if (!*rights) return;
+    spin_lock(&socket_table_lock);
+    socket_free_rights_locked(*rights);
+    spin_unlock(&socket_table_lock);
+}
+
+static void socket_free_ancillary(socket_ancillary_t *ancillary) {
+    socket_free_rights(&ancillary->rights);
+}
+
+static int socket_copy_pending_fd(task_fd_t *source, task_fd_t *copy) {
+    int index;
+
+    *copy = *source;
+    if (task_fd_position_share(source, copy) < 0) {
+        memset(copy, 0, sizeof(*copy));
+        return -ENOMEM;
     }
-    kfree(sock->pending_fds);
-    sock->pending_fds = new_fds;
-    sock->pending_fd_capacity = new_capacity;
+    if (source->type == FD_TYPE_FILE && source->node)
+        vfs_open(source->node, 0);
+    if (source->type == FD_TYPE_PATH) vfs_pin(source->node);
+    if (event_descriptor_is_entry(source)) event_descriptor_retain(source, 1);
+    if (FD_TYPE_IS_PTY(source->type))
+        pty_retain_endpoint((int)(uintptr_t)source->private_data);
+    if (FD_TYPE_IS_PIPE(source->type) && source->private_data)
+        pipe_retain_reference((pipe_t *)source->private_data, source->type);
+    if (source->type == FD_TYPE_SOCKET && source->private_data) {
+        index = (int)((uintptr_t)source->private_data - 1);
+        if (index >= 0 && index < socket_capacity && sockets[index].in_use)
+            sockets[index].descriptor_refs++;
+    }
     return 0;
 }
 
-static int socket_send_rights(socket_t *sock, const struct msghdr *msg,
-                              const struct cmsghdr *cmsg) {
-    socket_t *peer;
-    task_fd_t *src_tfd;
-    pipe_t *passed_pipe;
-    int *fd_arr;
-    int nfds_to_pass;
+static int socket_collect_rights(int fd, const struct msghdr *msg,
+                                 const struct cmsghdr *cmsg, socket_rights_t **result) {
+    socket_rights_t *rights;
+    socket_t *sock;
+    task_fd_t *source;
+    int *fds;
+    int count;
     int i;
-    int src_fd;
-    int start;
-    task_fd_t *pending;
-    size_t fd_bytes;
-    const uint8_t *control_data;
+    int error;
+    int locked;
+    size_t bytes;
 
-    if (cmsg->cmsg_len < sizeof(struct cmsghdr) ||
-        cmsg->cmsg_len > msg->msg_controllen)
+    if (cmsg->cmsg_len < sizeof(*cmsg) || cmsg->cmsg_len > msg->msg_controllen)
         return -EINVAL;
-    fd_bytes = cmsg->cmsg_len - sizeof(struct cmsghdr);
-    if (fd_bytes % sizeof(int) != 0 ||
-        fd_bytes / sizeof(int) > 0x7FFFFFFFUL)
-        return -EINVAL;
-    nfds_to_pass = (int)(fd_bytes / sizeof(int));
-    if (sock->peer_socket < 0 || sock->peer_socket >= socket_capacity)
-        return -ENOTCONN;
-    peer = &sockets[sock->peer_socket];
-    if (!peer->in_use) return -ENOTCONN;
-    if (nfds_to_pass > 0x7FFFFFFF - peer->pending_fd_count) return -ENOMEM;
-    if (nfds_to_pass == 0) return 0;
-    fd_arr = (int *)kmalloc(fd_bytes);
-    if (!fd_arr) return -ENOMEM;
-    control_data = (const uint8_t *)msg->msg_control +
-                   sizeof(struct cmsghdr);
-    if (copy_from_user(fd_arr, control_data, fd_bytes) < 0) {
-        kfree(fd_arr);
-        return -EFAULT;
-    }
-    for (i = 0; i < nfds_to_pass; i++) {
-        src_fd = fd_arr[i];
-        if (!current_task || src_fd < 0 ||
-            src_fd >= current_task->fds_capacity ||
-            !current_task->fds[src_fd].in_use ||
-            current_task->fds[src_fd].type == FD_TYPE_EPOLL) {
-            kfree(fd_arr);
-            return -EBADF;
-        }
-    }
-    if (socket_ensure_pending_fd_capacity(
-            peer, peer->pending_fd_count + nfds_to_pass) < 0) {
-        kfree(fd_arr);
+    bytes = cmsg->cmsg_len - sizeof(*cmsg);
+    if (bytes % sizeof(int) || bytes / sizeof(int) > 253) return -EINVAL;
+    if (!bytes) return 0;
+    count = (int)(bytes / sizeof(int));
+    rights = kmalloc(sizeof(*rights) + (size_t)count * sizeof(task_fd_t));
+    fds = kmalloc(bytes);
+    if (!rights || !fds) {
+        kfree(rights);
+        kfree(fds);
         return -ENOMEM;
     }
-    start = peer->pending_fd_count;
-    for (i = 0; i < nfds_to_pass; i++) {
-        src_fd = fd_arr[i];
-        src_tfd = &current_task->fds[src_fd];
-        pending = &peer->pending_fds[peer->pending_fd_count];
-        *pending = *src_tfd;
-        if (task_fd_position_share(src_tfd, pending) < 0) {
-            memset(pending, 0, sizeof(*pending));
-            while (peer->pending_fd_count > start)
-                socket_release_pending_fd(&peer->pending_fds[--peer->pending_fd_count]);
-            kfree(fd_arr);
-            return -ENOMEM;
-        }
-        if (src_tfd->type == FD_TYPE_FILE && src_tfd->node)
-            vfs_open(src_tfd->node, 0);
-        if (event_descriptor_is_entry(src_tfd)) event_descriptor_retain(src_tfd, 1);
-        if (FD_TYPE_IS_PTY(src_tfd->type) && src_tfd->private_data) {
-            pty_retain_endpoint((int)(uintptr_t)src_tfd->private_data);
-        }
-        if (src_tfd->private_data && FD_TYPE_IS_PIPE(src_tfd->type)) {
-            passed_pipe = (pipe_t *)src_tfd->private_data;
-            pipe_retain_reference(passed_pipe, src_tfd->type);
-        }
-        if (src_tfd->type == FD_TYPE_SOCKET && src_tfd->private_data) {
-            src_fd = (int)((uintptr_t)src_tfd->private_data - 1);
-            if (src_fd >= 0 && src_fd < socket_capacity &&
-                sockets[src_fd].in_use)
-                sockets[src_fd].descriptor_refs++;
-        }
-        peer->pending_fd_count++;
+    rights->count = 0;
+    rights->next = NULL;
+    if (copy_from_user(fds, (const uint8_t *)msg->msg_control + sizeof(*cmsg), bytes) < 0) {
+        kfree(rights);
+        kfree(fds);
+        return -EFAULT;
     }
-    kfree(fd_arr);
-    return 0;
+    locked = task_fd_lock(current_task);
+    spin_lock(&socket_table_lock);
+    sock = get_socket(fd);
+    error = !sock ? -EBADF : sock->domain != AF_UNIX ? -EOPNOTSUPP : 0;
+    for (i = 0; !error && i < count; i++) {
+        source = task_fd_get(current_task, fds[i]);
+        if (!source || source->type == FD_TYPE_EPOLL) {
+            error = -EBADF;
+        } else {
+            error = socket_copy_pending_fd(source, &rights->entries[i]);
+            if (!error) rights->count++;
+        }
+    }
+    if (error) socket_free_rights_locked(rights);
+    else *result = rights;
+    spin_unlock(&socket_table_lock);
+    task_fd_unlock(locked);
+    kfree(fds);
+    return error;
 }
 
 static void free_socket(int idx, int graceful) {
@@ -532,12 +589,15 @@ static void free_socket(int idx, int graceful) {
     int peer_idx;
     socket_t *sock;
     socket_t *peer;
+    socket_rights_t *rights;
 
     if (idx < 0 || idx >= socket_capacity || !sockets[idx].in_use) return;
     sock = &sockets[idx];
-    for (i = 0; i < sock->pending_fd_count; i++)
-        socket_release_pending_fd(&sock->pending_fds[i]);
-    sock->pending_fd_count = 0;
+    while ((rights = sock->rights_head)) {
+        sock->rights_head = rights->next;
+        socket_free_rights_locked(rights);
+    }
+    sock->rights_tail = NULL;
     if (sock->domain == AF_UNIX) {
         for (i = 0; i < sock->backlog_capacity; i++) {
             if (!sock->backlog[i].valid) continue;
@@ -567,7 +627,6 @@ static void free_socket(int idx, int graceful) {
     kfree(sock->recv_buf);
     kfree(sock->backlog);
     kfree(sock->sun_path);
-    kfree(sock->pending_fds);
     memset(sock, 0, sizeof(*sock));
 }
 
@@ -785,15 +844,17 @@ static void socket_release_empty_recv_buffer(socket_t *sock) {
     sock->recv_tail = 0;
 }
 
-static int recv_buf_write(socket_t *sock, const void *data, size_t len) {
+static int recv_buf_write(socket_t *sock, const void *data, size_t len,
+                          socket_rights_t **rights_ptr) {
     size_t space;
     size_t amount;
     size_t header;
-    uint64_t packet_length;
+    socket_record_t record;
+    socket_rights_t *rights;
 
     socket_recv_lock(sock);
     space = recv_buf_free(sock);
-    header = sock->type == SOCK_STREAM ? 0 : sizeof(packet_length);
+    header = sock->type == SOCK_STREAM ? 0 : sizeof(record);
     if (header && (len > SIZE_MAX - header || len + header > space)) {
         socket_recv_unlock(sock);
         return -EAGAIN;
@@ -803,10 +864,19 @@ static int recv_buf_write(socket_t *sock, const void *data, size_t len) {
         socket_recv_unlock(sock);
         return -ENOMEM;
     }
-    packet_length = len;
+    record.length = len;
+    record.timestamp = header ? timekeeping_realtime_ns() : 0;
+    if ((header || amount) && rights_ptr && (rights = *rights_ptr)) {
+        rights->first = sock->receive_position + recv_buf_used(sock);
+        rights->end = rights->first + header + amount;
+        if (sock->rights_tail) sock->rights_tail->next = rights;
+        else sock->rights_head = rights;
+        sock->rights_tail = rights;
+        *rights_ptr = NULL;
+    }
     if (header)
         ring_copy_in(sock->recv_buf, sock->recv_capacity, sock->recv_tail,
-                     &packet_length, header);
+                     &record, header);
     ring_copy_in(sock->recv_buf, sock->recv_capacity, sock->recv_tail + header,
                  data, amount);
     sock->recv_tail += header + amount;
@@ -894,33 +964,75 @@ static int socket_wait_for_data(socket_t **sock_ptr, int fd, int flags) {
     }
 }
 
-static size_t recv_buf_read(socket_t *sock, void *data, size_t len, int flags) {
+static size_t recv_buf_read(socket_t *sock, void *data, size_t len, int flags,
+                            socket_ancillary_t *ancillary) {
     size_t used;
     size_t amount;
     size_t header;
-    uint64_t packet_length;
+    size_t consumed;
+    socket_record_t record;
+    socket_rights_t *rights;
+    socket_rights_t *copy;
+    int i;
 
     socket_recv_lock(sock);
     used = recv_buf_used(sock);
-    header = sock->type == SOCK_STREAM ? 0 : sizeof(packet_length);
+    header = sock->type == SOCK_STREAM ? 0 : sizeof(record);
     if (!used || used < header || !sock->recv_buf) {
         socket_recv_unlock(sock);
         return 0;
     }
-    packet_length = used;
+    record.length = used;
+    record.timestamp = 0;
     if (header)
-        ring_copy_out(&packet_length, sock->recv_buf, sock->recv_capacity,
-                      sock->recv_head, header);
-    amount = len < packet_length ? len : (size_t)packet_length;
+        ring_copy_out(&record, sock->recv_buf, sock->recv_capacity, sock->recv_head, header);
+    rights = sock->rights_head;
+    if (!header && rights) {
+        if (rights->first > sock->receive_position)
+            used = rights->first - sock->receive_position;
+        else
+            used = rights->end - sock->receive_position;
+        if (record.length > used) record.length = used;
+    }
+    amount = len < record.length ? len : (size_t)record.length;
+    consumed = header ? header + record.length : amount;
+    if (ancillary) {
+        ancillary->timestamp = sock->so_timestamp ? record.timestamp : 0;
+        ancillary->record = header != 0;
+    }
+    if (rights && rights->first < sock->receive_position + consumed) {
+        if (flags & MSG_PEEK) {
+            if (ancillary) {
+                copy = kmalloc(sizeof(*copy) + (size_t)rights->count * sizeof(task_fd_t));
+                if (copy) {
+                    copy->count = 0;
+                    for (i = 0; i < rights->count; i++) {
+                        if (socket_copy_pending_fd(&rights->entries[i], &copy->entries[i]) < 0)
+                            break;
+                        copy->count++;
+                    }
+                    ancillary->rights = copy;
+                }
+                ancillary->truncated = !copy || copy->count < rights->count;
+            }
+        } else {
+            sock->rights_head = rights->next;
+            if (!sock->rights_head) sock->rights_tail = NULL;
+            if (ancillary) ancillary->rights = rights;
+            else socket_free_rights_locked(rights);
+        }
+    }
     ring_copy_out(data, sock->recv_buf, sock->recv_capacity,
                   sock->recv_head + header, amount);
     if (!(flags & MSG_PEEK)) {
-        sock->recv_head += header ? header + packet_length : amount;
+        sock->recv_head += consumed;
+        sock->receive_position += consumed;
         socket_release_empty_recv_buffer(sock);
+        if (!recv_buf_used(sock)) sock->receive_position = 0;
         sock->write_sequence++;
     }
     socket_recv_unlock(sock);
-    if (header && (flags & MSG_TRUNC)) return (size_t)packet_length;
+    if (header && (flags & MSG_TRUNC)) return (size_t)record.length;
     return amount;
 }
 
@@ -950,6 +1062,13 @@ static int sys_socket(int domain, const char *type_ptr, int protocol) {
     
     if (type != SOCK_STREAM && type != SOCK_DGRAM && type != SOCK_RAW && type != SOCK_SEQPACKET) {
         return -ESOCKTNOSUPPORT;
+    }
+    if (domain == AF_UNIX && protocol) return -EPROTONOSUPPORT;
+    if (domain == AF_INET || domain == AF_INET6) {
+        if (type == SOCK_SEQPACKET) return -ESOCKTNOSUPPORT;
+        if ((type == SOCK_STREAM && protocol && protocol != IPPROTO_TCP) ||
+            (type == SOCK_DGRAM && protocol && protocol != IPPROTO_UDP))
+            return -EPROTONOSUPPORT;
     }
     
     locked = task_fd_lock(current_task);
@@ -1078,46 +1197,41 @@ static int sys_socketpair(int domain, const char *type_ptr, int protocol,
     return 0;
 }
 
-static int find_unix_listener(const char *path) {
+static int socket_unix_path_matches(const socket_t *sock, const char *path,
+                                    size_t abstract_length) {
+    if (!sock->sun_path || sock->abstract_length != abstract_length) return 0;
+    if (abstract_length) return memcmp(sock->sun_path, path, abstract_length) == 0;
+    return strcmp(sock->sun_path, path) == 0;
+}
+
+static int find_unix_listener(const char *path, size_t abstract_length) {
     int i;
     for (i = 0; i < socket_capacity; i++) {
         if (sockets[i].in_use && sockets[i].domain == AF_UNIX &&
             sockets[i].state == SOCKSTATE_LISTENING &&
-            sockets[i].sun_path && strcmp(sockets[i].sun_path, path) == 0) {
+            socket_unix_path_matches(&sockets[i], path, abstract_length)) {
             return i;
         }
     }
     return -1;
 }
 
-static int socket_set_sun_path(socket_t *sock, const char *path) {
+static int socket_set_sun_path(socket_t *sock, const char *path,
+                               size_t abstract_length) {
     size_t length;
     char *new_path;
 
-    length = 0;
-    while (path[length] && length < UNIX_PATH_MAX - 1) length++;
+    length = abstract_length;
+    if (!length) {
+        while (length < UNIX_PATH_MAX - 1 && path[length]) length++;
+    }
     new_path = (char *)kmalloc(length + 1);
     if (!new_path) return -ENOMEM;
     memcpy(new_path, path, length);
     new_path[length] = '\0';
     kfree(sock->sun_path);
     sock->sun_path = new_path;
-    return 0;
-}
-
-static int socket_set_sun_path_abs(socket_t *sock, const char *raw, size_t raw_len) {
-    char *new_path;
-    size_t n;
-    if (raw_len <= 2) return -EINVAL;
-    n = raw_len - 2;
-    if (n >= UNIX_PATH_MAX) n = UNIX_PATH_MAX - 1;
-    new_path = (char *)kmalloc(n + 2);
-    if (!new_path) return -ENOMEM;
-    new_path[0] = '@';
-    memcpy(new_path + 1, raw + 3, n - 1);
-    new_path[n] = '\0';
-    kfree(sock->sun_path);
-    sock->sun_path = new_path;
+    sock->abstract_length = (uint8_t)abstract_length;
     return 0;
 }
 
@@ -1185,20 +1299,43 @@ static void socket_forget_unlinked_path(const char *path) {
         if (!sockets[i].in_use || !sockets[i].sun_path) continue;
         if (sockets[i].state != SOCKSTATE_BOUND &&
             sockets[i].state != SOCKSTATE_LISTENING) continue;
-        if (strcmp(sockets[i].sun_path, path) != 0) continue;
+        if (!socket_unix_path_matches(&sockets[i], path, 0)) continue;
         kfree(sockets[i].sun_path);
         sockets[i].sun_path = NULL;
     }
+}
+
+static int socket_bind_udp(socket_t *sock, ipv4_addr_t addr4,
+                           ipv6_addr_t addr6, uint32_t scope, uint16_t port) {
+    int result;
+
+    if (sock->domain == AF_INET6) {
+        result = udp_socket_create6(addr6, scope, port, sock->so_rcvbuf,
+                                    sock->ipv6_v6only, &sock->udp);
+        if (result < 0) return result;
+    } else {
+        if (!ipv4_eq(addr4, IPV4_ZERO) && !netif_find_ipv4(addr4))
+            return -EADDRNOTAVAIL;
+        sock->udp = udp_socket_create(addr4, port, sock->so_rcvbuf);
+        if (!sock->udp) return -EADDRINUSE;
+        sock->local_addr = socket_addr_from_ipv4(addr4);
+    }
+    sock->local_port = sock->udp->local_port;
+    sock->state = SOCKSTATE_BOUND;
+    return 0;
 }
 
 static int sys_bind(int sockfd, const char *addr_ptr, int addrlen) {
     struct sockaddr_in *addr;
     struct sockaddr_in6 *addr6;
     struct sockaddr_un *uaddr;
+    ipv6_addr_t ip6;
     socket_addr_copy_t sa;
     socket_t *sock;
     int path_result;
     int result;
+    int i;
+    size_t abstract_length;
 
     result = socket_copy_addr(&sa, addr_ptr, addrlen);
     if (result < 0) return result;
@@ -1224,18 +1361,28 @@ static int sys_bind(int sockfd, const char *addr_ptr, int addrlen) {
             result = -EAFNOSUPPORT;
             goto out;
         }
-        if (addrlen >= 3 && uaddr->sun_path[0] == '\0') {
-            size_t raw_len = (size_t)addrlen > UNIX_PATH_MAX + 2 ?
-                             UNIX_PATH_MAX + 2 : (size_t)addrlen;
-            if (socket_set_sun_path_abs(sock, (const char *)uaddr, raw_len) < 0) {
-                result = -ENOMEM;
+        if (uaddr->sun_path[0] == '\0') {
+            abstract_length = (size_t)addrlen - offsetof(struct sockaddr_un, sun_path);
+            if (abstract_length > sizeof(uaddr->sun_path)) {
+                result = -EINVAL;
                 goto out;
             }
-            sock->state = SOCKSTATE_BOUND;
+            for (i = 0; i < socket_capacity; i++) {
+                if (!sockets[i].in_use || sockets[i].domain != AF_UNIX ||
+                    (sockets[i].state != SOCKSTATE_BOUND &&
+                     sockets[i].state != SOCKSTATE_LISTENING)) continue;
+                if (socket_unix_path_matches(&sockets[i], uaddr->sun_path,
+                                              abstract_length)) {
+                    result = -EADDRINUSE;
+                    goto out;
+                }
+            }
+            result = socket_set_sun_path(sock, uaddr->sun_path, abstract_length);
+            if (!result) sock->state = SOCKSTATE_BOUND;
             goto out;
         }
         socket_forget_unlinked_path(uaddr->sun_path);
-        if (socket_set_sun_path(sock, uaddr->sun_path) < 0) {
+        if (socket_set_sun_path(sock, uaddr->sun_path, 0) < 0) {
             result = -ENOMEM;
             goto out;
         }
@@ -1260,7 +1407,13 @@ static int sys_bind(int sockfd, const char *addr_ptr, int addrlen) {
             result = -EAFNOSUPPORT;
             goto out;
         }
-        result = -EOPNOTSUPP;
+        if (sock->type != SOCK_DGRAM) {
+            result = -EOPNOTSUPP;
+            goto out;
+        }
+        memcpy(&ip6, addr6->sin6_addr.s6_addr, sizeof(ip6));
+        result = socket_bind_udp(sock, IPV4_ZERO, ip6, addr6->sin6_scope_id,
+                                 ntohs(addr6->sin6_port));
         goto out;
     }
 
@@ -1275,20 +1428,15 @@ static int sys_bind(int sockfd, const char *addr_ptr, int addrlen) {
         goto out;
     }
     
+    if (sock->type == SOCK_DGRAM) {
+        result = socket_bind_udp(sock, socket_ipv4_from_addr(addr->sin_addr.s_addr),
+                                 (ipv6_addr_t){{0}}, 0, ntohs(addr->sin_port));
+        goto out;
+    }
     sock->local_addr = addr->sin_addr.s_addr;
     sock->local_port = ntohs(addr->sin_port);
-    
-    if (sock->type == SOCK_DGRAM) {
-        sock->udp = udp_socket_create(sock->local_port, sock->so_rcvbuf);
-        if (!sock->udp) {
-            result = -EADDRINUSE;
-            goto out;
-        }
-        sock->local_port = sock->udp->local_port;
-    } else if (sock->local_port == 0) {
-        sock->local_port = alloc_ephemeral_port();
-    }
-    
+    if (!sock->local_port) sock->local_port = alloc_ephemeral_port();
+
     sock->state = SOCKSTATE_BOUND;
 out:
     spin_unlock(&socket_table_lock);
@@ -1309,11 +1457,14 @@ static int sys_connect(int sockfd, const char *addr_ptr, int addrlen) {
     uint16_t remote_port;
     pid_t listener_pid;
     socket_addr_copy_t sa;
-    char abs_name[UNIX_PATH_MAX + 1];
     const char *upath;
     vfs_node_t *node;
     uint32_t mapped_addr;
+    ipv6_addr_t peer_ip6;
     size_t n;
+    size_t capacity;
+    size_t ncap;
+    pending_conn_t *nb;
 
     i = socket_copy_addr(&sa, addr_ptr, addrlen);
     if (i < 0) return i;
@@ -1325,11 +1476,15 @@ static int sys_connect(int sockfd, const char *addr_ptr, int addrlen) {
     }
     socket_idx = socket_fd_index(current_task, sockfd);
     
-    if (sock->domain == AF_INET && sock->type == SOCK_DGRAM &&
+    if ((sock->domain == AF_INET || sock->domain == AF_INET6) &&
+        sock->type == SOCK_DGRAM &&
         addr_ptr && addrlen >= (int)sizeof(uint16_t) && sa.u.in.sin_family == AF_UNSPEC) {
         sock->state = sock->udp ? SOCKSTATE_BOUND : SOCKSTATE_CLOSED;
         sock->remote_addr = 0;
         sock->remote_port = 0;
+        sock->remote_scope = 0;
+        memset(&sock->remote_ip6, 0, sizeof(sock->remote_ip6));
+        udp_socket_set_peer(sock->udp, (ipv6_addr_t){{0}}, 0, 0);
         spin_unlock(&socket_table_lock);
         return 0;
     }
@@ -1343,7 +1498,7 @@ static int sys_connect(int sockfd, const char *addr_ptr, int addrlen) {
         return -EALREADY;
     }
     if (sock->state == SOCKSTATE_CONNECTED &&
-        !(sock->domain == AF_INET && sock->type == SOCK_DGRAM)) {
+        !((sock->domain == AF_INET || sock->domain == AF_INET6) && sock->type == SOCK_DGRAM)) {
         spin_unlock(&socket_table_lock);
         return -EISCONN;
     }
@@ -1365,14 +1520,10 @@ static int sys_connect(int sockfd, const char *addr_ptr, int addrlen) {
         }
         spin_unlock(&socket_table_lock);
         upath = uaddr->sun_path;
+        n = 0;
         if (!upath[0]) {
-            n = (size_t)addrlen > UNIX_PATH_MAX + 2 ? UNIX_PATH_MAX :
-                (size_t)addrlen - 2;
-            if (n >= UNIX_PATH_MAX) n = UNIX_PATH_MAX - 1;
-            abs_name[0] = '@';
-            memcpy(abs_name + 1, upath + 1, n - 1);
-            abs_name[n] = '\0';
-            upath = abs_name;
+            n = (size_t)addrlen - offsetof(struct sockaddr_un, sun_path);
+            if (n > sizeof(uaddr->sun_path)) return -EINVAL;
         } else {
             node = vfs_namei(upath);
             if (!node || VFS_GET_TYPE(node->flags) != VFS_SOCKET) {
@@ -1390,7 +1541,7 @@ static int sys_connect(int sockfd, const char *addr_ptr, int addrlen) {
             spin_unlock(&socket_table_lock);
             return -ECONNREFUSED;
         }
-        listener_idx = find_unix_listener(upath);
+        listener_idx = find_unix_listener(upath, n);
         if (listener_idx < 0) {
             spin_unlock(&socket_table_lock);
             return -ECONNREFUSED;
@@ -1400,39 +1551,23 @@ static int sys_connect(int sockfd, const char *addr_ptr, int addrlen) {
             return -EPROTOTYPE;
         }
 
-        if (!sockets[listener_idx].backlog) {
-            int first = sockets[listener_idx].backlog_size;
-            pending_conn_t *fb;
-
-            if (first > BACKLOG_INIT_SIZE) first = BACKLOG_INIT_SIZE;
-            if (first < 1) first = 1;
-            fb = (pending_conn_t *)kmalloc((size_t)first * sizeof(pending_conn_t));
-            if (!fb) {
-                spin_unlock(&socket_table_lock);
-                return -ECONNREFUSED;
-            }
-            memset(fb, 0, (size_t)first * sizeof(pending_conn_t));
-            sockets[listener_idx].backlog = fb;
-            sockets[listener_idx].backlog_size = first;
-            sockets[listener_idx].backlog_capacity = first;
-        }
         if (sockets[listener_idx].backlog_count >= sockets[listener_idx].backlog_size) {
-            pending_conn_t *nb;
-            size_t ncap = (size_t)sockets[listener_idx].backlog_size * 2 + 1;
-            if (ncap > SIZE_MAX / sizeof(pending_conn_t)) {
-                spin_unlock(&socket_table_lock);
-                return -ECONNREFUSED;
-            }
+            spin_unlock(&socket_table_lock);
+            return -EAGAIN;
+        }
+        if (sockets[listener_idx].backlog_count >= sockets[listener_idx].backlog_capacity) {
+            capacity = (size_t)sockets[listener_idx].backlog_capacity;
+            ncap = capacity ? capacity * 2 : BACKLOG_INIT_SIZE;
+            if (ncap > (size_t)sockets[listener_idx].backlog_size)
+                ncap = (size_t)sockets[listener_idx].backlog_size;
             nb = (pending_conn_t *)krealloc(sockets[listener_idx].backlog,
                                             ncap * sizeof(pending_conn_t));
             if (!nb) {
                 spin_unlock(&socket_table_lock);
                 return -ECONNREFUSED;
             }
-            memset(nb + sockets[listener_idx].backlog_size, 0,
-                   (ncap - (size_t)sockets[listener_idx].backlog_size) * sizeof(pending_conn_t));
+            memset(nb + capacity, 0, (ncap - capacity) * sizeof(*nb));
             sockets[listener_idx].backlog = nb;
-            sockets[listener_idx].backlog_size = (int)ncap;
             sockets[listener_idx].backlog_capacity = (int)ncap;
         }
         
@@ -1451,20 +1586,14 @@ static int sys_connect(int sockfd, const char *addr_ptr, int addrlen) {
         sockets[peer_idx].peer_pid = sock->owner_pid;
         sockets[peer_idx].peer_uid = current_task ? current_task->euid : 0;
         sockets[peer_idx].peer_gid = current_task ? current_task->egid : 0;
-        if (socket_set_sun_path(&sockets[peer_idx], upath) < 0) {
-            free_socket(peer_idx, 0);
-            socket_reclaim_storage();
-            spin_unlock(&socket_table_lock);
-            return -ENOMEM;
-        }
-        if (socket_set_sun_path(sock, upath) < 0) {
+        if (socket_set_sun_path(&sockets[peer_idx], upath, n) < 0) {
             free_socket(peer_idx, 0);
             socket_reclaim_storage();
             spin_unlock(&socket_table_lock);
             return -ENOMEM;
         }
         
-        for (i = 0; i < sockets[listener_idx].backlog_size; i++) {
+        for (i = 0; i < sockets[listener_idx].backlog_capacity; i++) {
             if (!sockets[listener_idx].backlog[i].valid) {
                 sockets[listener_idx].backlog[i].valid = 1;
                 sockets[listener_idx].backlog[i].peer_idx = peer_idx;
@@ -1491,7 +1620,6 @@ static int sys_connect(int sockfd, const char *addr_ptr, int addrlen) {
         return 0;
     }
     if (sock->domain == AF_INET6) {
-        uint8_t *b;
         addr6 = addr_ptr ? &sa.u.in6 : NULL;
         if (!addr6 || addrlen < (int)sizeof(struct sockaddr_in6)) {
             spin_unlock(&socket_table_lock);
@@ -1501,15 +1629,40 @@ static int sys_connect(int sockfd, const char *addr_ptr, int addrlen) {
             spin_unlock(&socket_table_lock);
             return -EAFNOSUPPORT;
         }
-        b = addr6->sin6_addr.s6_addr;
-        if (b[0] || b[1] || b[2] || b[3] || b[4] || b[5] || b[6] || b[7] ||
-            b[8] || b[9] || b[10] != 0xFF || b[11] != 0xFF ||
-            sock->ipv6_v6only) {
+        memcpy(&peer_ip6, addr6->sin6_addr.s6_addr, sizeof(peer_ip6));
+        if (sock->type == SOCK_DGRAM) {
+            if (!addr6->sin6_port ||
+                (addr6->sin6_scope_id && !netif_find_index(addr6->sin6_scope_id))) {
+                spin_unlock(&socket_table_lock);
+                return addr6->sin6_port ? -ENODEV : -EINVAL;
+            }
+            if (!sock->udp) {
+                i = socket_bind_udp(sock, IPV4_ZERO, (ipv6_addr_t){{0}}, 0, 0);
+                if (i < 0) {
+                    spin_unlock(&socket_table_lock);
+                    return i;
+                }
+            }
+            if ((ipv6_is_mapped(peer_ip6) && !sock->udp->ipv4_enabled) ||
+                (!ipv6_is_mapped(peer_ip6) && !sock->udp->ipv6_enabled)) {
+                spin_unlock(&socket_table_lock);
+                return -EAFNOSUPPORT;
+            }
+            sock->remote_ip6 = peer_ip6;
+            sock->remote_scope = addr6->sin6_scope_id;
+            sock->remote_port = ntohs(addr6->sin6_port);
+            udp_socket_set_peer(sock->udp, peer_ip6, sock->remote_scope, sock->remote_port);
+            sock->state = SOCKSTATE_CONNECTED;
+            spin_unlock(&socket_table_lock);
+            return 0;
+        }
+        if (!ipv6_is_mapped(peer_ip6) || sock->ipv6_v6only) {
             spin_unlock(&socket_table_lock);
             return -EOPNOTSUPP;
         }
-        memcpy(&mapped_addr, b + 12, sizeof(mapped_addr));
+        memcpy(&mapped_addr, peer_ip6.octets + 12, sizeof(mapped_addr));
         sa.u.in.sin_addr.s_addr = mapped_addr;
+        sock->remote_ip6 = peer_ip6;
     }
 
     addr = addr_ptr ? &sa.u.in : NULL;
@@ -1530,19 +1683,25 @@ static int sys_connect(int sockfd, const char *addr_ptr, int addrlen) {
         sock->local_port = alloc_ephemeral_port();
     }
     if (sock->type == SOCK_DGRAM) {
-        if (!sock->udp) {
-            sock->udp = udp_socket_create(sock->local_port, sock->so_rcvbuf);
-            if (!sock->udp) {
-                spin_unlock(&socket_table_lock);
-                return -EADDRINUSE;
-            }
-            sock->local_port = sock->udp->local_port;
+        if (!sock->remote_port) {
+            spin_unlock(&socket_table_lock);
+            return -EINVAL;
         }
+        if (!sock->udp) {
+            i = socket_bind_udp(sock, IPV4_ZERO, (ipv6_addr_t){{0}}, 0, 0);
+            if (i < 0) {
+                spin_unlock(&socket_table_lock);
+                return i;
+            }
+        }
+        udp_socket_set_peer(sock->udp,
+            ipv4_mapped_address(socket_ipv4_from_addr(sock->remote_addr)), 0,
+            sock->remote_port);
         sock->state = SOCKSTATE_CONNECTED;
         spin_unlock(&socket_table_lock);
         return 0;
     }
-    
+
     sock->tcp = tcp_socket_create();
     if (!sock->tcp) {
         spin_unlock(&socket_table_lock);
@@ -1629,6 +1788,16 @@ static int sys_listen(int sockfd, const char *backlog_ptr, int unused) {
         spin_unlock(&socket_table_lock);
         return -EBADF;
     }
+    if (sock->state == SOCKSTATE_LISTENING) {
+        if (sock->domain == AF_INET && sock->type == SOCK_STREAM &&
+            tcp_update_listen(sock->local_port, backlog) < 0) {
+            spin_unlock(&socket_table_lock);
+            return -EINVAL;
+        }
+        sock->backlog_size = backlog;
+        spin_unlock(&socket_table_lock);
+        return 0;
+    }
     if (sock->state != SOCKSTATE_BOUND) {
         spin_unlock(&socket_table_lock);
         return -EINVAL;
@@ -1656,16 +1825,20 @@ static int sys_listen(int sockfd, const char *backlog_ptr, int unused) {
     return 0;
 }
 
-static void socket_put_accept_addr(const char *addr_ptr, uint64_t addrlen_ptr,
+int socket_close_fd(int fd);
+
+static int socket_put_accept_addr(const char *addr_ptr, uint64_t addrlen_ptr,
                                    const void *addr, socklen_t size) {
     socklen_t len;
 
-    if (!addr_ptr || !addrlen_ptr ||
+    if (!addr_ptr) return 0;
+    if (!addrlen_ptr ||
         copy_from_user(&len, (const void *)(uintptr_t)addrlen_ptr,
-                       sizeof(len)) < 0) return;
+                       sizeof(len)) < 0) return -EFAULT;
     if (copy_to_user((void *)(uintptr_t)addr_ptr, addr,
-                     len < size ? len : size) < 0) return;
-    copy_to_user((void *)(uintptr_t)addrlen_ptr, &size, sizeof(size));
+                     len < size ? len : size) < 0) return -EFAULT;
+    return copy_to_user((void *)(uintptr_t)addrlen_ptr, &size, sizeof(size)) < 0 ?
+           -EFAULT : 0;
 }
 
 static int sys_accept4(int sockfd, const char *addr_ptr,
@@ -1689,6 +1862,7 @@ static int sys_accept4(int sockfd, const char *addr_ptr,
     uint64_t ready_generation;
     uint16_t remote_port;
     uint32_t remote_addr;
+    int result;
 
     if (flags & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) return -EINVAL;
     fd_flags = flags & (SOCK_NONBLOCK | SOCK_CLOEXEC);
@@ -1737,7 +1911,7 @@ static int sys_accept4(int sockfd, const char *addr_ptr,
 
     if (sock->domain == AF_UNIX) {
         conn = NULL;
-        for (i = 0; i < sock->backlog_size; i++) {
+        for (i = 0; i < sock->backlog_capacity; i++) {
             if (sock->backlog[i].valid) {
                 conn = &sock->backlog[i];
                 break;
@@ -1760,12 +1934,12 @@ static int sys_accept4(int sockfd, const char *addr_ptr,
         conn->valid = 0;
         sock->backlog_count--;
         spin_unlock(&socket_table_lock);
-        task_fd_unlock(locked);
         family = AF_UNIX;
-        socket_put_accept_addr(addr_ptr, addrlen_ptr, &family,
-                               sizeof(family));
-
-        return accepted_fd;
+        result = socket_put_accept_addr(addr_ptr, addrlen_ptr, &family,
+                                        sizeof(family));
+        if (result < 0) socket_close_fd(accepted_fd);
+        task_fd_unlock(locked);
+        return result < 0 ? result : accepted_fd;
     }
     
     if (sock->domain == AF_INET && sock->type == SOCK_STREAM) {
@@ -1810,20 +1984,20 @@ static int sys_accept4(int sockfd, const char *addr_ptr,
         remote_port = sockets[idx].remote_port;
         remote_addr = sockets[idx].remote_addr;
         spin_unlock(&socket_table_lock);
-        task_fd_unlock(locked);
 
         memset(&addr, 0, sizeof(addr));
         addr.sin_family = AF_INET;
         addr.sin_port = htons(remote_port);
         addr.sin_addr.s_addr = remote_addr;
-        socket_put_accept_addr(addr_ptr, addrlen_ptr, &addr, sizeof(addr));
-
-        return accepted_fd;
+        result = socket_put_accept_addr(addr_ptr, addrlen_ptr, &addr, sizeof(addr));
+        if (result < 0) socket_close_fd(accepted_fd);
+        task_fd_unlock(locked);
+        return result < 0 ? result : accepted_fd;
     }
 
     conn = NULL;
     conn_idx = -1;
-    for (i = 0; i < sock->backlog_size; i++) {
+    for (i = 0; i < sock->backlog_capacity; i++) {
         if (sock->backlog[i].valid) {
             conn = &sock->backlog[i];
             conn_idx = i;
@@ -1869,15 +2043,15 @@ static int sys_accept4(int sockfd, const char *addr_ptr,
     remote_port = sockets[idx].remote_port;
     remote_addr = sockets[idx].remote_addr;
     spin_unlock(&socket_table_lock);
-    task_fd_unlock(locked);
 
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons(remote_port);
     addr.sin_addr.s_addr = remote_addr;
-    socket_put_accept_addr(addr_ptr, addrlen_ptr, &addr, sizeof(addr));
-    
-    return accepted_fd;
+    result = socket_put_accept_addr(addr_ptr, addrlen_ptr, &addr, sizeof(addr));
+    if (result < 0) socket_close_fd(accepted_fd);
+    task_fd_unlock(locked);
+    return result < 0 ? result : accepted_fd;
 }
 
 static int sys_accept(int sockfd, const char *addr_ptr, uint64_t addrlen_ptr) {
@@ -2113,6 +2287,10 @@ static int sys_setsockopt(int sockfd, const char *level_ptr, int optname,
             spin_unlock(&socket_table_lock);
             return -EBADF;
         }
+        if (sock->domain != AF_INET6 || sock->state != SOCKSTATE_CLOSED || sock->udp) {
+            spin_unlock(&socket_table_lock);
+            return -EINVAL;
+        }
         sock->ipv6_v6only = value ? 1 : 0;
         spin_unlock(&socket_table_lock);
         return 0;
@@ -2213,6 +2391,8 @@ static int sys_getsockname(int sockfd, const char *addr_ptr,
     int domain;
     uint16_t local_port;
     uint32_t local_addr;
+    ipv6_addr_t address6;
+    uint32_t scope;
     char kpath[UNIX_PATH_MAX];
     size_t pathlen;
     struct sockaddr_in kaddr;
@@ -2234,26 +2414,29 @@ static int sys_getsockname(int sockfd, const char *addr_ptr,
     domain = sock->domain;
     local_port = sock->local_port;
     local_addr = sock->local_addr;
-    kpath[0] = '\0';
-    pathlen = 0;
-    if (domain == AF_UNIX) {
-        const char *path = sock->sun_path ? sock->sun_path : "";
-        size_t i = 0;
-        while (i < sizeof(kpath) - 1 && path[i]) {
-            kpath[i] = path[i];
-            i++;
+    address6 = (ipv6_addr_t){{0}};
+    scope = 0;
+    if (domain == AF_INET6) {
+        if (sock->udp) {
+            address6 = sock->udp->local_ip6;
+            scope = sock->udp->local_scope;
+        } else if (sock->tcp) {
+            address6 = ipv4_mapped_address(socket_ipv4_from_addr(local_addr));
         }
-        kpath[i] = '\0';
-        pathlen = i;
+    }
+    pathlen = 0;
+    if (domain == AF_UNIX && sock->sun_path) {
+        pathlen = sock->abstract_length ? sock->abstract_length :
+                  strlen(sock->sun_path) + 1;
+        memcpy(kpath, sock->sun_path, pathlen);
     }
     spin_unlock(&socket_table_lock);
 
     if (domain == AF_UNIX) {
-        if (alen < sizeof(uint16_t)) return -EINVAL;
-        need = (socklen_t)(sizeof(uint16_t) + pathlen + 1);
+        need = (socklen_t)(sizeof(uint16_t) + pathlen);
         memset(&kunix, 0, sizeof(kunix));
         kunix.sun_family = AF_UNIX;
-        memcpy(kunix.sun_path, kpath, pathlen + 1);
+        if (pathlen) memcpy(kunix.sun_path, kpath, pathlen);
         copy = alen < need ? alen : need;
         if (copy_to_user((void *)(uintptr_t)addr_ptr, &kunix, copy) != 0)
             return -EFAULT;
@@ -2263,12 +2446,14 @@ static int sys_getsockname(int sockfd, const char *addr_ptr,
     }
 
     if (domain == AF_INET6) {
-        if (alen < sizeof(kaddr6)) return -EINVAL;
         memset(&kaddr6, 0, sizeof(kaddr6));
         kaddr6.sin6_family = AF_INET6;
-        if (copy_to_user((void *)(uintptr_t)addr_ptr, &kaddr6, sizeof(kaddr6)) != 0)
-            return -EFAULT;
+        kaddr6.sin6_port = htons(local_port);
+        kaddr6.sin6_scope_id = scope;
+        memcpy(kaddr6.sin6_addr.s6_addr, &address6, sizeof(address6));
         need = sizeof(kaddr6);
+        if (copy_to_user((void *)(uintptr_t)addr_ptr, &kaddr6,
+                         alen < need ? alen : need) != 0) return -EFAULT;
         if (copy_to_user((void *)(uintptr_t)addrlen_ptr, &need, sizeof(need)) != 0)
             return -EFAULT;
         return 0;
@@ -2296,6 +2481,8 @@ static int sys_getpeername(int sockfd, const char *addr_ptr,
     int connected;
     uint16_t remote_port;
     uint32_t remote_addr;
+    ipv6_addr_t address6;
+    uint32_t scope;
     struct sockaddr_in kaddr;
     struct sockaddr_in6 kaddr6;
     struct sockaddr_un kunix;
@@ -2315,6 +2502,9 @@ static int sys_getpeername(int sockfd, const char *addr_ptr,
     domain = sock->domain;
     remote_port = sock->remote_port;
     remote_addr = sock->remote_addr;
+    address6 = sock->tcp ? ipv4_mapped_address(socket_ipv4_from_addr(remote_addr)) :
+               sock->remote_ip6;
+    scope = sock->remote_scope;
     spin_unlock(&socket_table_lock);
 
     if (!connected) return -ENOTCONN;
@@ -2332,12 +2522,14 @@ static int sys_getpeername(int sockfd, const char *addr_ptr,
     }
 
     if (domain == AF_INET6) {
-        if (alen < sizeof(kaddr6)) return -EINVAL;
         memset(&kaddr6, 0, sizeof(kaddr6));
         kaddr6.sin6_family = AF_INET6;
-        if (copy_to_user((void *)(uintptr_t)addr_ptr, &kaddr6, sizeof(kaddr6)) != 0)
-            return -EFAULT;
+        kaddr6.sin6_port = htons(remote_port);
+        kaddr6.sin6_scope_id = scope;
+        memcpy(kaddr6.sin6_addr.s6_addr, &address6, sizeof(address6));
         need = sizeof(kaddr6);
+        if (copy_to_user((void *)(uintptr_t)addr_ptr, &kaddr6,
+                         alen < need ? alen : need) != 0) return -EFAULT;
         if (copy_to_user((void *)(uintptr_t)addrlen_ptr, &need, sizeof(need)) != 0)
             return -EFAULT;
         return 0;
@@ -2358,21 +2550,28 @@ static int sys_getpeername(int sockfd, const char *addr_ptr,
 
 static int socket_send_buffer(int sockfd, const char *buf_ptr, int len,
                                int flags, uint64_t dest_addr_ptr, int addrlen,
-                               int kernel_buffer) {
+                               int kernel_buffer, socket_rights_t **rights,
+                               const task_fd_t *entry) {
     const void *buf;
     int ret;
     int total;
     socket_t *sock;
     int held __attribute__((cleanup(socket_drop_operation))) = -1;
+    int index;
     socket_t *peer;
     struct sockaddr_in destination;
+    struct sockaddr_in6 destination6;
+    ipv6_addr_t dest6;
+    uint32_t scope;
     uint32_t destination_addr;
+    ipv4_addr_t dest_ip;
     uint16_t destination_port;
     int domain;
     int type;
     int state;
     int peer_idx;
     int nonblocking;
+    int allow_broadcast;
     uint64_t generation;
     uint64_t timeout_ticks;
     uint64_t start;
@@ -2391,7 +2590,15 @@ static int socket_send_buffer(int sockfd, const char *buf_ptr, int len,
 retry:
     generation = descriptor_ready_generation();
     spin_lock(&socket_table_lock);
-    sock = held >= 0 ? &sockets[held] : get_socket(sockfd);
+    if (held >= 0) {
+        sock = &sockets[held];
+    } else if (entry) {
+        index = socket_descriptor_index(entry);
+        sock = index >= 0 && index < socket_capacity && sockets[index].in_use ?
+               &sockets[index] : NULL;
+    } else {
+        sock = get_socket(sockfd);
+    }
     if (!sock) {
         spin_unlock(&socket_table_lock);
         return -EBADF;
@@ -2423,7 +2630,7 @@ retry:
             return 0;
         }
         if (sock->type != SOCK_STREAM &&
-            (uint64_t)len + sizeof(uint64_t) > (size_t)peer->so_rcvbuf) {
+            (uint64_t)len + sizeof(socket_record_t) > (size_t)peer->so_rcvbuf) {
             spin_unlock(&socket_table_lock);
             return -EMSGSIZE;
         }
@@ -2432,7 +2639,7 @@ retry:
             sock->descriptor_refs++;
         }
         ret = recv_buf_write(peer, len ? (const uint8_t *)buf + total : buf,
-                             (size_t)(len - total));
+                             (size_t)(len - total), rights);
         spin_unlock(&socket_table_lock);
         if (ret > 0 || (!len && ret == 0)) {
             total += ret;
@@ -2456,14 +2663,16 @@ retry:
     state = sock->state;
     remote_addr = sock->remote_addr;
     remote_port = sock->remote_port;
-    if (domain == AF_INET && type == SOCK_DGRAM && !sock->udp) {
-        sock->udp = udp_socket_create(sock->local_port, sock->so_rcvbuf);
-        if (!sock->udp) {
+    if ((domain == AF_INET || domain == AF_INET6) && type == SOCK_DGRAM && !sock->udp) {
+        ret = socket_bind_udp(sock, IPV4_ZERO, (ipv6_addr_t){{0}}, 0, 0);
+        if (ret < 0) {
             spin_unlock(&socket_table_lock);
-            return -EADDRINUSE;
+            return ret;
         }
-        sock->local_port = sock->udp->local_port;
     }
+    dest6 = sock->remote_ip6;
+    scope = sock->remote_scope;
+    allow_broadcast = sock->so_broadcast;
     tcp = sock->tcp;
     udp = sock->udp;
     if (udp) udp->ttl = (uint8_t)sock->ip_ttl;
@@ -2472,6 +2681,28 @@ retry:
         sock->descriptor_refs++;
     }
     spin_unlock(&socket_table_lock);
+
+    if (domain == AF_INET6 && type == SOCK_DGRAM) {
+        destination_port = remote_port;
+        if (dest_addr_ptr) {
+            if (addrlen < (int)sizeof(destination6)) return -EINVAL;
+            if (copy_from_user(&destination6, (void *)(uintptr_t)dest_addr_ptr,
+                               sizeof(destination6)) < 0) return -EFAULT;
+            if (destination6.sin6_family != AF_INET6) return -EAFNOSUPPORT;
+            memcpy(&dest6, destination6.sin6_addr.s6_addr, sizeof(dest6));
+            destination_port = ntohs(destination6.sin6_port);
+            scope = destination6.sin6_scope_id;
+        } else if (state != SOCKSTATE_CONNECTED) {
+            return -EDESTADDRREQ;
+        }
+        if (!destination_port) return -EINVAL;
+        if (!allow_broadcast && ipv6_is_mapped(dest6) &&
+            ipv4_is_broadcast(udp->netif, ipv6_mapped_address(dest6)))
+            return -EACCES;
+        ret = udp_socket_send6(udp, dest6, scope, destination_port, (uint8_t *)buf,
+                               (uint64_t)len);
+        return ret < 0 ? ret : len;
+    }
 
     if (domain == AF_INET && type == SOCK_DGRAM) {
         if (dest_addr_ptr) {
@@ -2488,8 +2719,11 @@ retry:
             destination_addr = remote_addr;
             destination_port = remote_port;
         }
-        ret = udp_socket_send(udp,
-                              socket_ipv4_from_addr(destination_addr),
+        if (!destination_port) return -EINVAL;
+        dest_ip = socket_ipv4_from_addr(destination_addr);
+        if (!allow_broadcast && ipv4_is_broadcast(udp->netif, dest_ip))
+            return -EACCES;
+        ret = udp_socket_send(udp, dest_ip,
                               destination_port, (uint8_t *)buf,
                               (uint64_t)len);
         return ret == -EMSGSIZE ? ret : ret < 0 ? -EIO : len;
@@ -2509,7 +2743,7 @@ static int sys_sendto(int sockfd, const char *buffer, int length,
 
     user_access_begin();
     ret = socket_send_buffer(sockfd, buffer, length, flags, address,
-                             address_length, 0);
+                             address_length, 0, NULL, NULL);
     user_access_end();
     if (ret == -EPIPE && !(flags & MSG_NOSIGNAL))
         deliver_signal_to_task(current_task, 13);
@@ -2518,7 +2752,7 @@ static int sys_sendto(int sockfd, const char *buffer, int length,
 
 static int socket_send_vectors(int sockfd, const struct iovec *iovecs,
                                int iovcnt, int flags, uint64_t address,
-                               int address_length, size_t *bytes) {
+                               int address_length, size_t *bytes, socket_rights_t **rights) {
     struct iovec iov;
     size_t total;
     size_t offset;
@@ -2536,7 +2770,7 @@ static int socket_send_vectors(int sockfd, const struct iovec *iovecs,
         total += iov.iov_len;
     }
     if (bytes) *bytes = total;
-    if (iovcnt == 1)
+    if (iovcnt == 1 && (!rights || !*rights))
         return sys_sendto(sockfd, iov.iov_base, (int)total, flags,
                            address,
                            address_length);
@@ -2555,7 +2789,7 @@ static int socket_send_vectors(int sockfd, const struct iovec *iovecs,
     }
     result = socket_send_buffer(sockfd, (const char *)buffer, (int)offset,
                                  flags, address,
-                                 address_length, 1);
+                                 address_length, 1, rights, NULL);
     kfree(buffer);
     if (result == -EPIPE && !(flags & MSG_NOSIGNAL))
         deliver_signal_to_task(current_task, 13);
@@ -2565,9 +2799,8 @@ static int socket_send_vectors(int sockfd, const struct iovec *iovecs,
 static int socket_sendmsg(int sockfd, const char *msg_ptr, int flags, size_t *bytes) {
     struct msghdr msg;
     struct cmsghdr cmsg;
-    socket_t *sock;
+    socket_rights_t *rights __attribute__((cleanup(socket_free_rights))) = NULL;
     int rights_result;
-    int locked;
 
     if (!is_socket_fd(sockfd)) return -EBADF;
     if (!msg_ptr || copy_from_user(&msg, msg_ptr, sizeof(msg)) < 0)
@@ -2586,23 +2819,17 @@ static int socket_sendmsg(int sockfd, const char *msg_ptr, int flags, size_t *by
         if (copy_from_user(&cmsg, msg.msg_control, sizeof(cmsg)) < 0)
             return -EFAULT;
         if (cmsg.cmsg_level == SOL_SOCKET && cmsg.cmsg_type == SCM_RIGHTS) {
-            locked = task_fd_lock(current_task);
-            spin_lock(&socket_table_lock);
-            sock = get_socket(sockfd);
-            rights_result = sock ? socket_send_rights(sock, &msg, &cmsg) :
-                            -EBADF;
-            spin_unlock(&socket_table_lock);
-            task_fd_unlock(locked);
+            rights_result = socket_collect_rights(sockfd, &msg, &cmsg, &rights);
             if (rights_result < 0) return rights_result;
         }
     }
 
     return socket_send_vectors(sockfd, msg.msg_iov, msg.msg_iovlen, flags,
-                               (uint64_t)(uintptr_t)msg.msg_name, msg.msg_namelen, bytes);
+                               (uint64_t)(uintptr_t)msg.msg_name, msg.msg_namelen, bytes, &rights);
 }
 
 int socket_write_vectors(int fd, const void *iov, int count) {
-    return socket_send_vectors(fd, iov, count, 0, 0, 0, NULL);
+    return socket_send_vectors(fd, iov, count, 0, 0, 0, NULL, NULL);
 }
 
 static int sys_sendmsg(int sockfd, const char *msg_ptr, int flags) {
@@ -2639,7 +2866,8 @@ static int sys_sendmmsg(int fd, uint64_t messages, unsigned int count, int flags
 
 static int socket_receive_buffer(int sockfd, const char *buf_ptr, int len,
                                   int flags, uint64_t src_addr_ptr,
-                                  uint64_t addrlen_ptr, int kernel_buffer) {
+                                  uint64_t addrlen_ptr, int kernel_buffer,
+                                  socket_ancillary_t *ancillary) {
     void *buf;
     uint64_t timeout_ms;
     uint64_t full_dgram;
@@ -2651,10 +2879,14 @@ static int socket_receive_buffer(int sockfd, const char *buf_ptr, int len,
     ipv4_addr_t source_ip;
     uint16_t source_port;
     struct sockaddr_in source;
+    struct sockaddr_in6 source6;
+    ipv6_addr_t source_ip6;
+    uint32_t source_scope;
     socklen_t source_length;
     int domain;
     int type;
     int nonblocking;
+    int timestamp_enabled;
     int shut_rd;
     int state;
     long timeout_sec;
@@ -2677,17 +2909,17 @@ static int socket_receive_buffer(int sockfd, const char *buf_ptr, int len,
     domain = sock->domain;
     type = sock->type;
     nonblocking = sock->nonblocking;
+    timestamp_enabled = sock->so_timestamp;
     shut_rd = sock->shut_rd;
     state = sock->state;
     timeout_sec = sock->so_rcvtimeo.tv_sec;
     timeout_usec = sock->so_rcvtimeo.tv_usec;
-    if (domain == AF_INET && type == SOCK_DGRAM && !sock->udp) {
-        sock->udp = udp_socket_create(sock->local_port, sock->so_rcvbuf);
-        if (!sock->udp) {
+    if ((domain == AF_INET || domain == AF_INET6) && type == SOCK_DGRAM && !sock->udp) {
+        ret = socket_bind_udp(sock, IPV4_ZERO, (ipv6_addr_t){{0}}, 0, 0);
+        if (ret < 0) {
             spin_unlock(&socket_table_lock);
-            return -EADDRINUSE;
+            return ret;
         }
-        sock->local_port = sock->udp->local_port;
     }
     tcp = sock->tcp;
     udp = sock->udp;
@@ -2701,6 +2933,34 @@ static int socket_receive_buffer(int sockfd, const char *buf_ptr, int len,
     if (type == SOCK_STREAM && state != SOCKSTATE_CONNECTED) return -ENOTCONN;
     if (shut_rd) return 0;
 
+    if (domain == AF_INET6 && type == SOCK_DGRAM) {
+        timeout_ms = nonblocking || (flags & MSG_DONTWAIT) ? 0 :
+            timeout_sec || timeout_usec ? socket_rcv_timeout_ms(timeout_sec, timeout_usec, 0) :
+            UINT64_MAX;
+        ret = udp_socket_recv6(udp, buf, (uint64_t)len, &source_ip6, &source_scope,
+                               &source_port, timeout_ms, (flags & MSG_PEEK) != 0,
+                               &full_dgram, timestamp_enabled && ancillary ?
+                               &ancillary->timestamp : NULL);
+        if (ret < 0) return ret;
+        if (src_addr_ptr && addrlen_ptr) {
+            if (copy_from_user(&source_length, (void *)(uintptr_t)addrlen_ptr,
+                               sizeof(source_length)) < 0) return -EFAULT;
+            memset(&source6, 0, sizeof(source6));
+            source6.sin6_family = AF_INET6;
+            source6.sin6_port = htons(source_port);
+            memcpy(source6.sin6_addr.s6_addr, &source_ip6, sizeof(source_ip6));
+            if (source_ip6.octets[0] == 0xfe && (source_ip6.octets[1] & 0xc0) == 0x80)
+                source6.sin6_scope_id = source_scope;
+            if (copy_to_user((void *)(uintptr_t)src_addr_ptr, &source6,
+                source_length < sizeof(source6) ? source_length : sizeof(source6)) < 0)
+                return -EFAULT;
+            source_length = sizeof(source6);
+            if (copy_to_user((void *)(uintptr_t)addrlen_ptr, &source_length,
+                             sizeof(source_length)) < 0) return -EFAULT;
+        }
+        return flags & MSG_TRUNC ? (int)full_dgram : ret;
+    }
+
     if (domain == AF_INET && type == SOCK_DGRAM) {
         if (nonblocking || (flags & MSG_DONTWAIT))
             timeout_ms = 0;
@@ -2708,9 +2968,11 @@ static int socket_receive_buffer(int sockfd, const char *buf_ptr, int len,
             timeout_ms = socket_rcv_timeout_ms(timeout_sec, timeout_usec, 0);
         else
             timeout_ms = UINT64_MAX;
-        ret = udp_socket_recv(udp, (uint8_t *)buf, (uint64_t)len,
-                              &source_ip, &source_port, timeout_ms,
-                              (flags & MSG_PEEK) ? 1 : 0, &full_dgram);
+        ret = udp_socket_recv6(udp, buf, (uint64_t)len, &source_ip6, NULL,
+                               &source_port, timeout_ms, (flags & MSG_PEEK) != 0,
+                               &full_dgram, timestamp_enabled && ancillary ?
+                               &ancillary->timestamp : NULL);
+        if (ret >= 0) source_ip = ipv6_mapped_address(source_ip6);
         if (ret < 0) return ret;
         if ((flags & MSG_TRUNC) && full_dgram > (uint64_t)ret)
             ret = (int)full_dgram;
@@ -2766,14 +3028,14 @@ static int socket_receive_buffer(int sockfd, const char *buf_ptr, int len,
         for (;;) {
             ret = (int)recv_buf_read(sock, (uint8_t *)buf + total,
                                      (size_t)(len - total),
-                                     flags);
+                                     flags, ancillary);
             if (ret > 0) {
                 if (flags & MSG_PEEK) {
                     spin_unlock(&socket_table_lock);
                     return ret;
                 }
                 total += ret;
-                if (total >= len) break;
+                if (total >= len || (ancillary && ancillary->rights)) break;
             } else if (total > 0) {
                 break;
             }
@@ -2788,7 +3050,7 @@ static int socket_receive_buffer(int sockfd, const char *buf_ptr, int len,
         if (total > 0) descriptor_ready_notify_key(key);
         return total;
     }
-    ret = (int)recv_buf_read(sock, buf, len, flags);
+    ret = (int)recv_buf_read(sock, buf, len, flags, ancillary);
     key = socket_read_key(sock);
     spin_unlock(&socket_table_lock);
     if ((ret > 0 || type != SOCK_STREAM) && !(flags & MSG_PEEK))
@@ -2802,7 +3064,7 @@ static int sys_recvfrom(int sockfd, const char *buffer, int length,
 
     user_access_begin();
     ret = socket_receive_buffer(sockfd, buffer, length, flags, address,
-                                address_length, 0);
+                                address_length, 0, NULL);
     user_access_end();
     return ret;
 }
@@ -2831,7 +3093,13 @@ static int sys_recvmsg(int sockfd, const char *msg_ptr, int flags) {
     int locked;
     int iov_index;
     uint8_t *control_data;
-    size_t needed_size;
+    size_t control_used;
+    int delivered;
+    int control_error;
+    int pass_credentials;
+    int seqpacket;
+    struct timeval timestamp;
+    socket_ancillary_t ancillary __attribute__((cleanup(socket_free_ancillary))) = {0};
 
     if (!is_socket_fd(sockfd)) return -EBADF;
     if (!msg_ptr || copy_from_user(&msg, msg_ptr, sizeof(msg)) < 0)
@@ -2858,111 +3126,14 @@ static int sys_recvmsg(int sockfd, const char *msg_ptr, int flags) {
         return -EBADF;
     }
     is_dgram = sock->type != SOCK_STREAM;
-    if (sock->pending_fd_count > 0) {
-        nfds = sock->pending_fd_count;
-        out_fds = NULL;
-        needed_size = sizeof(struct cmsghdr) +
-                      (size_t)nfds * sizeof(int);
-        needed = needed_size <= 0xFFFFFFFFUL ?
-                 (socklen_t)needed_size : 0;
-        if (msg.msg_control && needed_size <= 0xFFFFFFFFUL &&
-            needed <= msg.msg_controllen) {
-            if (!user_access_ok(msg.msg_control, needed, UACCESS_WRITE)) {
-                spin_unlock(&socket_table_lock);
-                task_fd_unlock(locked);
-                return -EFAULT;
-            }
-            out_fds = (int *)kmalloc((size_t)nfds * sizeof(int));
-            if (!out_fds) {
-                spin_unlock(&socket_table_lock);
-                task_fd_unlock(locked);
-                return -ENOMEM;
-            }
-            memset(&cmsg, 0, sizeof(cmsg));
-            cmsg.cmsg_len = needed;
-            cmsg.cmsg_level = SOL_SOCKET;
-            cmsg.cmsg_type = SCM_RIGHTS;
-            for (i = 0; i < nfds; i++) {
-                newfd = task_fd_alloc(current_task, 0);
-                if (newfd < 0) {
-                    out_fds[i] = -1;
-                    socket_release_pending_fd(&sock->pending_fds[i]);
-                    continue;
-                }
-                memcpy(&current_task->fds[newfd], &sock->pending_fds[i], sizeof(task_fd_t));
-                current_task->fds[newfd].flags &= ~(uint64_t)VFS_O_CLOEXEC;
-                if (flags & MSG_CMSG_CLOEXEC)
-                    current_task->fds[newfd].flags |= VFS_O_CLOEXEC;
-                current_task->fds[newfd].in_use = 1;
-                memset(&sock->pending_fds[i], 0, sizeof(task_fd_t));
-                out_fds[i] = newfd;
-            }
-            control_data = (uint8_t *)msg.msg_control + sizeof(struct cmsghdr);
-            if (copy_to_user(msg.msg_control, &cmsg, sizeof(cmsg)) < 0 ||
-                copy_to_user(control_data, out_fds,
-                             (size_t)nfds * sizeof(int)) < 0) {
-                for (i = 0; i < nfds; i++) {
-                    if (out_fds[i] >= 0)
-                        socket_release_pending_fd(&current_task->fds[out_fds[i]]);
-                }
-                kfree(out_fds);
-                sock->pending_fd_count = 0;
-                kfree(sock->pending_fds);
-                sock->pending_fds = NULL;
-                sock->pending_fd_capacity = 0;
-                spin_unlock(&socket_table_lock);
-                task_fd_unlock(locked);
-                return -EFAULT;
-            }
-            kfree(out_fds);
-            msg.msg_controllen = needed;
-            sock->pending_fd_count = 0;
-            kfree(sock->pending_fds);
-            sock->pending_fds = NULL;
-            sock->pending_fd_capacity = 0;
-        } else {
-            for (i = 0; i < nfds; i++) {
-                socket_release_pending_fd(&sock->pending_fds[i]);
-            }
-            sock->pending_fd_count = 0;
-            kfree(sock->pending_fds);
-            sock->pending_fds = NULL;
-            sock->pending_fd_capacity = 0;
-            msg.msg_flags |= MSG_CTRUNC;
-            msg.msg_controllen = 0;
-        }
-    } else {
-        msg.msg_controllen = 0;
+    memset(&credentials, 0, sizeof(credentials));
+    pass_credentials = sock->so_passcred && sock->domain == AF_UNIX;
+    if (pass_credentials) {
+        credentials.pid = sock->peer_pid;
+        credentials.uid = sock->peer_uid;
+        credentials.gid = sock->peer_gid;
     }
-    if (sock->so_passcred && sock->domain == AF_UNIX && msg.msg_control) {
-        cred_len = sizeof(struct cmsghdr) + sizeof(struct ucred);
-        if (msg.msg_controllen <= user_controllen &&
-            cred_len <= user_controllen - msg.msg_controllen) {
-            memset(&cmsg, 0, sizeof(cmsg));
-            cmsg.cmsg_len = cred_len;
-            cmsg.cmsg_level = SOL_SOCKET;
-            cmsg.cmsg_type = SCM_CREDENTIALS;
-            credentials.pid = sock->peer_pid;
-            credentials.uid = sock->peer_uid;
-            credentials.gid = sock->peer_gid;
-            control_data = (uint8_t *)msg.msg_control + msg.msg_controllen;
-            if (!user_access_ok(control_data, cred_len, UACCESS_WRITE)) {
-                spin_unlock(&socket_table_lock);
-                task_fd_unlock(locked);
-                return -EFAULT;
-            }
-            if (copy_to_user(control_data, &cmsg, sizeof(cmsg)) < 0 ||
-                copy_to_user(control_data + sizeof(cmsg), &credentials,
-                             sizeof(credentials)) < 0) {
-                spin_unlock(&socket_table_lock);
-                task_fd_unlock(locked);
-                return -EFAULT;
-            }
-            msg.msg_controllen += cred_len;
-        } else {
-            msg.msg_flags |= MSG_CTRUNC;
-        }
-    }
+    seqpacket = sock->type == SOCK_SEQPACKET;
     spin_unlock(&socket_table_lock);
     task_fd_unlock(locked);
 
@@ -2984,7 +3155,7 @@ static int sys_recvmsg(int sockfd, const char *msg_ptr, int flags) {
                                    (uint64_t)(uintptr_t)msg.msg_name,
                                    msg.msg_name ? (uint64_t)(uintptr_t)
                                        &((struct msghdr *)msg_ptr)->msg_namelen : 0,
-                                   allocated);
+                                   allocated, &ancillary);
     user_access_end();
     if (recvd < 0) {
         if (allocated) kfree(buffer);
@@ -3011,6 +3182,91 @@ static int sys_recvmsg(int sockfd, const char *msg_ptr, int flags) {
     if (msg.msg_name && copy_from_user(&msg.msg_namelen,
             &((struct msghdr *)msg_ptr)->msg_namelen,
             sizeof(msg.msg_namelen)) < 0) return -EFAULT;
+    msg.msg_controllen = 0;
+    if (seqpacket && ancillary.record) msg.msg_flags |= MSG_EOR;
+    if (ancillary.truncated) msg.msg_flags |= MSG_CTRUNC;
+    if (pass_credentials || ancillary.timestamp) {
+        control_used = 0;
+        for (i = 0; i < 2; i++) {
+            if ((i == 0 && !pass_credentials) || (i == 1 && !ancillary.timestamp))
+                continue;
+            cred_len = sizeof(cmsg) + (i == 0 ? sizeof(credentials) : sizeof(timestamp));
+            if (!msg.msg_control || control_used > user_controllen ||
+                cred_len > user_controllen - control_used) {
+                msg.msg_flags |= MSG_CTRUNC;
+                continue;
+            }
+            memset(&cmsg, 0, sizeof(cmsg));
+            cmsg.cmsg_len = cred_len;
+            cmsg.cmsg_level = SOL_SOCKET;
+            cmsg.cmsg_type = i == 0 ? SCM_CREDENTIALS : SO_TIMESTAMP;
+            control_data = (uint8_t *)msg.msg_control + control_used;
+            timestamp.tv_sec = ancillary.timestamp / 1000000000ULL;
+            timestamp.tv_usec = ancillary.timestamp % 1000000000ULL / 1000;
+            if (copy_to_user(control_data, &cmsg, sizeof(cmsg)) < 0 ||
+                copy_to_user(control_data + sizeof(cmsg),
+                    i == 0 ? (void *)&credentials : (void *)&timestamp,
+                    cred_len - sizeof(cmsg)) < 0) return -EFAULT;
+            msg.msg_controllen = control_used + cred_len;
+            control_used = ((size_t)msg.msg_controllen + sizeof(size_t) - 1) &
+                           ~(sizeof(size_t) - 1);
+        }
+    }
+    if (ancillary.rights) {
+        nfds = ancillary.rights->count;
+        delivered = 0;
+        control_error = 0;
+        control_used = ((size_t)msg.msg_controllen + sizeof(size_t) - 1) &
+                       ~(sizeof(size_t) - 1);
+        i = msg.msg_control && control_used <= user_controllen &&
+            user_controllen - control_used > sizeof(cmsg) ?
+            (user_controllen - control_used - sizeof(cmsg)) / sizeof(int) : 0;
+        if (i > nfds) i = nfds;
+        if (i) {
+            out_fds = kmalloc((size_t)i * sizeof(int));
+            if (!out_fds) i = 0;
+        } else {
+            out_fds = NULL;
+        }
+        locked = task_fd_lock(current_task);
+        for (; delivered < i; delivered++) {
+            newfd = task_fd_reserve(current_task);
+            if (newfd < 0) break;
+            current_task->fds[newfd] = ancillary.rights->entries[delivered];
+            current_task->fds[newfd].in_use = 0;
+            memset(&ancillary.rights->entries[delivered], 0, sizeof(task_fd_t));
+            current_task->fds[newfd].flags &= ~(uint64_t)VFS_O_CLOEXEC;
+            if (flags & MSG_CMSG_CLOEXEC) current_task->fds[newfd].flags |= VFS_O_CLOEXEC;
+            out_fds[delivered] = newfd;
+        }
+        if (delivered) {
+            memset(&cmsg, 0, sizeof(cmsg));
+            needed = sizeof(cmsg) + (size_t)delivered * sizeof(int);
+            cmsg.cmsg_len = needed;
+            cmsg.cmsg_level = SOL_SOCKET;
+            cmsg.cmsg_type = SCM_RIGHTS;
+            control_data = (uint8_t *)msg.msg_control + control_used;
+            if (copy_to_user(control_data, &cmsg, sizeof(cmsg)) < 0 ||
+                copy_to_user(control_data + sizeof(cmsg), out_fds,
+                             (size_t)delivered * sizeof(int)) < 0)
+                control_error = -EFAULT;
+            msg.msg_controllen = control_used + needed;
+        }
+        if (delivered < nfds) msg.msg_flags |= MSG_CTRUNC;
+        if (!control_error && copy_to_user((void *)(uintptr_t)msg_ptr,
+                                          &msg, sizeof(msg)) < 0) control_error = -EFAULT;
+        if (control_error) spin_lock(&socket_table_lock);
+        for (i = 0; i < delivered; i++) {
+            __atomic_store_n(&current_task->fds[out_fds[i]].in_use, 1, __ATOMIC_RELEASE);
+            if (control_error)
+                socket_release_pending_fd(&current_task->fds[out_fds[i]]);
+        }
+        if (control_error) spin_unlock(&socket_table_lock);
+        task_fd_unlock(locked);
+        kfree(out_fds);
+        if (control_error) return control_error;
+        return is_dgram && (flags & MSG_TRUNC) ? recvd : (int)copied;
+    }
     if (copy_to_user((void *)(uintptr_t)msg_ptr, &msg, sizeof(msg)) < 0)
         return -EFAULT;
     return is_dgram && (flags & MSG_TRUNC) ? recvd : (int)copied;
@@ -3214,6 +3470,8 @@ int is_socket_fd(int fd) {
 #define SIOCGIFADDR    0x8915
 #define SIOCGIFNETMASK 0x891b
 #define SIOCGIFMTU     0x8921
+#define SIOCGIFNAME    0x8910
+#define SIOCGIFINDEX   0x8933
 
 int socket_ioctl(int fd, unsigned long request, uint64_t arg) {
     socket_t *sock;
@@ -3243,19 +3501,27 @@ int socket_ioctl(int fd, unsigned long request, uint64_t arg) {
     }
     if (request != FIONREAD) {
         if (request != SIOCGIFADDR && request != SIOCGIFNETMASK &&
-            request != SIOCGIFMTU)
-            return -ENOTTY;
+            request != SIOCGIFMTU && request != SIOCGIFINDEX &&
+            request != SIOCGIFNAME) return -ENOTTY;
         if (copy_from_user(ifreq, (const void *)(uintptr_t)arg,
                            sizeof(ifreq)) < 0)
             return -EFAULT;
         ifreq[15] = 0;
-        if (ifreq[0])
+        if (request == SIOCGIFNAME) {
+            memcpy(&value, ifreq + 16, sizeof(value));
+            netif = netif_find_index((uint32_t)value);
+        } else if (ifreq[0])
             netif = netif_find((const char *)ifreq);
         else
             netif = netif_get_default();
-        if (!netif || !netif->link_up) return -ENODEV;
+        if (!netif) return -ENODEV;
         memset(ifreq + 16, 0, 16);
-        if (request == SIOCGIFMTU) {
+        if (request == SIOCGIFNAME) {
+            memcpy(ifreq, netif->name, sizeof(netif->name));
+        } else if (request == SIOCGIFINDEX) {
+            value = (int)netif->index;
+            memcpy(ifreq + 16, &value, sizeof(value));
+        } else if (request == SIOCGIFMTU) {
             value = netif->mtu > INT32_MAX ? INT32_MAX : (int)netif->mtu;
             memcpy(ifreq + 16, &value, sizeof(value));
         } else {
@@ -3277,7 +3543,7 @@ int socket_ioctl(int fd, unsigned long request, uint64_t arg) {
     }
     socket_recv_lock(sock);
     available = recv_buf_used(sock);
-    if (sock->domain == AF_UNIX && sock->type != SOCK_STREAM && available >= sizeof(available))
+    if (sock->domain == AF_UNIX && sock->type != SOCK_STREAM && available >= sizeof(socket_record_t))
         ring_copy_out(&available, sock->recv_buf, sock->recv_capacity,
                       sock->recv_head, sizeof(available));
     socket_recv_unlock(sock);
@@ -3294,9 +3560,19 @@ int socket_ioctl(int fd, unsigned long request, uint64_t arg) {
     return 0;
 }
 
-int socket_write(int fd, const void *buf, int len) {
+int socket_write_mode(int fd, const void *buf, int len, int nonblock) {
     if (!len) return 0;
-    return socket_send_buffer(fd, buf, len, 0, 0, 0, 1);
+    return socket_send_buffer(fd, buf, len, nonblock ? MSG_DONTWAIT : 0, 0, 0, 1,
+                              NULL, NULL);
+}
+
+int socket_write_entry(const task_fd_t *entry, const void *buf, int len, int nonblock) {
+    if (!len) return 0;
+    return socket_send_buffer(-1, buf, len, nonblock ? MSG_DONTWAIT : 0, 0, 0, 1,
+                              NULL, entry);
+}
+int socket_write(int fd, const void *buf, int len) {
+    return socket_write_mode(fd, buf, len, 0);
 }
 
 int socket_datagram_fd(int fd) {
@@ -3341,7 +3617,7 @@ int socket_write_user(int fd, const char *buf, int len) {
 
 int socket_read(int fd, void *buf, int len) {
     if (!len) return 0;
-    return socket_receive_buffer(fd, buf, len, 0, 0, 0, 1);
+    return socket_receive_buffer(fd, buf, len, 0, 0, 0, 1, NULL);
 }
 
 int socket_close_fd(int fd) {

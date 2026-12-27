@@ -9,38 +9,227 @@ static void task_wake_parent_waiter_locked(task_t *task) {
     parent = all_tasks_head;
     while (parent) {
         if (!task_ptr_valid(parent)) break;
-        if (parent->pid == task->ppid) {
-            if (parent->waiting_for_any_child && parent->state == TASK_BLOCKED) {
-                task_mark_ready_locked(parent);
-            }
-            return;
-        }
+        if ((parent->thread ? parent->ppid : parent->pid) == task->ppid &&
+            parent->waiting_for_any_child && parent->state == TASK_BLOCKED)
+            task_mark_ready_locked(parent);
         parent = parent->all_next;
     }
 }
 
-static void task_finish_death_locked(task_t *task) {
+static void task_usage_add(task_usage_t *usage, task_t *task) {
+    usage->utime += task->utime;
+    usage->stime += task->stime;
+    if (task->maxrss_kb > usage->maxrss) usage->maxrss = task->maxrss_kb;
+    usage->minflt += task->minor_faults;
+    usage->majflt += task->major_faults;
+    usage->nvcsw += task->voluntary_context_switches;
+    usage->nivcsw += task->involuntary_context_switches;
+}
+
+int task_get_usage(pid_t pid, int thread, int children, task_usage_t *usage) {
+    task_t *leader;
+    task_t *task;
+
+    memset(usage, 0, sizeof(*usage));
+    lock_scheduler();
+    leader = pid ? task_find(pid) : thread ? current_task : task_find(getpid());
+    if (!leader || (!thread && leader->thread) ||
+        (pid && task_process_exited(leader))) {
+        unlock_scheduler();
+        return -1;
+    }
+    if (children) {
+        usage->utime = leader->child_utime;
+        usage->stime = leader->child_stime;
+        usage->maxrss = leader->child_maxrss_kb;
+    } else {
+        if (!thread && leader->exited_threads_usage)
+            *usage = *leader->exited_threads_usage;
+        task_usage_add(usage, leader);
+        if (!thread && leader->live_threads) {
+            for (task = all_tasks_head; task && task_ptr_valid(task); task = task->all_next) {
+                if (task->thread && task->ppid == leader->pid && task->state != TASK_DEAD)
+                    task_usage_add(usage, task);
+            }
+        }
+    }
+    unlock_scheduler();
+    return 0;
+}
+
+int task_process_exited(task_t *task) {
+    return task->state == TASK_DEAD &&
+           !__atomic_load_n(&task->live_threads, __ATOMIC_ACQUIRE);
+}
+
+static task_t *task_finish_process_locked(task_t *task) {
     task_t *parent;
 
-    task_debug_exit(task);
-    if (task->thread) task->waited = 1;
-    parent = task->thread ? NULL : all_tasks_head;
-    while (parent) {
-        if (!task_ptr_valid(parent)) break;
-        if (parent->pid == task->ppid) {
-            parent->child_utime += task->utime + task->child_utime;
-            parent->child_stime += task->stime + task->child_stime;
-            if (parent->child_maxrss_kb < task->maxrss_kb)
-                parent->child_maxrss_kb = task->maxrss_kb;
-            if (parent->child_maxrss_kb < task->child_maxrss_kb)
-                parent->child_maxrss_kb = task->child_maxrss_kb;
-            if (parent->waiting_for_any_child && parent->state == TASK_BLOCKED)
-                task_mark_ready_locked(parent);
-            break;
-        }
-        parent = parent->all_next;
+    if (!task_process_exited(task)) return NULL;
+    parent = task_find(task->ppid);
+    if (parent) {
+        if ((!task->clone_exit_signal || task->clone_exit_signal == TASK_SIGCHLD) &&
+            __atomic_load_n(&parent->sigchld_reap, __ATOMIC_ACQUIRE))
+            task->waited = 1;
     }
+    task_wake_parent_waiter_locked(task);
+    task->refs++;
+    return task;
+}
+
+static task_t *task_finish_death_locked(task_t *task) {
+    task_t *thread;
+
+    task_debug_exit(task);
+    task->vfork_pending = 0;
     waitq_wake_all(&task->join_waiters);
+    if (task->thread) {
+        task->waited = 1;
+        thread = task;
+        task = task_find(thread->ppid);
+        if (!task) return NULL;
+        if (task->exited_threads_usage)
+            task_usage_add(task->exited_threads_usage, thread);
+        __atomic_sub_fetch(&task->live_threads, 1, __ATOMIC_RELEASE);
+        if (task->exec_owner) waitq_wake_all(&task->join_waiters);
+    }
+    return task_finish_process_locked(task);
+}
+
+static void task_notify_death(task_t *task) {
+    task_t *parent;
+
+    if (!task) return;
+    parent = task_find_retain(task->ppid);
+    if (parent) {
+        if (task->clone_exit_signal != UINT8_MAX)
+            signal_notify_child(parent, task);
+        task_release_ref(parent);
+    }
+    task_release_ref(task);
+}
+
+static void task_clear_tid(task_t *task) {
+    int *address;
+    int value;
+
+    address = task->clear_child_tid;
+    if (!address) return;
+    task->clear_child_tid = NULL;
+    value = 0;
+    if (copy_to_user(address, &value, sizeof(value)) == 0)
+        task_futex_wake_in(task, address, 1);
+}
+
+int task_exec_promote_locked(task_t *task, task_t *leader) {
+    task_t *child;
+    pid_t old_tid;
+    void *timer_data;
+
+    if ((__atomic_load_n(&task->exit_code, __ATOMIC_ACQUIRE) & TASK_EXIT_PENDING) ||
+        leader->exec_owner != task->pid) return -KERR_EINTR;
+    old_tid = task->pid;
+    task->pid = leader->pid;
+    task->ppid = leader->ppid;
+    task->creator_tid = leader->creator_tid;
+    task->clone_exit_signal = leader->clone_exit_signal;
+    task->pgid = leader->pgid;
+    task->sid = leader->sid;
+    task->start_tick = leader->start_tick;
+    task->child_utime = leader->child_utime;
+    task->child_stime = leader->child_stime;
+    task->child_maxrss_kb = leader->child_maxrss_kb;
+    timer_data = task->timer_data;
+    task->timer_data = leader->timer_data;
+    leader->timer_data = timer_data;
+    task->alarm_tick = leader->alarm_tick;
+    leader->alarm_tick = 0;
+    task->exited_threads_usage = leader->exited_threads_usage;
+    leader->exited_threads_usage = NULL;
+    if (task->exited_threads_usage)
+        task_usage_add(task->exited_threads_usage, leader);
+    task->thread = 0;
+    task->live_threads = 0;
+    leader->pid = old_tid;
+    leader->ppid = task->pid;
+    leader->thread = 1;
+    leader->waited = 1;
+    leader->live_threads = 0;
+    leader->exec_owner = 0;
+    signal_rebind_exec(task, old_tid);
+    for (child = all_tasks_head; child && task_ptr_valid(child); child = child->all_next) {
+        if (!child->thread && child->ppid == task->pid)
+            child->creator_tid = task->pid;
+    }
+    return 0;
+}
+
+int task_exec_thread_group(task_t *task) {
+    task_t *leader;
+    task_t *peer;
+    int siblings;
+    int result;
+    pid_t process;
+    pid_t old_tid;
+
+    lock_scheduler();
+    leader = task->thread ? task_find(task->ppid) : task;
+    if (!leader || leader->exec_owner ||
+        (__atomic_load_n(&task->exit_code, __ATOMIC_ACQUIRE) & TASK_EXIT_PENDING)) {
+        unlock_scheduler();
+        return -KERR_EINTR;
+    }
+    if (leader == task && !leader->live_threads) {
+        unlock_scheduler();
+        return 0;
+    }
+    leader->exec_owner = task->pid;
+    leader->refs++;
+    process = leader->pid;
+    for (peer = all_tasks_head; peer && task_ptr_valid(peer); peer = peer->all_next) {
+        if (peer == task || peer->state == TASK_DEAD ||
+            (peer->thread ? peer->ppid : peer->pid) != process) continue;
+        if (!(__atomic_load_n(&peer->exit_code, __ATOMIC_ACQUIRE) & TASK_EXIT_PENDING))
+            __atomic_store_n(&peer->exit_code, TASK_EXIT_PENDING, __ATOMIC_RELEASE);
+        if (peer->state == TASK_BLOCKED || peer->state == TASK_STOPPED) {
+            task_remove_wait_locked(peer);
+            sleepq_remove(peer);
+            peer->state = TASK_BLOCKED;
+            task_mark_ready_locked(peer);
+        }
+    }
+    siblings = task->thread ? 1 : 0;
+    while ((leader->live_threads > (unsigned int)siblings ||
+            (task != leader && leader->state != TASK_DEAD)) &&
+           !(__atomic_load_n(&task->exit_code, __ATOMIC_ACQUIRE) & TASK_EXIT_PENDING)) {
+        waitq_add(&leader->join_waiters, task);
+        unlock_scheduler();
+        schedule();
+        lock_scheduler();
+    }
+    waitq_remove(&leader->join_waiters, task);
+    while (task != leader && task_is_current_on_any_cpu(leader) &&
+           !(__atomic_load_n(&task->exit_code, __ATOMIC_ACQUIRE) & TASK_EXIT_PENDING)) {
+        unlock_scheduler();
+        schedule();
+        lock_scheduler();
+    }
+    result = (__atomic_load_n(&task->exit_code, __ATOMIC_ACQUIRE) & TASK_EXIT_PENDING) ?
+             -KERR_EINTR : 0;
+    unlock_scheduler();
+    if (!result && task != leader) {
+        old_tid = task->pid;
+        task_clear_tid(task);
+        syscall_robust_list_exit(task);
+        result = pidfd_transfer_exec(task, leader);
+        if (!result) epoll_adopt_exec_pid(old_tid, task->pid);
+    }
+    lock_scheduler();
+    leader->exec_owner = 0;
+    leader->refs--;
+    unlock_scheduler();
+    if (task != leader) reap_request();
+    return result;
 }
 
 void task_job_stop(int sig) {
@@ -96,15 +285,23 @@ int task_pgrp_orphaned(pid_t pgid) {
 }
 
 int task_wait_child(pid_t pid, pid_t pgid, int options,
-                    task_wait_result_t *result) {
+                    int (*report)(pid_t, const task_wait_result_t *, void *),
+                    void *context) {
     task_t *child;
     task_t *wait_target;
     pid_t found;
     uint64_t status;
     int consume;
     int signal;
+    pid_t parent_pid;
+    int clone_child;
+    int exited;
+    int error;
+    task_wait_result_t result;
+    task_usage_t usage;
 
     if (!current_task) return -KERR_ECHILD;
+    parent_pid = getpid();
     consume = !(options & TASK_WNOWAIT);
     for (;;) {
         lock_scheduler();
@@ -112,41 +309,66 @@ int task_wait_child(pid_t pid, pid_t pgid, int options,
         wait_target = NULL;
         for (child = all_tasks_head; child && task_ptr_valid(child);
              child = child->all_next) {
-            if (child->ppid != current_task->pid || child->thread ||
+            if (child->ppid != parent_pid || child->thread ||
+                ((options & TASK_WNOTHREAD) &&
+                 (child->creator_tid ? child->creator_tid : child->ppid) !=
+                    current_task->pid) ||
                 (pid > 0 && child->pid != pid) ||
                 (pgid > 0 && child->pgid != pgid) ||
-                (child->state == TASK_DEAD && child->waited))
+                (task_process_exited(child) && child->waited))
+                continue;
+            clone_child = child->clone_exit_signal &&
+                          child->clone_exit_signal != TASK_SIGCHLD;
+            if (!(options & TASK_WALL) && !task_is_traced(child) &&
+                clone_child != !!(options & TASK_WCLONE))
                 continue;
             found = child->pid;
-            if (child->state != TASK_DEAD) wait_target = child;
+            exited = task_process_exited(child);
+            if (!exited) wait_target = child;
             signal = options & (TASK_WSTOPPED | TASK_WTRACE) ?
-                     task_trace_wait_stop(child, consume) : 0;
+                     task_trace_wait_stop(child, 0) : 0;
             if (signal) {
-                status = TASK_WAIT_STOPPED | (uint64_t)signal;
-            } else if (child->state == TASK_DEAD && (options & TASK_WEXITED)) {
+                status = TASK_WAIT_STOPPED | TASK_WAIT_TRAPPED | (uint64_t)signal;
+            } else if (exited && (options & TASK_WEXITED)) {
                 status = child->exit_code;
-                if (consume) child->waited = 1;
             } else if (child->job_event == 1 && child->state == TASK_STOPPED &&
                        (options & TASK_WSTOPPED)) {
                 status = TASK_WAIT_STOPPED | child->job_stop_signal;
-                if (consume) child->job_event = 0;
             } else if (child->job_event == 2 && (options & TASK_WCONTINUED)) {
                 status = TASK_WAIT_CONTINUED;
-                if (consume) child->job_event = 0;
             } else {
                 continue;
             }
-            result->status = status;
-            result->uid = child->uid;
-            result->utime = child->utime + child->child_utime;
-            result->stime = child->stime + child->child_stime;
-            result->maxrss = child->maxrss_kb > child->child_maxrss_kb ?
-                             child->maxrss_kb : child->child_maxrss_kb;
-            result->minflt = child->minor_faults;
-            result->majflt = child->major_faults;
-            result->nvcsw = child->voluntary_context_switches;
-            result->nivcsw = child->involuntary_context_switches;
+            memset(&usage, 0, sizeof(usage));
+            if (child->exited_threads_usage) usage = *child->exited_threads_usage;
+            task_usage_add(&usage, child);
+            result.status = status;
+            result.uid = child->uid;
+            result.utime = usage.utime + child->child_utime;
+            result.stime = usage.stime + child->child_stime;
+            result.maxrss = usage.maxrss > child->child_maxrss_kb ?
+                            usage.maxrss : child->child_maxrss_kb;
+            result.minflt = usage.minflt;
+            result.majflt = usage.majflt;
+            result.nvcsw = usage.nvcsw;
+            result.nivcsw = usage.nivcsw;
+            error = report(found, &result, context);
+            if (!error && consume) {
+                if (signal) task_trace_wait_stop(child, 1);
+                else if (exited) {
+                    child->waited = 1;
+                    child = task_find(parent_pid);
+                    if (child) {
+                        child->child_utime += result.utime;
+                        child->child_stime += result.stime;
+                        if (child->child_maxrss_kb < result.maxrss)
+                            child->child_maxrss_kb = result.maxrss;
+                    }
+                }
+                else child->job_event = 0;
+            }
             unlock_scheduler();
+            if (error) return error;
             if (consume) reap_dead_tasks();
             return found;
         }
@@ -178,24 +400,38 @@ void task_exit(uint64_t exit_code) {
     for (;;) asm volatile ("hlt");
 }
 
+void task_exit_group(uint64_t exit_code) {
+    task_t *peer;
+    pid_t pid;
+
+    pid = getpid();
+    lock_scheduler();
+    for (peer = all_tasks_head; peer && task_ptr_valid(peer); peer = peer->all_next) {
+        if (peer == current_task || peer->state == TASK_DEAD ||
+            (peer->thread ? peer->ppid : peer->pid) != pid) continue;
+        if (!(__atomic_load_n(&peer->exit_code, __ATOMIC_ACQUIRE) & TASK_EXIT_PENDING))
+            __atomic_store_n(&peer->exit_code, exit_code | TASK_EXIT_PENDING,
+                             __ATOMIC_RELEASE);
+        if (peer->state == TASK_BLOCKED || peer->state == TASK_STOPPED) {
+            task_remove_wait_locked(peer);
+            sleepq_remove(peer);
+            peer->state = TASK_BLOCKED;
+            task_mark_ready_locked(peer);
+        }
+    }
+    unlock_scheduler();
+    task_exit(exit_code);
+}
+
 void task_exit_deferred(uint64_t exit_code) {
     cpu_info_t *cpu;
     task_t *task;
-    task_t *parent;
-    int *clear_address;
-    int clear_value;
+    task_t *exited;
 
     cpu = smp_this_cpu();
     task = cpu ? cpu->running_task : current_task;
     if (!task) return;
-    if (task->clear_child_tid) {
-        clear_address = task->clear_child_tid;
-        clear_value = 0;
-        task->clear_child_tid = NULL;
-        if (copy_to_user(clear_address, &clear_value,
-                         sizeof(clear_value)) == 0)
-            task_futex_wake_in(task, clear_address, 1);
-    }
+    task_clear_tid(task);
     syscall_robust_list_exit(task);
     console_release_graphics_owner(task->pid);
     tty_vt_release_owner(task->pid);
@@ -220,13 +456,9 @@ void task_exit_deferred(uint64_t exit_code) {
     remove_task_from_runqueue(task);
     task->wait_next = dead_queue_head;
     dead_queue_head = task;
-    task_finish_death_locked(task);
+    exited = task_finish_death_locked(task);
     unlock_scheduler();
-    parent = task->thread ? NULL : task_find_retain(task->ppid);
-    if (parent) {
-        deliver_signal_to_task(parent, TASK_SIGCHLD);
-        task_release_ref(parent);
-    }
+    task_notify_death(exited);
     reap_request();
 }
 
@@ -353,6 +585,12 @@ void reap_dead_tasks(void) {
     while (t && task_ptr_valid(t)) {
         next = t->wait_next;
         t->wait_next = NULL;
+        if (!task_process_exited(t)) {
+            t->wait_next = keep;
+            keep = t;
+            t = next;
+            continue;
+        }
         pidfd_notify_exit(t);
 
         current_on_cpu = task_is_current_on_any_cpu(t);
@@ -395,6 +633,7 @@ void reap_dead_tasks(void) {
         if (t->all_next) t->all_next->all_prev = t->all_prev;
         unlock_scheduler();
 
+        kfree(t->exited_threads_usage);
         kfree(t);
         t = next;
     }
@@ -439,7 +678,7 @@ void task_reclaim_exited_now(void) {
 }
 
 void task_kill(task_t* task, uint64_t exit_code) {
-    task_t *parent;
+    task_t *exited;
 
     if (!task) return;
     if (task == current_task) {
@@ -481,12 +720,8 @@ void task_kill(task_t* task, uint64_t exit_code) {
     remove_task_from_runqueue(task);
     task->wait_next = dead_queue_head;
     dead_queue_head = task;
-    task_finish_death_locked(task);
+    exited = task_finish_death_locked(task);
     unlock_scheduler();
-    parent = task->thread ? NULL : task_find_retain(task->ppid);
-    if (parent) {
-        deliver_signal_to_task(parent, TASK_SIGCHLD);
-        task_release_ref(parent);
-    }
+    task_notify_death(exited);
     reap_request();
 }

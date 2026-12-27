@@ -131,8 +131,19 @@ int64_t ext4_inode_get_time(const ext4_fs_t *fs, const ext4_inode_t *inode,
     return (int32_t)seconds + (int64_t)(extra & 3) * (1LL << 32);
 }
 
-int64_t ext4_inode_set_time(const ext4_fs_t *fs, ext4_inode_t *inode,
-                            int64_t seconds, size_t offset, size_t extra_offset) {
+uint32_t ext4_inode_get_nsec(const ext4_fs_t *fs, const ext4_inode_t *inode,
+                             size_t offset) {
+    uint32_t value;
+
+    if (!ext4_inode_has_time_field(fs, inode, offset)) return 0;
+    memcpy(&value, (const uint8_t *)inode + offset, sizeof(value));
+    value >>= 2;
+    return value < 1000000000U ? value : 0;
+}
+
+int64_t ext4_inode_set_time_nsec(const ext4_fs_t *fs, ext4_inode_t *inode,
+                                 int64_t seconds, uint32_t nsec, size_t offset,
+                                 size_t extra_offset) {
     int64_t maximum;
     uint32_t low;
     uint32_t extra;
@@ -146,10 +157,15 @@ int64_t ext4_inode_set_time(const ext4_fs_t *fs, ext4_inode_t *inode,
     low = (uint32_t)seconds;
     memcpy((uint8_t *)inode + offset, &low, sizeof(low));
     if (extended) {
-        extra = (uint32_t)((seconds - (int32_t)low) >> 32);
+        extra = (uint32_t)((seconds - (int32_t)low) >> 32) | (nsec << 2);
         memcpy((uint8_t *)inode + extra_offset, &extra, sizeof(extra));
     }
     return seconds;
+}
+
+int64_t ext4_inode_set_time(const ext4_fs_t *fs, ext4_inode_t *inode,
+                            int64_t seconds, size_t offset, size_t extra_offset) {
+    return ext4_inode_set_time_nsec(fs, inode, seconds, 0, offset, extra_offset);
 }
 
 ext4_inode_cache_t *ext4_get_inode(ext4_fs_t *fs, uint32_t ino) {

@@ -9,6 +9,7 @@ enum { SECTORS = 24, PVD_SECTOR = 17, ROOT_SECTOR = 18, FILE_SECTOR = 20 };
 
 static uint8_t disk[SECTORS][ISO9660_SECTOR_SIZE];
 static vfs_node_t device;
+static int device_refs;
 static vfs_fs_type_t *iso;
 
 int vfs_register_fs(vfs_fs_type_t *fs)
@@ -26,7 +27,34 @@ uint64_t vfs_readonly_mount_flags(vfs_node_t *root)
 
 vfs_node_t *vfs_namei(const char *path)
 {
-    return strcmp(path, "/dev/test-cd") == 0 ? &device : NULL;
+    if (strcmp(path, "/dev/test-cd") != 0) return NULL;
+    device_refs++;
+    return &device;
+}
+
+void vfs_release(vfs_node_t *node)
+{
+    assert(node == &device && device_refs > 0);
+    device_refs--;
+}
+
+void vfs_open(vfs_node_t *node, uint64_t flags)
+{
+    (void)flags;
+    if (node) node->ref_count++;
+}
+
+void vfs_close(vfs_node_t *node)
+{
+    if (node && node->ref_count) {
+        node->ref_count--;
+        if (node->close) node->close(node);
+    }
+}
+
+void vfs_node_release_name(vfs_node_t *node)
+{
+    (void)node;
 }
 
 uint64_t vfs_read(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buffer)
@@ -99,6 +127,7 @@ static void test_iso_directory_padding_and_cross_sector_read(void)
     make_iso();
     root = iso->mount("/dev/test-cd", "/cd");
     assert(root && root->length == 2 * ISO9660_SECTOR_SIZE);
+    assert(device_refs == 1);
     assert(iso->mount_flags && iso->mount_flags(root) == VFS_MS_RDONLY);
     entry = root->readdir(root, 0);
     assert(entry && entry->type == VFS_FILE && strcmp(entry->name, "probe.txt") == 0);
@@ -109,7 +138,30 @@ static void test_iso_directory_padding_and_cross_sector_read(void)
     assert(file->read(file, ISO9660_SECTOR_SIZE - 2, sizeof(output), output) == 4);
     assert(memcmp(output, "abcd", 4) == 0 && output[4] == 0);
     assert(file->read(file, ISO9660_SECTOR_SIZE + 2, 1, output) == 0);
-    kfree(file->private_data);
+    file->close(file);
+    assert(iso->unmount(root) == 0);
+    assert(device_refs == 0);
+}
+
+static void test_iso_multi_extent_file(void)
+{
+    const char name[] = "PROBE.TXT;1";
+    vfs_node_t *root;
+    vfs_node_t *file;
+    uint8_t output[4];
+
+    make_iso();
+    directory_record(disk[ROOT_SECTOR + 1], ISO9660_DE_FLAG_MULTIEXT, FILE_SECTOR,
+                     ISO9660_SECTOR_SIZE, name, sizeof(name) - 1);
+    directory_record(disk[ROOT_SECTOR + 1] + disk[ROOT_SECTOR + 1][0], 0,
+                     FILE_SECTOR + 1, 2, name, sizeof(name) - 1);
+    root = iso->mount("/dev/test-cd", "/cd");
+    assert(root && root->readdir(root, 0) && !root->readdir(root, 1));
+    file = root->finddir(root, "probe.txt");
+    assert(file && file->length == ISO9660_SECTOR_SIZE + 2);
+    assert(file->read(file, ISO9660_SECTOR_SIZE - 2, sizeof(output), output) == sizeof(output));
+    assert(memcmp(output, "abcd", sizeof(output)) == 0);
+    file->close(file);
     assert(iso->unmount(root) == 0);
 }
 
@@ -119,12 +171,14 @@ static void test_iso_rejects_missing_descriptor(void)
     disk[PVD_SECTOR][0] = ISO9660_VD_TERMINATOR;
     assert(iso->mount("/dev/test-cd", "/cd") == NULL);
     assert(iso->mount("/dev/missing", "/cd") == NULL);
+    assert(device_refs == 0);
 }
 
 int main(void)
 {
     iso9660_vfs_register();
     RUN(test_iso_directory_padding_and_cross_sector_read);
+    RUN(test_iso_multi_extent_file);
     RUN(test_iso_rejects_missing_descriptor);
     return 0;
 }

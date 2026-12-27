@@ -1,5 +1,4 @@
 #include "syscall_defs.h"
-#include <lebirun/inotify.h>
 #include <lebirun/pit.h>
 #include <lebirun/mouse.h>
 #include <lebirun/evdev.h>
@@ -60,7 +59,7 @@ static int check_fd_readable(int fd) {
         pipe = (pipe_t *)current_task->fds[fd].private_data;
         if (!pipe) return 0;
         pipe_flags = pipe_lock_irqsave(pipe);
-        readable = pipe->count > 0 || pipe->writers <= 0;
+        readable = !pipe->read_reserved && (pipe->count > 0 || pipe->writers <= 0);
         pipe_unlock_irqrestore(pipe, pipe_flags);
         return readable;
     }
@@ -261,13 +260,12 @@ static int select_common(int nfds, uint64_t readfds_ptr,
 
                 descriptor_events = event_descriptor_poll_deadline(
                     fd, (read_word & bit_mask) ? &timer_deadline : NULL);
-                if (descriptor_events < 0 && !task_fd_get(current_task, fd)) {
-                    if (!inotify_is_fd(fd) && !pidfd_is_fd(fd)) {
-                        task_fd_unlock(locked);
-                        count = -EBADF;
-                        goto out;
-                    }
-                    descriptor_events = 0;
+                if (descriptor_events < 0 &&
+                    (!task_fd_get(current_task, fd) ||
+                     current_task->fds[fd].type == FD_TYPE_PATH)) {
+                    task_fd_unlock(locked);
+                    count = -EBADF;
+                    goto out;
                 }
                 if ((read_word & bit_mask) &&
                     (descriptor_events < 0 ? check_fd_readable(fd) :
@@ -344,6 +342,10 @@ static int sys_select(int nfds, uint64_t readfds_ptr,
                       uint64_t timeout_ptr, int unused) {
     struct kernel_timeval timeout_value;
     uint64_t timeout_ticks;
+    uint64_t frequency;
+    uint64_t start;
+    uint64_t elapsed;
+    int result;
 
     (void)unused;
     timeout_ticks = UINT64_MAX;
@@ -356,8 +358,24 @@ static int sys_select(int nfds, uint64_t readfds_ptr,
         timeout_ticks = select_timeout_ticks(timeout_value.tv_sec,
                                              timeout_value.tv_usec * 1000);
     }
-    return select_common(nfds, readfds_ptr, writefds_ptr, exceptfds_ptr,
-                         timeout_ticks);
+    start = tick_count;
+    result = select_common(nfds, readfds_ptr, writefds_ptr, exceptfds_ptr,
+                           timeout_ticks);
+    if (timeout_ptr && (result >= 0 || result == -EINTR)) {
+        elapsed = tick_count - start;
+        if (elapsed >= timeout_ticks) {
+            timeout_value.tv_sec = 0;
+            timeout_value.tv_usec = 0;
+        } else if (elapsed) {
+            frequency = pit_freq ? pit_freq : 1000;
+            timeout_ticks -= elapsed;
+            timeout_value.tv_sec = timeout_ticks / frequency;
+            timeout_value.tv_usec = timeout_ticks % frequency * 1000000 / frequency;
+        }
+        if (copy_to_user((void *)(uintptr_t)timeout_ptr, &timeout_value,
+                         sizeof(timeout_value)) < 0) return -EFAULT;
+    }
+    return result;
 }
 
 static int sys_pselect6(int nfds, uint64_t readfds_ptr,
@@ -520,7 +538,8 @@ static int poll_common(uint64_t fds_ptr, const char *nfds_ptr,
                 }
 
                 if (!current_task->fds || curfd >= current_task->fds_capacity ||
-                        !current_task->fds[curfd].in_use) {
+                    !current_task->fds[curfd].in_use ||
+                    current_task->fds[curfd].type == FD_TYPE_PATH) {
                     value.revents = POLLNVAL;
                     ready_count++;
                     chunk[j] = value;
