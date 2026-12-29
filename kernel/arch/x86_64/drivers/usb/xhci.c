@@ -509,6 +509,9 @@ struct usb_dev {
     uint16_t abs_y_off;
     uint8_t abs_y_len;
     uint32_t abs_max;
+#if CONFIG_DRIVER_USB_HID_MOUSE
+    usb_hid_mouse_abs_state_t abs_state;
+#endif
 };
 
 static usb_dev_t *usb_devs;
@@ -1670,7 +1673,7 @@ static void xhci_hid_report(usb_dev_t *dev) {
 #if CONFIG_DRIVER_USB_HID_MOUSE
     if (dev->proto != 1) {
         if (dev->has_abs)
-            usb_hid_mouse_abs_report((uint8_t *)dev->ibuf, dev->abs_x_off,
+            usb_hid_mouse_abs_report(&dev->abs_state, (uint8_t *)dev->ibuf, dev->abs_x_off,
                                      dev->abs_x_len, dev->abs_y_off,
                                      dev->abs_y_len, dev->abs_max);
         else

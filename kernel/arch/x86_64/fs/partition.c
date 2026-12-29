@@ -200,7 +200,12 @@ int partition_scan_mbr(uint64_t port_index, partition_table_t *table) {
                     }
                     break;
                 }
-                if (blkdev_read(dev, ebr_lba, 1, buf) != 0) break;
+                if (blkdev_read(dev, ebr_lba, 1, buf) != 0) {
+                    if (visited.lbas != visited.inline_lbas) kfree(visited.lbas);
+                    kfree(buf);
+                    partition_table_free(table);
+                    return -1;
+                }
                 mbr = (mbr_t *)buf;
                 if (mbr->signature != MBR_SIGNATURE) break;
                 logical = &mbr->partitions[0];
@@ -248,8 +253,19 @@ int partition_scan_mbr(uint64_t port_index, partition_table_t *table) {
     return 0;
 }
 
-int partition_scan_gpt(uint64_t port_index, partition_table_t *table) {
-    blkdev_t *dev BLKDEV_REF = NULL;
+static uint32_t partition_crc32(uint32_t crc, const uint8_t *bytes, uint64_t size) {
+    unsigned int bit;
+
+    while (size--) {
+        crc ^= *bytes++;
+        for (bit = 0; bit < 8; bit++)
+            crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320u : 0);
+    }
+    return crc;
+}
+
+static int partition_load_gpt(blkdev_t *dev, uint64_t port_index,
+                              partition_table_t *table, uint64_t header_lba) {
     gpt_header_t *hdr;
     gpt_partition_entry_t *gpe;
     uint64_t entry_lba;
@@ -266,20 +282,41 @@ int partition_scan_gpt(uint64_t port_index, partition_table_t *table) {
     uint8_t entry_buf[1024];
     uint64_t i;
     int count;
-
-    dev = blkdev_get(port_index);
-    if (!dev)
-        return -1;
+    uint8_t *header;
+    uint32_t expected, crc, array_crc;
+    uint64_t remaining, amount, first_usable, last_usable;
 
     block_sectors = dev->block_size / BLKDEV_SECTOR_SIZE;
     if (!block_sectors) return -1;
     logical_blocks = dev->sectors / block_sectors;
-    if (blkdev_read(dev, GPT_HEADER_LBA * block_sectors, 1, entry_buf) != 0)
+    if (header_lba >= logical_blocks) return -1;
+    header = kmalloc(dev->block_size);
+    if (!header) return -1;
+    if (blkdev_read(dev, header_lba * block_sectors, block_sectors, header)) {
+        kfree(header);
         return -1;
-
+    }
+    hdr = (gpt_header_t *)header;
+    if (hdr->signature != GPT_SIGNATURE || hdr->revision < GPT_REVISION_1_0 ||
+        hdr->header_size < sizeof(*hdr) || hdr->header_size > dev->block_size ||
+        hdr->my_lba != header_lba) {
+        kfree(header);
+        return -1;
+    }
+    expected = hdr->header_crc32;
+    hdr->header_crc32 = 0;
+    crc = partition_crc32(~0u, header, hdr->header_size) ^ ~0u;
+    if (crc != expected) {
+        kfree(header);
+        return -1;
+    }
+    memcpy(entry_buf, hdr, sizeof(*hdr));
+    kfree(header);
     hdr = (gpt_header_t *)entry_buf;
-    if (hdr->signature != GPT_SIGNATURE || hdr->revision < GPT_REVISION_1_0)
-        return -1;
+    array_crc = hdr->partition_array_crc32;
+    first_usable = hdr->first_usable_lba;
+    last_usable = hdr->last_usable_lba;
+    if (first_usable > last_usable || last_usable >= logical_blocks) return -1;
 
     if (hdr->partition_entry_lba >= logical_blocks) return -1;
     entry_lba = hdr->partition_entry_lba * block_sectors;
@@ -301,6 +338,15 @@ int partition_scan_gpt(uint64_t port_index, partition_table_t *table) {
     if (entry_lba > dev->sectors ||
         sectors_needed > dev->sectors - entry_lba)
         return -1;
+    crc = ~0u;
+    remaining = entries_size;
+    for (i = 0; i < sectors_needed; i++) {
+        if (blkdev_read(dev, entry_lba + i, 1, entry_buf)) return -1;
+        amount = remaining > 512 ? 512 : remaining;
+        crc = partition_crc32(crc, entry_buf, amount);
+        remaining -= amount;
+    }
+    if ((crc ^ ~0u) != array_crc) return -1;
     table->is_gpt = 1;
     count = 0;
 
@@ -321,7 +367,8 @@ int partition_scan_gpt(uint64_t port_index, partition_table_t *table) {
             continue;
         if (gpe->starting_lba == 0 || gpe->ending_lba == 0)
             continue;
-        if (gpe->ending_lba < gpe->starting_lba || gpe->ending_lba >= logical_blocks)
+        if (gpe->ending_lba < gpe->starting_lba ||
+            gpe->starting_lba < first_usable || gpe->ending_lba > last_usable)
             continue;
         if (i >= INT32_MAX) {
             partition_table_free(table);
@@ -347,6 +394,19 @@ int partition_scan_gpt(uint64_t port_index, partition_table_t *table) {
 
     table->count = count;
     return 0;
+}
+
+int partition_scan_gpt(uint64_t port_index, partition_table_t *table) {
+    blkdev_t *dev BLKDEV_REF = blkdev_get(port_index);
+    uint64_t block_sectors, logical_blocks;
+
+    if (!dev || !table) return -1;
+    block_sectors = dev->block_size / BLKDEV_SECTOR_SIZE;
+    if (!block_sectors) return -1;
+    logical_blocks = dev->sectors / block_sectors;
+    if (logical_blocks <= 1) return -1;
+    if (partition_load_gpt(dev, port_index, table, GPT_HEADER_LBA) == 0) return 0;
+    return partition_load_gpt(dev, port_index, table, logical_blocks - 1);
 }
 
 int partition_scan(uint64_t port_index, partition_table_t *table) {

@@ -83,6 +83,7 @@ volatile uint64_t tick_count = 0;
 volatile uint64_t cpu_user_ticks = 0;
 volatile uint64_t cpu_system_ticks = 0;
 volatile uint64_t cpu_idle_ticks = 0;
+uint64_t hardware_interrupts;
 
 static irq_handler_t *irq_handlers = NULL;
 static int irq_handler_capacity = 0;
@@ -694,6 +695,7 @@ registers_t* interrupt_handler(registers_t* regs, uint64_t fault_addr)
         }
 
         irq = regs->int_no - 32;
+        __atomic_add_fetch(&hardware_interrupts, 1, __ATOMIC_RELAXED);
         if (lapic_base) {
             lapic_eoi();
         } else {

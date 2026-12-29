@@ -129,6 +129,13 @@ static uint64_t pit_get_subtick_us(void) {
     return (elapsed * 1000000UL) / PIT_BASE_FREQ;
 }
 
+static void pit_refresh_task_stats(uint64_t ticks) {
+    extern void task_update_cached_stats(void);
+
+    (void)ticks;
+    task_update_cached_stats();
+}
+
 void KERNEL_INIT pit_init(uint64_t freq) {
     uint64_t divisor;
     uint64_t actual_freq;
@@ -155,6 +162,7 @@ void KERNEL_INIT pit_init(uint64_t freq) {
     callback_last_tick = tick_count;
     uptime_ticks = 0;
     last_tick = tick_count;
+    pit_register_callback(pit_refresh_task_stats, pit_freq * 5, false);
     if (actual_freq > freq) {
         error_ppm = ((actual_freq - freq) * 1000000) / freq;
     } else {
@@ -286,6 +294,7 @@ void pit_advance_ticks(void) {
     uint64_t old;
 
     if (!tsc_available()) {
+        hpet_tick();
         __atomic_add_fetch(&tick_count, 1, __ATOMIC_RELEASE);
         return;
     }
@@ -371,7 +380,7 @@ uint64_t pit_get_uptime_us(void) {
     base_us = (ticks * 1000000ULL) / calibrated_freq;
     if (lapic_base && reload > 0) {
         elapsed = (ccr < reload) ? (reload - ccr) : 0;
-        subtick_us = (elapsed * (1000000ULL / calibrated_freq)) / reload;
+        subtick_us = elapsed * 1000000ULL / ((uint64_t)calibrated_freq * reload);
         result = base_us + subtick_us;
     } else {
         spin_unlock(&uptime_lock);

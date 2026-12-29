@@ -164,7 +164,7 @@ char* strchr(const char* s, int c) {
 		if (*s == (char)c) return (char*)s;
 		s++;
 	}
-	return (c == '\0') ? (char*)s : NULL;
+	return ((char)c == '\0') ? (char*)s : NULL;
 }
 
 char* strrchr(const char* s, int c) {
@@ -176,7 +176,7 @@ char* strrchr(const char* s, int c) {
 		if (*s == (char)c) last = s;
 		s++;
 	}
-	return (c == '\0') ? (char*)s : (char*)last;
+	return ((char)c == '\0') ? (char*)s : (char*)last;
 }
 
 static void kprint(const char* data, size_t length) {
@@ -208,14 +208,14 @@ int vsnprintf(char* buf, size_t size, const char* format, va_list ap) {
 	int length;
 	char spec;
 	char c;
-	char sign;
+	char sign, hex_prefix;
 	const char *s;
 	size_t len;
-	size_t pad;
+	size_t pad, zeros;
 	size_t room;
 	int64_t ival;
 	uint64_t uval;
-	unsigned digit;
+	unsigned digit, base;
 
 	if (!format) return -1;
 	written = 0;
@@ -226,7 +226,7 @@ int vsnprintf(char* buf, size_t size, const char* format, va_list ap) {
 		written++; \
 	} while(0)
 
-	while (*format) {
+	while (*format && written <= INT_MAX) {
 		if (*format != '%') {
 			PUTC(*format);
 			format++;
@@ -244,15 +244,16 @@ int vsnprintf(char* buf, size_t size, const char* format, va_list ap) {
 			else if (*format == '#') { alt = 1; format++; }
 			else break;
 		}
-		(void)alt;
 		
 		width = 0;
 		if (*format == '*') {
 			width = va_arg(ap, int);
+			if (width == INT_MIN) goto overflow;
 			if (width < 0) { left = 1; width = -width; }
 			format++;
 		} else {
 			while (*format >= '0' && *format <= '9') {
+				if (width > (INT_MAX - (*format - '0')) / 10) goto overflow;
 				width = width * 10 + (*format - '0');
 				format++;
 			}
@@ -267,6 +268,7 @@ int vsnprintf(char* buf, size_t size, const char* format, va_list ap) {
 				format++;
 			} else {
 				while (*format >= '0' && *format <= '9') {
+					if (prec > (INT_MAX - (*format - '0')) / 10) goto overflow;
 					prec = prec * 10 + (*format - '0');
 					format++;
 				}
@@ -282,6 +284,8 @@ int vsnprintf(char* buf, size_t size, const char* format, va_list ap) {
 		if (!spec) break;
 		
 		sign = 0;
+		hex_prefix = 0;
+		zeros = 0;
 		digits = numbuf + sizeof(numbuf);
 		switch (spec) {
 		case 'c':
@@ -300,6 +304,7 @@ int vsnprintf(char* buf, size_t size, const char* format, va_list ap) {
 		case 'd':
 		case 'i':
 		case 'u':
+		case 'o':
 		case 'x':
 		case 'X':
 		case 'p':
@@ -316,6 +321,8 @@ int vsnprintf(char* buf, size_t size, const char* format, va_list ap) {
 				else if (length == 1) ival = va_arg(ap, long);
 				else if (length == 3) ival = (int64_t)va_arg(ap, size_t);
 				else ival = va_arg(ap, int);
+				if (length == -1) ival = (short)ival;
+				if (length == -2) ival = (signed char)ival;
 				uval = (uint64_t)ival;
 				if (ival < 0) {
 					sign = '-';
@@ -326,38 +333,44 @@ int vsnprintf(char* buf, size_t size, const char* format, va_list ap) {
 				if (length == 2) uval = va_arg(ap, unsigned long long);
 				else if (length == 1) uval = va_arg(ap, unsigned long);
 				else if (length == 3) uval = va_arg(ap, size_t);
+				else if (length == -1) uval = (unsigned short)va_arg(ap, int);
+				else if (length == -2) uval = (unsigned char)va_arg(ap, int);
 				else uval = va_arg(ap, unsigned int);
 			}
-			if (spec == 'x' || spec == 'X' || spec == 'p') {
+			base = spec == 'o' ? 8 : spec == 'x' || spec == 'X' || spec == 'p' ? 16 : 10;
+			if (uval && (spec == 'p' || (alt && base == 16)))
+				hex_prefix = spec == 'X' ? 'X' : 'x';
+			if (uval || prec != 0) {
 				do {
-					digit = uval & 15;
+					digit = uval % base;
 					*--digits = digit < 10 ? '0' + digit :
 						(spec == 'X' ? 'A' : 'a') + digit - 10;
-					uval >>= 4;
-				} while (uval);
-				if (spec == 'p') {
-					*--digits = 'x';
-					*--digits = '0';
-				}
-			} else {
-				do {
-					*--digits = '0' + uval % 10;
-					uval /= 10;
+					uval /= base;
 				} while (uval);
 			}
 			s = digits;
 			len = numbuf + sizeof(numbuf) - digits;
+			if (prec >= 0) {
+				zero = 0;
+				if ((size_t)prec > len) zeros = (size_t)prec - len;
+			}
+			if (alt && base == 8 && !zeros && (!len || *digits != '0')) zeros = 1;
 			break;
 		default:
 			PUTC(spec);
 			continue;
 		}
 
-		pad = len + (sign != 0);
+		pad = len + (sign != 0) + (hex_prefix ? 2 : 0) + zeros;
 		pad = width > 0 && (size_t)width > pad ? (size_t)width - pad : 0;
 		if (pad && !left && !zero) written = format_pad(buf, capacity, written, pad, ' ');
 		if (sign) PUTC(sign);
-		if (pad && !left && zero) written = format_pad(buf, capacity, written, pad, '0');
+		if (hex_prefix) {
+			PUTC('0');
+			PUTC(hex_prefix);
+		}
+		if (pad && !left && zero) zeros += pad;
+		written = format_pad(buf, capacity, written, zeros, '0');
 		if (written < capacity && len) {
 			room = capacity - written;
 			memcpy(buf + written, s, len < room ? len : room);
@@ -369,7 +382,11 @@ int vsnprintf(char* buf, size_t size, const char* format, va_list ap) {
 	if (buf && size > 0) {
 		buf[(written < size) ? written : size - 1] = '\0';
 	}
-	return (int)written;
+	return written <= INT_MAX ? (int)written : -1;
+overflow:
+	if (capacity) buf[written < capacity ? written : capacity] = '\0';
+	else if (buf && size) buf[0] = '\0';
+	return -1;
 	#undef PUTC
 }
 

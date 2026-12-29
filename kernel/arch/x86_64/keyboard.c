@@ -174,8 +174,9 @@ static int sigint_dispatch_pending;
 
 static bool left_shift_pressed = false;
 static bool right_shift_pressed = false;
-static bool ctrl_pressed = false;
-static bool alt_pressed = false;
+static uint8_t ctrl_pressed;
+static uint8_t alt_pressed;
+static unsigned int pause_prefix;
 static bool caps_lock = false;
 static bool e0_prefix = false;
 
@@ -333,15 +334,22 @@ int keyboard_getchar_nb(void) {
 }
 
 int keyboard_has_data_for(int console_id) {
+    return keyboard_pending_bytes_for(console_id) != 0;
+}
+
+int keyboard_pending_bytes_for(int console_id) {
+    kbd_console_t *console;
     uint64_t flags;
-    int ready;
+    unsigned int count;
 
     if (!kbd_consoles || console_id < 0 ||
         console_id >= kbd_num_consoles) return 0;
     flags = keyboard_lock_input();
-    ready = kbd_consoles[console_id].head != kbd_consoles[console_id].tail;
+    console = &kbd_consoles[console_id];
+    if (console->head >= console->tail) count = console->head - console->tail;
+    else count = console->capacity - console->tail + console->head;
     keyboard_unlock_input(flags);
-    return ready;
+    return count;
 }
 
 int keyboard_scan_for(int console_id, int (*match)(int, void *), void *context) {
@@ -402,6 +410,7 @@ void keyboard_feed_ps2(uint8_t scancode) {
     static const char *f6_seqs[] = {
         "\033[17~", "\033[18~", "\033[19~", "\033[20~", "\033[21~"
     };
+    static const uint8_t pause_tail[] = {0x1d, 0x45, 0xe1, 0x9d, 0xc5};
     struct keyboard_event kev;
     uint8_t code;
     int was_e0;
@@ -413,6 +422,31 @@ void keyboard_feed_ps2(uint8_t scancode) {
     char cc;
     char c;
 
+    if (pause_prefix) {
+        if (scancode == pause_tail[pause_prefix - 1]) {
+            if (++pause_prefix > sizeof(pause_tail)) {
+                pause_prefix = 0;
+                if (kbd_observer) {
+                    kev = (struct keyboard_event){0};
+                    kev.scancode = 0x45;
+                    kev.is_extended = 1;
+                    kev.ctrl_held = ctrl_pressed != 0;
+                    kev.alt_held = alt_pressed != 0;
+                    kev.shift_held = shift_is_down();
+                    kbd_observer(kev);
+                    kev.is_release = 1;
+                    kbd_observer(kev);
+                }
+            }
+            return;
+        }
+        pause_prefix = 0;
+    }
+    if (scancode == 0xe1) {
+        e0_prefix = false;
+        pause_prefix = 1;
+        return;
+    }
     if (scancode == 0xE0) {
         e0_prefix = true;
         return;
@@ -436,15 +470,15 @@ void keyboard_feed_ps2(uint8_t scancode) {
 
     if (was_e0) {
         if (is_release) {
-            if (code == SCANCODE_CTRL) ctrl_pressed = false;
+            if (code == SCANCODE_CTRL) ctrl_pressed &= ~2u;
             else if (code == SCANCODE_ALT) {
-                alt_pressed = false;
-                sysrq_armed = 0;
+                alt_pressed &= ~2u;
+                if (!alt_pressed) sysrq_armed = 0;
             }
             return;
         }
-        if (code == SCANCODE_CTRL) { ctrl_pressed = true; return; }
-        if (code == SCANCODE_ALT) { alt_pressed = true; return; }
+        if (code == SCANCODE_CTRL) { ctrl_pressed |= 2u; return; }
+        if (code == SCANCODE_ALT) { alt_pressed |= 2u; return; }
         if (code == 0x37 && alt_pressed) { sysrq_armed = 1; return; }
         if (code == 0x53 && ctrl_pressed && alt_pressed) {
             sysrq_handle_key('b', 1);
@@ -459,24 +493,29 @@ void keyboard_feed_ps2(uint8_t scancode) {
         if (code == 0x47) { buffer_put_seq("\033[H", 3); goto wake; }
         if (code == 0x4F) { buffer_put_seq("\033[F", 3); goto wake; }
         if (code == 0x53) { buffer_put_seq("\033[3~", 4); goto wake; }
+        if (code == 0x52) { buffer_put_seq("\033[2~", 4); goto wake; }
+        if (code == 0x49) { buffer_put_seq("\033[5~", 4); goto wake; }
+        if (code == 0x51) { buffer_put_seq("\033[6~", 4); goto wake; }
+        if (code == 0x1c) { buffer_put('\n'); goto wake; }
+        if (code == 0x35) { buffer_put('/'); goto wake; }
         return;
     }
 
     if (is_release) {
         if (code == SCANCODE_LSHIFT) left_shift_pressed = false;
         else if (code == SCANCODE_RSHIFT) right_shift_pressed = false;
-        else if (code == SCANCODE_CTRL) ctrl_pressed = false;
+        else if (code == SCANCODE_CTRL) ctrl_pressed &= ~1u;
         else if (code == SCANCODE_ALT) {
-            alt_pressed = false;
-            sysrq_armed = 0;
+            alt_pressed &= ~1u;
+            if (!alt_pressed) sysrq_armed = 0;
         }
         return;
     }
 
     if (code == SCANCODE_LSHIFT) { left_shift_pressed = true; return; }
     if (code == SCANCODE_RSHIFT) { right_shift_pressed = true; return; }
-    if (code == SCANCODE_CTRL) { ctrl_pressed = true; return; }
-    if (code == SCANCODE_ALT) { alt_pressed = true; return; }
+    if (code == SCANCODE_CTRL) { ctrl_pressed |= 1u; return; }
+    if (code == SCANCODE_ALT) { alt_pressed |= 1u; return; }
     if (code == SCANCODE_CAPS) { caps_lock = !caps_lock; return; }
 
     if (ctrl_pressed && alt_pressed &&
@@ -535,10 +574,10 @@ void keyboard_feed_ps2(uint8_t scancode) {
                              __ATOMIC_RELEASE);
             __atomic_store_n(&sigint_dispatch_pending, 1, __ATOMIC_RELEASE);
         }
-        if (cur == 0) {
-            serial_write_direct("^C\n", 3);
+        if (tty_echo_enabled(cur)) {
+            if (cur == 0) serial_write_direct("^C\n", 3);
+            console_write_to_fb_only(cur, "^C\n", 3);
         }
-        console_write_to_fb_only(cur, "^C\n", 3);
         buffer_put(0x03);
         goto wake;
     }

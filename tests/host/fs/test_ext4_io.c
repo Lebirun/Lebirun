@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <string.h>
 
 #include <lebirun/blkdev.h>
@@ -35,6 +36,7 @@ static unsigned reads;
 static unsigned vector_writes;
 static int read_error;
 static int write_error;
+static unsigned flushes_until_error;
 
 blkdev_t *blkdev_get(uint64_t index)
 {
@@ -83,6 +85,7 @@ int blkdev_writev(blkdev_t *dev, uint64_t lba, uint64_t sectors,
 int blkdev_flush(blkdev_t *dev)
 {
     assert(dev == &disk);
+    if (flushes_until_error && --flushes_until_error == 0) return -1;
     return 0;
 }
 
@@ -160,6 +163,7 @@ static void setup(ext4_fs_t *fs)
     disk.sectors = sizeof(disk_bytes) / BLKDEV_SECTOR_SIZE;
     reads = vector_writes = 0;
     read_error = write_error = 0;
+    flushes_until_error = 0;
     memcpy(disk_bytes + EXT4_SUPERBLOCK_OFFSET, &super, sizeof(super));
     memcpy(disk_bytes + DESCRIPTOR_BLOCK * BLOCK_BYTES, &group, 32);
     disk_bytes[BLOCK_BITMAP * BLOCK_BYTES] = (1u << FIRST_FREE_BLOCK) - 1;
@@ -283,6 +287,69 @@ static void test_sparse_file_write_and_truncate_persist(void)
     teardown(&fs);
 }
 
+static void test_failed_file_write_releases_new_blocks(void)
+{
+    ext4_fs_t fs;
+    uint8_t input[2 * BLOCK_BYTES] = {0};
+    uint32_t free_blocks;
+    int ino;
+
+    setup(&fs);
+    ino = ext4_create_file(&fs, EXT4_ROOT_INO, "failed-write", EXT4_S_IFREG | 0644);
+    assert(ino > 0);
+    free_blocks = fs.sb.s_free_blocks_count_lo;
+    write_error = 1;
+    assert(ext4_file_write(&fs, ino, 0, sizeof(input), input) == 0);
+    write_error = 0;
+    assert(fs.sb.s_free_blocks_count_lo == free_blocks);
+    assert(ext4_file_read(&fs, ino, 0, sizeof(input), input) == 0);
+    teardown(&fs);
+}
+
+static void test_committed_indirect_truncate_retries_block_reclaim(void)
+{
+    ext4_fs_t fs;
+    ext4_inode_cache_t *inode;
+    const uint64_t indirect = EXT4_NDIR_BLOCKS * BLOCK_BYTES;
+    const uint64_t shortened = indirect + 1;
+    uint8_t input[2 * BLOCK_BYTES];
+    uint8_t output[2];
+    uint32_t free_blocks;
+    int ino;
+
+    setup(&fs);
+    fs.use_extents = false;
+    ino = ext4_create_file(&fs, EXT4_ROOT_INO, "indirect", EXT4_S_IFREG | 0644);
+    assert(ino > 0);
+    memset(input, 'x', sizeof(input));
+    assert(ext4_file_write(&fs, ino, indirect, sizeof(input), input) == sizeof(input));
+    assert(ext4_sync(&fs) == 0);
+    free_blocks = fs.sb.s_free_blocks_count_lo;
+
+    flushes_until_error = 1;
+    assert(ext4_file_truncate(&fs, ino, shortened) != 0);
+    inode = ext4_get_inode(&fs, ino);
+    assert(inode && ext4_inode_get_size(&inode->inode) == indirect + sizeof(input));
+    ext4_release_inode(inode);
+    assert(!fs.truncate_pending);
+
+    flushes_until_error = 3;
+    assert(ext4_file_truncate(&fs, ino, shortened) == 0);
+    assert(fs.truncate_pending && fs.truncate_reclaim && flushes_until_error == 0);
+    assert(fs.sb.s_free_blocks_count_lo == free_blocks);
+    flushes_until_error = 1;
+    assert(ext4_file_write(&fs, ino, shortened, 1, input) == (uint64_t)-EIO);
+    assert(fs.truncate_pending && fs.truncate_reclaim && flushes_until_error == 0);
+    assert(ext4_file_read(&fs, ino, indirect, sizeof(output), output) == 1 && output[0] == 'x');
+    assert(ext4_sync(&fs) == 0);
+    assert(!fs.truncate_pending && !fs.truncate_reclaim);
+    assert(fs.sb.s_free_blocks_count_lo == free_blocks + 1);
+    assert(ext4_file_truncate(&fs, ino, shortened + 1) == 0);
+    assert(ext4_file_read(&fs, ino, indirect, sizeof(output), output) == 2);
+    assert(output[0] == 'x' && output[1] == 0);
+    teardown(&fs);
+}
+
 static void test_contiguous_file_write_and_read(void)
 {
     ext4_fs_t fs;
@@ -319,7 +386,7 @@ static void test_directory_links_rename_and_last_unlink(void)
     assert(ext4_rename_file(&fs, EXT4_ROOT_INO, "first", EXT4_ROOT_INO, "alias",
                             VFS_RENAME_NOREPLACE) == -17);
     assert(ext4_rename_file(&fs, EXT4_ROOT_INO, "first", EXT4_ROOT_INO, "moved", 0) == 0);
-    assert(ext4_dir_lookup(&fs, EXT4_ROOT_INO, "first", &found) == -1);
+    assert(ext4_dir_lookup(&fs, EXT4_ROOT_INO, "first", &found) == -ENOENT);
     assert(ext4_dir_lookup(&fs, EXT4_ROOT_INO, "moved", &found) == 0 && found == (uint32_t)ino);
     assert(ext4_unlink_file(&fs, EXT4_ROOT_INO, "moved") == 0);
     assert(ext4_dir_get_entry(&fs, EXT4_ROOT_INO, 2, &entry) == 0);
@@ -440,6 +507,8 @@ int main(void)
     RUN(test_block_allocation_and_release_persist);
     RUN(test_sparse_file_write_and_truncate_persist);
     RUN(test_contiguous_file_write_and_read);
+    RUN(test_failed_file_write_releases_new_blocks);
+    RUN(test_committed_indirect_truncate_retries_block_reclaim);
     RUN(test_directory_links_rename_and_last_unlink);
     RUN(test_directory_grows_past_first_block);
     RUN(test_inline_symlink_partial_read);

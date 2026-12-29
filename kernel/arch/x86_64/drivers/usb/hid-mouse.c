@@ -28,7 +28,7 @@ int usb_hid_mouse_recent(void) {
 void usb_hid_mouse_report(uint8_t *r, uint64_t length) {
     uint8_t buttons;
     int8_t dx;
-    int8_t dy;
+    int dy;
     int8_t z;
 
     if (length < 3) return;
@@ -36,9 +36,10 @@ void usb_hid_mouse_report(uint8_t *r, uint64_t length) {
     mouse_usb_recent = usb_hid_mouse_recent;
     buttons = (uint8_t)(r[0] & 0x07);
     dx = (int8_t)r[1];
-    dy = (int8_t)(0 - (int)(int8_t)r[2]);
+    dy = -(int)(int8_t)r[2];
     z = length >= 4 ? (int8_t)r[3] : 0;
-    mouse_inject_packet(buttons, dx, dy, z, length >= 4);
+    mouse_inject_packet(buttons, dx, dy == 128 ? 127 : dy, z, length >= 4);
+    if (dy == 128) mouse_inject_packet(buttons, 0, 1, 0, length >= 4);
     evdev_mouse_packet(buttons, dx, dy, z);
 }
 
@@ -54,28 +55,23 @@ static uint32_t hid_abs_field(uint8_t *r, uint16_t off, uint8_t len) {
     return (uint32_t)v;
 }
 
-static void hid_mouse_inject_delta(int32_t dx, int32_t dy) {
+static void hid_mouse_inject_delta(uint8_t buttons, int32_t dx, int32_t dy) {
     int32_t cx;
     int32_t cy;
 
-    while (dx != 0 || dy != 0) {
+    do {
         cx = dx > 127 ? 127 : (dx < -127 ? -127 : dx);
         cy = dy > 127 ? 127 : (dy < -127 ? -127 : dy);
         dx -= cx;
         dy -= cy;
-        mouse_inject_packet(0, (int8_t)cx, (int8_t)-cy, 0,
+        mouse_inject_packet(buttons, (int8_t)cx, (int8_t)-cy, 0,
                             mouse_get_packet_size() == 4);
-    }
+    } while (dx || dy);
 }
 
-void usb_hid_mouse_abs_report(uint8_t *r, uint16_t x_off, uint8_t x_len,
-                               uint16_t y_off, uint8_t y_len, uint32_t max) {
-    static uint8_t prev_buttons;
-    static int32_t prev_px;
-    static int32_t prev_py;
-    static uint64_t prev_w;
-    static uint64_t prev_h;
-    static int have_prev;
+void usb_hid_mouse_abs_report(usb_hid_mouse_abs_state_t *state, uint8_t *r,
+                              uint16_t x_off, uint8_t x_len,
+                              uint16_t y_off, uint8_t y_len, uint32_t max) {
     struct evdev_device *dev;
     framebuffer_t *fb;
     uint32_t x;
@@ -98,14 +94,14 @@ void usb_hid_mouse_abs_report(uint8_t *r, uint16_t x_off, uint8_t x_len,
     if (x > max) x = max;
     if (y > max) y = max;
     buttons = (uint8_t)(r[0] & 0x07);
-    changed = (uint8_t)(buttons ^ prev_buttons);
+    changed = (uint8_t)(buttons ^ state->buttons);
     if (changed & 0x01)
         evdev_push_event(dev, EV_KEY, BTN_LEFT, (buttons & 0x01) ? 1 : 0);
     if (changed & 0x02)
         evdev_push_event(dev, EV_KEY, BTN_RIGHT, (buttons & 0x02) ? 1 : 0);
     if (changed & 0x04)
         evdev_push_event(dev, EV_KEY, BTN_MIDDLE, (buttons & 0x04) ? 1 : 0);
-    prev_buttons = buttons;
+    state->buttons = buttons;
     evdev_push_event(dev, EV_ABS, ABS_X, (int32_t)x);
     evdev_push_event(dev, EV_ABS, ABS_Y, (int32_t)y);
     evdev_push_sync(dev);
@@ -113,25 +109,24 @@ void usb_hid_mouse_abs_report(uint8_t *r, uint16_t x_off, uint8_t x_len,
     if (!fb || fb->width < 2 || fb->height < 2) return;
     px = (int32_t)((uint64_t)x * (fb->width - 1) / max);
     py = (int32_t)((uint64_t)y * (fb->height - 1) / max);
-    if (!have_prev || fb->width != prev_w || fb->height != prev_h) {
-        hid_mouse_inject_delta(-8191, -8191);
-        prev_px = 0;
-        prev_py = 0;
-        prev_w = fb->width;
-        prev_h = fb->height;
-        have_prev = 1;
+    if (fb->width != state->width || fb->height != state->height) {
+        hid_mouse_inject_delta(buttons, -8191, -8191);
+        state->x = 0;
+        state->y = 0;
+        state->width = fb->width;
+        state->height = fb->height;
     }
-    if ((px == 0 || px == (int32_t)fb->width - 1) && prev_px != px) {
-        hid_mouse_inject_delta(px == 0 ? -8191 : 8191, 0);
-        prev_px = px;
+    if ((px == 0 || px == (int32_t)fb->width - 1) && state->x != px) {
+        hid_mouse_inject_delta(buttons, px == 0 ? -8191 : 8191, 0);
+        state->x = px;
     }
-    if ((py == 0 || py == (int32_t)fb->height - 1) && prev_py != py) {
-        hid_mouse_inject_delta(0, py == 0 ? -8191 : 8191);
-        prev_py = py;
+    if ((py == 0 || py == (int32_t)fb->height - 1) && state->y != py) {
+        hid_mouse_inject_delta(buttons, 0, py == 0 ? -8191 : 8191);
+        state->y = py;
     }
-    dx = px - prev_px;
-    dy = py - prev_py;
-    prev_px = px;
-    prev_py = py;
-    hid_mouse_inject_delta(dx, dy);
+    dx = px - state->x;
+    dy = py - state->y;
+    state->x = px;
+    state->y = py;
+    if (dx || dy || changed) hid_mouse_inject_delta(buttons, dx, dy);
 }

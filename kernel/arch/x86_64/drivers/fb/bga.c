@@ -109,7 +109,7 @@ static uint32_t bga_pci_read(uint8_t bus, uint8_t slot, uint8_t func, uint8_t of
 uint64_t KERNEL_INIT bga_get_lfb_base(void) {
     uint32_t i;
     uint32_t bdf;
-    uint32_t bar;
+    uint32_t bar, upper, offset;
     uint16_t vendor;
 
     for (i = 0; pci_get(i, &bdf) == 0; i++) {
@@ -120,15 +120,25 @@ uint64_t KERNEL_INIT bga_get_lfb_base(void) {
                                         PCI_FUNC(bdf), 0x00);
         if (vendor == PCI_VENDOR_VIRTIO || vendor == PCI_VENDOR_CIRRUS)
             continue;
-        bar = bga_pci_read(PCI_BUS(bdf), PCI_SLOT(bdf), PCI_FUNC(bdf),
-                           vendor == PCI_VENDOR_VMWARE ? 0x14 : 0x10);
+        offset = vendor == PCI_VENDOR_VMWARE ? 0x14 : 0x10;
+        bar = bga_pci_read(PCI_BUS(bdf), PCI_SLOT(bdf), PCI_FUNC(bdf), offset);
         if (bar & 0x1) return 0;
-        return (uint64_t)(bar & 0xFFFFFFF0u);
+        upper = (bar & 6) == 4 ?
+            bga_pci_read(PCI_BUS(bdf), PCI_SLOT(bdf), PCI_FUNC(bdf), offset + 4) : 0;
+        return (uint64_t)upper << 32 | (bar & 0xFFFFFFF0u);
     }
     return 0;
 }
 
 int bga_set_mode(uint16_t width, uint16_t height, uint16_t bpp, uint64_t *out_pitch) {
+    static const uint16_t registers[] = {
+        VBE_DISPI_INDEX_XRES, VBE_DISPI_INDEX_YRES, VBE_DISPI_INDEX_BPP,
+        VBE_DISPI_INDEX_VIRT_WIDTH, VBE_DISPI_INDEX_VIRT_HEIGHT,
+        VBE_DISPI_INDEX_X_OFFSET, VBE_DISPI_INDEX_Y_OFFSET,
+    };
+    uint16_t saved[sizeof(registers) / sizeof(registers[0])];
+    uint16_t old_enable;
+    unsigned int i;
     uint16_t got_w;
     uint16_t got_h;
     uint16_t got_bpp;
@@ -137,8 +147,11 @@ int bga_set_mode(uint16_t width, uint16_t height, uint16_t bpp, uint64_t *out_pi
     volatile uint64_t delay;
     if (!bga_is_available()) return -1;
     if (width == 0 || height == 0) return -2;
-    if (bpp != 32 && bpp != 24 && bpp != 16) return -2;
+    if (bpp != 32 && bpp != 24 && bpp != 16 && bpp != 15 && bpp != 8) return -2;
 
+    old_enable = bga_read(VBE_DISPI_INDEX_ENABLE);
+    for (i = 0; i < sizeof(registers) / sizeof(registers[0]); i++)
+        saved[i] = bga_read(registers[i]);
     bga_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
     for (delay = 0; delay < 100000; delay++) {
         asm volatile("pause");
@@ -160,15 +173,16 @@ int bga_set_mode(uint16_t width, uint16_t height, uint16_t bpp, uint64_t *out_pi
     got_bpp = bga_read(VBE_DISPI_INDEX_BPP);
     virt_w = bga_read(VBE_DISPI_INDEX_VIRT_WIDTH);
 
-    if (got_w != width || got_h != height || got_bpp != bpp) {
-        return -3;
-    }
-    if (virt_w == 0 || virt_w < width) {
+    if (got_w != width || got_h != height || got_bpp != bpp || virt_w < width) {
+        bga_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
+        for (i = 0; i < sizeof(registers) / sizeof(registers[0]); i++)
+            bga_write(registers[i], saved[i]);
+        bga_write(VBE_DISPI_INDEX_ENABLE, old_enable | VBE_DISPI_NOCLEARMEM);
         return -3;
     }
 
     if (out_pitch) {
-        bytespp = (uint64_t)(bpp / 8u);
+        bytespp = (bpp + 7u) / 8u;
         *out_pitch = (uint64_t)virt_w * bytespp;
     }
 

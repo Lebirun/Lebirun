@@ -66,17 +66,19 @@ typedef struct exec_cleanup_entry {
 
 static exec_cleanup_entry_t *exec_cleanup_head;
 static exec_cleanup_entry_t *exec_cleanup_tail;
-static volatile int exec_cleanup_lock = 0;
+static spinlock_t exec_cleanup_lock;
 
-static inline void exec_cleanup_lock_acquire(void) {
-    while (__sync_lock_test_and_set(&exec_cleanup_lock, 1)) {
-        smp_tlb_flush_poll();
-        __asm__ volatile ("pause" ::: "memory");
-    }
+static inline uint64_t exec_cleanup_lock_acquire(void) {
+    uint64_t flags;
+
+    __asm__ volatile ("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
+    spin_lock(&exec_cleanup_lock);
+    return flags;
 }
 
-static inline void exec_cleanup_lock_release(void) {
-    __sync_lock_release(&exec_cleanup_lock);
+static inline void exec_cleanup_lock_release(uint64_t flags) {
+    spin_unlock(&exec_cleanup_lock);
+    if (flags & (1ULL << 9)) __asm__ volatile ("sti" ::: "memory");
 }
 
 int task_is_current_on_any_cpu(task_t *task) {
@@ -208,6 +210,7 @@ int task_free_exec_old_pml4_if_unowned(task_t *owner, uint64_t pd) {
 
 static void exec_cleanup_enqueue(uint64_t pd, uint64_t count) {
     exec_cleanup_entry_t *entry;
+    uint64_t flags;
 
     entry = (exec_cleanup_entry_t *)kmalloc(sizeof(exec_cleanup_entry_t));
     if (!entry) {
@@ -218,38 +221,39 @@ static void exec_cleanup_enqueue(uint64_t pd, uint64_t count) {
     entry->old_pages_count = count;
     entry->next = NULL;
 
-    exec_cleanup_lock_acquire();
+    flags = exec_cleanup_lock_acquire();
     if (exec_cleanup_tail) exec_cleanup_tail->next = entry;
     else exec_cleanup_head = entry;
     exec_cleanup_tail = entry;
-    exec_cleanup_lock_release();
+    exec_cleanup_lock_release(flags);
 }
 
 void exec_cleanup_drain(void) {
     uint64_t pd;
+    uint64_t flags;
     int freed;
     exec_cleanup_entry_t *entry;
 
     while (1) {
-        exec_cleanup_lock_acquire();
+        flags = exec_cleanup_lock_acquire();
         entry = exec_cleanup_head;
         if (!entry) {
-            exec_cleanup_lock_release();
+            exec_cleanup_lock_release(flags);
             return;
         }
         exec_cleanup_head = entry->next;
         if (!exec_cleanup_head) exec_cleanup_tail = NULL;
-        exec_cleanup_lock_release();
+        exec_cleanup_lock_release(flags);
 
         pd = entry->old_pd;
         freed = task_free_pml4_if_unowned(NULL, pd);
         if (!freed) {
             entry->next = NULL;
-            exec_cleanup_lock_acquire();
+            flags = exec_cleanup_lock_acquire();
             if (exec_cleanup_tail) exec_cleanup_tail->next = entry;
             else exec_cleanup_head = entry;
             exec_cleanup_tail = entry;
-            exec_cleanup_lock_release();
+            exec_cleanup_lock_release(flags);
             return;
         }
         kfree(entry);
@@ -272,17 +276,18 @@ void exec_cleanup_stats(uint64_t *entries, uint64_t *pages) {
     exec_cleanup_entry_t *entry;
     uint64_t e;
     uint64_t p;
+    uint64_t flags;
 
     e = 0;
     p = 0;
-    exec_cleanup_lock_acquire();
+    flags = exec_cleanup_lock_acquire();
     entry = exec_cleanup_head;
     while (entry) {
         e++;
         p += entry->old_pages_count;
         entry = entry->next;
     }
-    exec_cleanup_lock_release();
+    exec_cleanup_lock_release(flags);
     if (entries) *entries = e;
     if (pages) *pages = p;
 }

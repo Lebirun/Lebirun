@@ -187,7 +187,7 @@ static void vga_set_crtc_timing(uint16_t width, uint16_t height) {
     vga_crtc_write(0x05, (uint8_t)(((hblankend & 0x20) << 2) | (hsyncend & 0x1F)));
     vga_crtc_write(0x06, (uint8_t)(vtotal & 0xFF));
 
-    overflow = 0x00;
+    overflow = 0x10;
     if (vtotal & 0x100) overflow |= 0x01;
     if (vdispend & 0x100) overflow |= 0x02;
     if (vsyncstart & 0x100) overflow |= 0x04;
@@ -199,7 +199,7 @@ static void vga_set_crtc_timing(uint16_t width, uint16_t height) {
 
     vga_crtc_write(0x08, 0x00);
 
-    max_scanline = 0x00;
+    max_scanline = 0x40;
     if (vblankstart & 0x200) max_scanline |= 0x20;
     vga_crtc_write(0x09, max_scanline);
 
@@ -208,6 +208,7 @@ static void vga_set_crtc_timing(uint16_t width, uint16_t height) {
     vga_crtc_write(0x12, (uint8_t)(vdispend & 0xFF));
     vga_crtc_write(0x15, (uint8_t)(vblankstart & 0xFF));
     vga_crtc_write(0x16, (uint8_t)(vblankend & 0xFF));
+    vga_crtc_write(0x18, 0xFF);
 
     cr1a_val = vga_crtc_read(0x1A);
     cr1a_val &= 0xC0;
@@ -229,23 +230,22 @@ int vga_set_mode(uint16_t width, uint16_t height, uint16_t bpp, uint64_t *out_pi
     uint8_t cr1b_val;
     uint8_t crtc11;
     volatile uint64_t delay;
-    uint64_t vtotal_check;
     int i;
 
     if (!vga_is_cirrus()) return -1;
     if (width == 0 || height == 0) return -2;
-    if (bpp != 32 && bpp != 24 && bpp != 16) return -2;
+    if (bpp != 32 && bpp != 24 && bpp != 16 && bpp != 15 && bpp != 8) return -2;
+    if (bpp < 16 && ((width & 7u) || width / 8u > UINT8_MAX + 1u || height + 8u > 1023u))
+        return -3;
 
-    pitch = (uint64_t)width * (uint64_t)(bpp / 8);
+    pitch = (uint64_t)width * ((bpp + 7u) / 8u);
     pitch = (pitch + 63) & ~63u;
     needed = pitch * (uint64_t)height;
     if (cirrus_vram && needed > cirrus_vram) return -4;
 
     offset_val = pitch / 8;
     if (offset_val > 0x1FF) return -3;
-
-    vtotal_check = (uint64_t)height + 8;
-    if (vtotal_check > 2047) return -3;
+    if (height + 8u > 2047u) return -3;
 
     vga_seq_write(0x06, 0x12);
 
@@ -259,9 +259,11 @@ int vga_set_mode(uint16_t width, uint16_t height, uint16_t bpp, uint64_t *out_pi
     sr07_val = vga_seq_read(0x07);
     sr07_val &= 0xE0;
 
-    if (bpp >= 24) {
+    if (bpp == 32) {
         sr07_val |= 0x09;
-    } else if (bpp == 16) {
+    } else if (bpp == 24) {
+        sr07_val |= 0x05;
+    } else if (bpp == 16 || bpp == 15) {
         sr07_val |= 0x07;
     } else {
         sr07_val |= 0x01;
@@ -281,12 +283,12 @@ int vga_set_mode(uint16_t width, uint16_t height, uint16_t bpp, uint64_t *out_pi
     inb(0x3C6);
     inb(0x3C6);
 
-    if (bpp == 32) {
-        outb(0x3C6, 0xC5);
-    } else if (bpp == 24) {
+    if (bpp == 32 || bpp == 24) {
         outb(0x3C6, 0xC5);
     } else if (bpp == 16) {
         outb(0x3C6, 0xC1);
+    } else if (bpp == 15) {
+        outb(0x3C6, 0xC0);
     } else {
         outb(0x3C6, 0x00);
     }
@@ -312,6 +314,7 @@ int vga_set_mode(uint16_t width, uint16_t height, uint16_t bpp, uint64_t *out_pi
 
     vga_gc_write(0x05, 0x40);
     vga_gc_write(0x06, 0x05);
+    if (bpp == 8) vga_seq_write(0x12, vga_seq_read(0x12) & ~0x02u);
 
     inb(0x3DA);
     for (i = 0; i < 16; i++) {

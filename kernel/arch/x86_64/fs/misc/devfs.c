@@ -15,6 +15,10 @@
 #include <lebirun/partition.h>
 #include <lebirun/mouse.h>
 #include <lebirun/framebuffer.h>
+#if CONFIG_DRIVER_VIRTIO_VGA || CONFIG_DRIVER_VIRTIO_GPU_PCI
+#include <lebirun/drivers/fb/virtio_gpu.h>
+#endif
+#include <errno.h>
 #include <lebirun/task.h>
 #include <lebirun/evdev.h>
 #include <lebirun/rng.h>
@@ -214,6 +218,16 @@ static uint64_t dev_mice_write(vfs_node_t *node, uint64_t offset, uint64_t size,
 
 #define FB_TYPE_PACKED_PIXELS 0
 #define FB_VISUAL_TRUECOLOR   2
+#define FB_VISUAL_STATIC_PSEUDOCOLOR 5
+
+struct fb_cmap {
+    uint32_t start;
+    uint32_t len;
+    uint16_t *red;
+    uint16_t *green;
+    uint16_t *blue;
+    uint16_t *transp;
+};
 
 struct fb_bitfield {
     uint32_t offset;
@@ -306,6 +320,13 @@ static uint64_t dev_fb0_write(vfs_node_t *node, uint64_t offset, uint64_t size, 
     if (size > avail)
         size = avail;
     memcpy((uint8_t *)fb->addr + offset, buffer, size);
+#if CONFIG_DRIVER_VIRTIO_VGA || CONFIG_DRIVER_VIRTIO_GPU_PCI
+    if (size && virtio_gpu_is_available()) {
+        virtio_gpu_mark_dirty(0, offset / fb->pitch, fb->width,
+                              (offset + size - 1) / fb->pitch - offset / fb->pitch + 1);
+        fb_flush();
+    }
+#endif
     return size;
 }
 
@@ -313,15 +334,47 @@ int devfs_is_fb(vfs_node_t *node) {
     return node && node->read == dev_fb0_read;
 }
 
+static int dev_fb0_get_cmap(void *arg, uint8_t palette_bits) {
+    struct fb_cmap cmap;
+    uint16_t values[256], *channels[3];
+    uint32_t index, rgb;
+    unsigned int channel, shift;
+    size_t bytes;
+
+    if (!palette_bits) return -ENOTTY;
+    if (copy_from_user(&cmap, arg, sizeof(cmap)) < 0) return -EFAULT;
+    if (cmap.start > 256 || cmap.len > 256 - cmap.start) return -EINVAL;
+    if (!cmap.len) return 0;
+    bytes = cmap.len * sizeof(values[0]);
+    channels[0] = cmap.red;
+    channels[1] = cmap.green;
+    channels[2] = cmap.blue;
+    for (channel = 0; channel < 3; channel++) {
+        shift = 18 - 8 * channel;
+        for (index = 0; index < cmap.len; index++) {
+            rgb = fb_palette_color(palette_bits, (uint8_t)(cmap.start + index));
+            values[index] = ((rgb >> shift) & 63u) * 65535u / 63u;
+        }
+        if (copy_to_user(channels[channel], values, bytes) < 0) return -EFAULT;
+    }
+    if (cmap.transp) {
+        memset(values, 0, bytes);
+        if (copy_to_user(cmap.transp, values, bytes) < 0) return -EFAULT;
+    }
+    return 0;
+}
+
 static int dev_fb0_ioctl(vfs_node_t *node, unsigned long request, void *arg) {
     framebuffer_t *fb;
     struct fb_var_screeninfo var;
     struct fb_fix_screeninfo fix;
+    uint32_t bits_per_pixel;
 
     (void)node;
     fb = fb_get();
     if (!fb)
         return -22;
+    bits_per_pixel = fb->bpp == 15 ? 16 : fb->bpp;
 
     switch (request) {
     case FBIOGET_VSCREENINFO:
@@ -330,15 +383,25 @@ static int dev_fb0_ioctl(vfs_node_t *node, unsigned long request, void *arg) {
         var.yres = (uint32_t)fb->height;
         var.xres_virtual = (uint32_t)fb->width;
         var.yres_virtual = (uint32_t)fb->height;
-        var.bits_per_pixel = (uint32_t)fb->bpp;
-        var.red.offset = 16;
-        var.red.length = 8;
-        var.green.offset = 8;
-        var.green.length = 8;
-        var.blue.offset = 0;
-        var.blue.length = 8;
-        var.transp.offset = 24;
-        var.transp.length = 8;
+        var.bits_per_pixel = bits_per_pixel;
+        var.grayscale = fb->palette_bits == 1;
+        if (bits_per_pixel == 16) {
+            var.green.length = fb->bpp == 15 ? 5 : 6;
+            var.red.offset = 5 + var.green.length;
+            var.red.length = 5;
+            var.green.offset = 5;
+            var.blue.length = 5;
+        } else if (bits_per_pixel >= 24) {
+            var.red.offset = 16;
+            var.red.length = 8;
+            var.green.offset = 8;
+            var.green.length = 8;
+            var.blue.length = 8;
+            if (fb->bpp == 32) {
+                var.transp.offset = 24;
+                var.transp.length = 8;
+            }
+        }
         return copy_to_user(arg, &var, sizeof(var)) < 0 ? -14 : 0;
     case FBIOGET_FSCREENINFO:
         memset(&fix, 0, sizeof(fix));
@@ -346,7 +409,7 @@ static int dev_fb0_ioctl(vfs_node_t *node, unsigned long request, void *arg) {
         fix.smem_start = fb->phys_addr;
         fix.smem_len = (uint32_t)(fb->pitch * fb->height);
         fix.type = FB_TYPE_PACKED_PIXELS;
-        fix.visual = FB_VISUAL_TRUECOLOR;
+        fix.visual = fb->palette_bits ? FB_VISUAL_STATIC_PSEUDOCOLOR : FB_VISUAL_TRUECOLOR;
         fix.line_length = (uint32_t)fb->pitch;
         return copy_to_user(arg, &fix, sizeof(fix)) < 0 ? -14 : 0;
     case FBIOPUT_VSCREENINFO:
@@ -356,10 +419,11 @@ static int dev_fb0_ioctl(vfs_node_t *node, unsigned long request, void *arg) {
             var.xres_virtual != (uint32_t)fb->width ||
             var.yres_virtual != (uint32_t)fb->height ||
             var.xoffset != 0 || var.yoffset != 0 ||
-            var.bits_per_pixel != (uint32_t)fb->bpp)
+            var.bits_per_pixel != bits_per_pixel)
             return -22;
         return 0;
     case FBIOGETCMAP:
+        return dev_fb0_get_cmap(arg, fb->palette_bits);
     case FBIOPUTCMAP:
         return -25;
     default:
@@ -385,30 +449,28 @@ static uint64_t dev_blockdev_read(vfs_node_t *node, uint64_t offset, uint64_t si
     if (!dev)
         return 0;
 
+    if (!size) return 0;
+    if (size > UINT64_MAX - 1022) return -EINVAL;
     lba = offset / 512;
     skip = offset % 512;
-    if (size > 1024 * 1024 || skip > 511) return 0;
-    if (skip > UINT64_MAX - size) return 0;
-    if (skip + size > UINT64_MAX - 511) return 0;
-    sector_count = (skip + size + 511) / 512;
-    if (sector_count == 0 || sector_count > 2048) return 0;
-
     if (bdev->is_partition) {
-        if (sector_count > bdev->sector_count) return 0;
-        if (lba > bdev->sector_count - sector_count)
-            return 0;
+        if (lba >= bdev->sector_count) return 0;
+        if ((skip + size + 511) / 512 > bdev->sector_count - lba)
+            size = (bdev->sector_count - lba) * 512 - skip;
         abs_lba = bdev->start_lba + lba;
     } else {
         abs_lba = lba;
     }
+    sector_count = (skip + size + 511) / 512;
 
+    if (sector_count > SIZE_MAX / 512) return -ENOMEM;
     tmp = (uint8_t *)kmalloc(sector_count * 512);
     if (!tmp)
-        return 0;
+        return -ENOMEM;
 
     if (blkdev_read(dev, abs_lba, sector_count, tmp) != 0) {
         kfree(tmp);
-        return 0;
+        return -EIO;
     }
 
     copy_len = size;
@@ -450,7 +512,7 @@ static uint64_t dev_blockdev_write(vfs_node_t *node, uint64_t offset, uint64_t s
         abs_lba = lba;
     }
 
-    return blkdev_write_bytes(dev, abs_lba, skip, size, buffer) == 0 ? size : 0;
+    return blkdev_write_bytes(dev, abs_lba, skip, size, buffer) == 0 ? size : (uint64_t)-EIO;
 }
 
 static uint64_t dev_cdrom_read(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buffer) {
@@ -479,11 +541,11 @@ static uint64_t dev_cdrom_read(vfs_node_t *node, uint64_t offset, uint64_t size,
 
     tmp = (uint8_t *)kmalloc(sector_count * dev->block_size);
     if (!tmp)
-        return 0;
+        return -ENOMEM;
 
     if (dev->ops->read(dev, lba, sector_count, tmp) != 0) {
         kfree(tmp);
-        return 0;
+        return -EIO;
     }
 
     copy_len = size;

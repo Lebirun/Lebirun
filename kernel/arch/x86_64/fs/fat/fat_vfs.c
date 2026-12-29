@@ -5,9 +5,11 @@
 #include <lebirun/ramfs.h>
 #include <lebirun/blkdev.h>
 
-typedef struct {
+typedef struct fat_node {
     vfs_node_t vfs;
     fat_fs_t *fs;
+    struct fat_node *next;
+    uint64_t orphan;
     uint32_t first_cluster;
     uint32_t dir_cluster;
     int is_root;
@@ -82,6 +84,10 @@ static vfs_node_t *fat_make_node(fat_fs_t *fs, const char *name,
     n->vfs.finddir = fat_vfs_finddir;
     n->vfs.ops = &fat_node_ops;
     n->vfs.private_data = n;
+    if (f) {
+        n->next = fs->nodes;
+        fs->nodes = n;
+    }
     return &n->vfs;
 }
 
@@ -90,8 +96,11 @@ static int fat_flush_entry_locked(vfs_node_t *node) {
     fat_entry_t entry;
     uint16_t fdate;
     uint16_t ftime;
+    fat_node_t *other;
 
-    if (!priv || !priv->has_entry) return 0;
+    if (!priv) return 0;
+    if (priv->orphan) goto update_aliases;
+    if (!priv->has_entry) return 0;
     if (fat_read_entry(priv->fs, priv->entry_lba, priv->entry_off, &entry) != 0)
         return -1;
     if (!entry.raw[0] || entry.raw[0] == 0xE5 ||
@@ -108,14 +117,29 @@ static int fat_flush_entry_locked(vfs_node_t *node) {
     fat_wr16(entry.raw + 18, fdate);
     fat_wr16(entry.raw + 22, ftime);
     fat_wr16(entry.raw + 24, fdate);
-    return fat_dir_emit(priv->fs, priv->entry_lba, priv->entry_off, &entry);
+    if (fat_dir_emit(priv->fs, priv->entry_lba, priv->entry_off, &entry) != 0)
+        return -5;
+update_aliases:
+    for (other = priv->fs->nodes; other; other = other->next) {
+        if (other == priv) continue;
+        if (priv->orphan) {
+            if (other->orphan != priv->orphan) continue;
+        } else if (!other->has_entry || other->entry_lba != priv->entry_lba ||
+                   other->entry_off != priv->entry_off) {
+            continue;
+        }
+        other->first_cluster = priv->first_cluster;
+        other->vfs.length = node->length;
+        other->vfs.mtime = node->mtime;
+    }
+    return 0;
 }
 
 static int fat_flush_entry(vfs_node_t *node) {
     fat_node_t *priv = (fat_node_t *)node->private_data;
     int result;
 
-    if (!priv || !priv->has_entry) return 0;
+    if (!priv || (!priv->has_entry && !priv->orphan)) return 0;
     mutex_lock(&priv->fs->lock);
     result = fat_flush_entry_locked(node);
     mutex_unlock(&priv->fs->lock);
@@ -165,10 +189,13 @@ static uint64_t fat_vfs_read(vfs_node_t *node, uint64_t offset, uint64_t size,
 
     if (!priv) return 0;
     fs = priv->fs;
-    if (offset >= node->length) return 0;
-    if (offset + size > node->length) size = node->length - offset;
     bpc = (uint64_t)fs->bps * fs->spc;
     mutex_lock(&fs->lock);
+    if (offset >= node->length) {
+        mutex_unlock(&fs->lock);
+        return 0;
+    }
+    if (size > node->length - offset) size = node->length - offset;
     {
         uint32_t cc = 0;
         uint64_t cc_idx = 0;
@@ -236,8 +263,9 @@ static uint64_t fat_vfs_write(vfs_node_t *node, uint64_t offset, uint64_t size,
     fat_fs_t *fs;
     uint64_t done = 0;
     uint64_t bpc;
+    int error;
 
-    if (!priv || offset >= 0xFFFFFFFFULL) return 0;
+    if (!priv || !size || offset >= 0xFFFFFFFFULL) return 0;
     if (size > 0xFFFFFFFFULL - offset) size = 0xFFFFFFFFULL - offset;
     if (offset > node->length && fat_vfs_truncate(node, offset) != 0) return 0;
     fs = priv->fs;
@@ -308,20 +336,31 @@ static uint64_t fat_vfs_write(vfs_node_t *node, uint64_t offset, uint64_t size,
     }
     if (offset + done > node->length) node->length = offset + done;
     node->mtime = ramfs_get_time();
+    error = fat_flush_entry_locked(node);
     mutex_unlock(&fs->lock);
-    fat_flush_entry(node);
-    return done;
+    return error ? (uint64_t)-5 : done;
 }
 
 static void fat_vfs_close(vfs_node_t *node) {
-    fat_node_t *entry;
+    fat_node_t *entry, **link, *other;
+    fat_fs_t *fs;
     vfs_node_t *parent;
 
-    if (!node || node->ref_count != 0) return;
+    if (!node || __atomic_load_n(&node->ref_count, __ATOMIC_ACQUIRE)) return;
     entry = node->private_data;
-    parent = entry->has_entry && VFS_GET_TYPE(node->flags) == VFS_DIRECTORY ?
-             node->parent : NULL;
-    fat_flush_entry(node);
+    fs = entry->fs;
+    parent = (entry->has_entry || entry->orphan) &&
+             VFS_GET_TYPE(node->flags) == VFS_DIRECTORY ? node->parent : NULL;
+    if (entry->has_entry || entry->orphan) {
+        mutex_lock(&fs->lock);
+        for (link = &fs->nodes; *link && *link != entry; link = &(*link)->next);
+        if (*link) *link = entry->next;
+        if (entry->orphan) {
+            for (other = fs->nodes; other && other->orphan != entry->orphan; other = other->next);
+            if (!other) fat_free_chain(fs, entry->first_cluster);
+        }
+        mutex_unlock(&fs->lock);
+    }
     vfs_node_release_name(node);
     kfree(node);
     vfs_close(parent);
@@ -424,20 +463,20 @@ static int fat_vfs_mk(vfs_node_t *parent, const char *name, int dir,
         mutex_unlock(&fs->lock);
         return -28;
     }
+    r = 0;
     fat_tmpl(e.raw, dir ? FAT_ATTR_DIR : FAT_ATTR_ARCHIVE, cluster);
-    r = fat_dir_create(fs, priv->dir_cluster, priv->is_root, name, e.raw,
-                       NULL, NULL);
-    if (!r && dir) {
+    if (dir) {
         lba = fat_cluster_lba(fs, cluster);
         memset(e.raw, ' ', FAT_SFN_LEN);
         e.raw[0] = '.';
-        if (fat_dir_emit(fs, lba, 0, &e) != 0) r = -1;
+        if (fat_dir_emit(fs, lba, 0, &e) != 0) r = -5;
         e.raw[1] = '.';
         fat_set_cluster(e.raw, fat_up(priv));
-        if (!r && fat_dir_emit(fs, lba, FAT_ENTRY_SIZE, &e) != 0) r = -1;
-    } else if (r && dir) {
-        fat_free_chain(fs, cluster);
+        if (!r && fat_dir_emit(fs, lba, FAT_ENTRY_SIZE, &e) != 0) r = -5;
+        fat_tmpl(e.raw, FAT_ATTR_DIR, cluster);
     }
+    if (!r) r = fat_dir_create(fs, priv->dir_cluster, priv->is_root, name, e.raw, NULL);
+    if (r && dir) fat_free_chain(fs, cluster);
     if (!r) parent->mtime = ramfs_get_time();
     mutex_unlock(&fs->lock);
     return r;
@@ -464,6 +503,23 @@ static int fat_dir_empty(fat_fs_t *fs, const fat_found_t *f) {
     return r < 0 ? -1 : r;
 }
 
+static void fat_drop_entry(fat_fs_t *fs, const fat_found_t *found) {
+    fat_node_t *n;
+    uint64_t orphan = 0;
+    uint32_t cluster = fat_file_cluster(&found->e);
+
+    for (n = fs->nodes; n; n = n->next) {
+        if (!n->has_entry || n->entry_lba != found->lba || n->entry_off != found->off)
+            continue;
+        if (!orphan) orphan = ++fs->next_orphan;
+        n->orphan = orphan;
+        n->has_entry = 0;
+        n->first_cluster = cluster;
+        if (!fat_is_dir(&found->e)) n->vfs.length = fat_file_size(&found->e);
+    }
+    if (!orphan) fat_free_chain(fs, cluster);
+}
+
 static int fat_vfs_unlink(vfs_node_t *parent, const char *name) {
     fat_node_t *priv = (fat_node_t *)parent->private_data;
     fat_fs_t *fs;
@@ -477,7 +533,7 @@ static int fat_vfs_unlink(vfs_node_t *parent, const char *name) {
     if (!fat_dir_lookup(fs, priv->dir_cluster, priv->is_root, name, &f)) {
         r = fat_dir_empty(fs, &f);
         if (r > 0 && !(r = fat_dir_remove(fs, priv->dir_cluster, priv->is_root, &f))) {
-            fat_free_chain(fs, fat_file_cluster(&f.e));
+            fat_drop_entry(fs, &f);
             parent->mtime = ramfs_get_time();
         } else if (!r) {
             r = -39;
@@ -625,14 +681,15 @@ static int fat_vfs_rename(vfs_node_t *old_parent, const char *old_name,
     fat_node_t *d;
     fat_fs_t *fs;
     fat_found_t e;
-    fat_found_t t;
-    fat_entry_t up;
+    fat_found_t t, added;
+    fat_node_t *n;
+    fat_entry_t up, old_up;
     fat_entry_t replacement;
-    uint64_t lba;
-    uint32_t off;
+    uint64_t lba = 0;
+    uint32_t off = 0;
     int same_dir;
     int dir;
-    int replace;
+    int replace, reparent;
     int r = -1;
 
     if (!o || !old_name || !new_parent || !new_name ||
@@ -654,6 +711,17 @@ static int fat_vfs_rename(vfs_node_t *old_parent, const char *old_name,
         goto out;
     dir = fat_is_dir(&e.e);
     replace = !r && (!same_dir || t.idx != e.idx);
+    reparent = dir && !same_dir;
+    if (reparent) {
+        if (fat_dir_slot(fs, fat_file_cluster(&e.e), 0, 1, &lba, &off, NULL) ||
+            fat_read_entry(fs, lba, off, &old_up) ||
+            old_up.raw[0] != '.' || old_up.raw[1] != '.') {
+            r = -5;
+            goto out;
+        }
+        up = old_up;
+        fat_set_cluster(up.raw, fat_up(d));
+    }
     if (replace) {
         if (fat_is_dir(&t.e) != dir) {
             r = dir ? -20 : -21;
@@ -669,23 +737,28 @@ static int fat_vfs_rename(vfs_node_t *old_parent, const char *old_name,
         replacement.raw[11] = e.e.raw[11];
         r = fat_dir_emit(fs, t.lba, t.off, &replacement);
         if (r) goto out;
+        added = t;
+    } else {
+        r = fat_dir_create(fs, d->dir_cluster, d->is_root, new_name, e.e.raw, &added);
+        if (r) goto out;
+    }
+    if (reparent && fat_dir_emit(fs, lba, off, &up) != 0) {
+        r = -5;
+    } else {
         r = fat_dir_remove(fs, o->dir_cluster, o->is_root, &e);
-        if (r) {
-            fat_dir_emit(fs, t.lba, t.off, &t.e);
-            goto out;
-        }
-        fat_free_chain(fs, fat_file_cluster(&t.e));
-    } else if ((r = fat_dir_create(fs, d->dir_cluster, d->is_root, new_name,
-                                   e.e.raw, NULL, NULL)) != 0 ||
-               (r = fat_dir_remove(fs, o->dir_cluster, o->is_root, &e)) != 0) {
+        if (r && reparent) fat_dir_emit(fs, lba, off, &old_up);
+    }
+    if (r) {
+        if (replace) fat_dir_emit(fs, t.lba, t.off, &t.e);
+        else fat_dir_remove(fs, d->dir_cluster, d->is_root, &added);
         goto out;
     }
-    if (dir && !same_dir &&
-        !fat_dir_slot(fs, fat_file_cluster(&e.e), 0, 1, &lba, &off, NULL) &&
-        !fat_read_entry(fs, lba, off, &up) && up.raw[0] == '.' &&
-        up.raw[1] == '.') {
-        fat_set_cluster(up.raw, fat_up(d));
-        r = fat_dir_emit(fs, lba, off, &up);
+    if (replace) fat_drop_entry(fs, &t);
+    for (n = fs->nodes; n; n = n->next) {
+        if (!n->has_entry || n->entry_lba != e.lba || n->entry_off != e.off) continue;
+        n->entry_lba = added.lba;
+        n->entry_off = added.off;
+        n->vfs.inode = added.lba * 128 + added.off / FAT_ENTRY_SIZE;
     }
 out:
     mutex_unlock(&fs->lock);
@@ -749,9 +822,18 @@ static int fat_do_unmount(vfs_node_t *mountpoint) {
     if (!priv) return -1;
     if (__atomic_load_n(&mountpoint->ref_count, __ATOMIC_ACQUIRE) != 1) return -16;
     fs = priv->fs;
+    mutex_lock(&fs->lock);
+    if (fs->nodes) {
+        mutex_unlock(&fs->lock);
+        return -16;
+    }
+    if (fat_sync_fsinfo(fs) != 0) {
+        mutex_unlock(&fs->lock);
+        return -5;
+    }
+    mutex_unlock(&fs->lock);
     __atomic_sub_fetch(&mountpoint->ref_count, 1, __ATOMIC_ACQ_REL);
     vfs_release(mountpoint);
-    fat_sync_fsinfo(fs);
     fat_unmount_fs(fs);
     kfree(fs);
     return 0;

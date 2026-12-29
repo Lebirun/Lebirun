@@ -5,6 +5,7 @@
 #include <lebirun/mem_map.h>
 #include <lebirun/mutex.h>
 #include <lebirun/ramfs.h>
+#include <lebirun/timekeeping.h>
 #include <lebirun/vfs.h>
 
 #include "host.h"
@@ -94,6 +95,11 @@ uint64_t devfs_get_partition_start(vfs_node_t *node)
 uint64_t ramfs_get_time(void)
 {
     return 1735689600;
+}
+
+uint64_t timekeeping_realtime_ns(void)
+{
+    return ramfs_get_time() * 1000000000ULL + 370000000ULL;
 }
 
 blkdev_t *blkdev_get(uint64_t index)
@@ -186,8 +192,9 @@ static void test_exfat_write_truncate_and_remount(void)
     assert(memcmp(data + 2, input, sizeof(input)) == 0);
     assert(file->ops->truncate(file, BLKDEV_SECTOR_SIZE) == 0);
     assert(file->ops->truncate(file, 2 * BLKDEV_SECTOR_SIZE) == 0);
-    vfs_release(file);
     assert(root->ops->rename(root, name, root, renamed, 0) == 0);
+    assert(file->read(file, offset, 2, data) == 2 && memcmp(data, input, 2) == 0);
+    vfs_release(file);
     assert(!root->finddir(root, name));
     assert(disk[0][106] & 2);
     assert(exfat->unmount(root) == 0 && !(disk[0][106] & 2));
@@ -202,8 +209,9 @@ static void test_exfat_write_truncate_and_remount(void)
     assert(file->read(file, offset, sizeof(data), data) == sizeof(data));
     assert(memcmp(data, input, 2) == 0);
     for (i = 2; i < sizeof(data); i++) assert(data[i] == 0);
-    vfs_release(file);
     assert(root->ops->unlink(root, renamed) == 0 && !root->finddir(root, renamed));
+    assert(file->read(file, offset, 2, data) == 2 && memcmp(data, input, 2) == 0);
+    vfs_release(file);
     assert(exfat->statfs(root, &space) == 0 && space.bfree == CLUSTERS - 2);
     assert(exfat->unmount(root) == 0 && device.refs == 0);
 }

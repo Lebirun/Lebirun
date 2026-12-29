@@ -558,10 +558,17 @@ void do_syscall(registers_t *regs) {
 
     if (num == SYSCALL_VFS_READDIR) {
         result = sys_vfs_readdir(regs);
+    } else if (num == SYSCALL_IOCTL) {
+        result = ((int (*)(int, const char *, uint64_t, int))handler)(
+            (int)regs->rbx, (const char *)regs->rcx, regs->rdx,
+            (linux_nr & LEBIRUN_SYSCALL_FLAG) != 0);
+    } else if (num == SYSCALL_GETCWD) {
+        result = ((int64_t (*)(uint64_t, const char *, int))handler)(
+            regs->rbx, (const char *)regs->rcx, (linux_nr & LEBIRUN_SYSCALL_FLAG) != 0);
     } else if (num == SYSCALL_SBRK || num == SYSCALL_LSEEK ||
                num == SYSCALL_MMAP ||
                num == SYSCALL_MMAP2 || num == SYSCALL_MREMAP ||
-               num == SYSCALL_SHMAT || num == SYSCALL_GETCWD ||
+               num == SYSCALL_SHMAT ||
                num == SYSCALL_DLSYM || num == SYSCALL_TIME || num == SYSCALL_TIMES ||
                num == SYSCALL_ALARM ||
                num == SYSCALL_PTRACE || num == SYSCALL_RT_SIGRETURN ||

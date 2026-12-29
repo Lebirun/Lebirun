@@ -15,7 +15,14 @@ void usb_hid_kbd_repeat_one(usb_hid_kbd_state_t *st);
 int usb_hid_kbd_recent(void);
 void usb_hid_mouse_report(uint8_t *report, uint64_t length);
 int usb_hid_mouse_recent(void);
-void usb_hid_mouse_abs_report(uint8_t *r, uint16_t x_off, uint8_t x_len,
+typedef struct {
+    uint8_t buttons;
+    int32_t x, y;
+    uint64_t width, height;
+} usb_hid_mouse_abs_state_t;
+
+void usb_hid_mouse_abs_report(usb_hid_mouse_abs_state_t *state, uint8_t *r,
+                              uint16_t x_off, uint8_t x_len,
                                uint16_t y_off, uint8_t y_len, uint32_t max);
 
 #endif

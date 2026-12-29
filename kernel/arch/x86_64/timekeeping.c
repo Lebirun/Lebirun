@@ -22,6 +22,7 @@ uint64_t timekeeping_monotonic_ns(void) {
         if (tsc_ns != 0)
             return tsc_ns;
     }
+    if (hpet_available()) return hpet_get_ns();
     microseconds = pit_get_uptime_us();
     if (microseconds > UINT64_MAX / 1000) return UINT64_MAX;
     return microseconds * 1000;
@@ -219,17 +220,19 @@ void tsc_early_init(void)
         __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
         w = hpet_get_ns();
         tw0 = tsc_rdtsc();
-        while ((v = hpet_get_ns()) - w < 20000000ULL)
+        for (polls = 0; polls < 1000000 && (v = hpet_get_ns()) - w < 20000000ULL; polls++)
             __asm__ volatile("pause");
         tw1 = tsc_rdtsc();
         __asm__ volatile("pushq %0; popfq" : : "r"(flags) : "memory", "cc");
-        tsc_freq_hz = (tw1 - tw0) * 1000000000ULL / (v - w);
+        if (v - w >= 20000000ULL)
+            tsc_freq_hz = (tw1 - tw0) * 1000000000ULL / (v - w);
     }
     if (tsc_freq_hz) {
         tsc_mult = (1000000000ULL << 32) / tsc_freq_hz;
         tsc_base_tsc = tsc_rdtsc();
         tsc_base_us = pit_get_uptime_us();
         tsc_ready = 1;
+        if (hpet_available()) hpet_get_ns();
         printf("TSC: %llu Hz\n", (unsigned long long)tsc_freq_hz);
         return;
     }
@@ -273,6 +276,7 @@ void tsc_early_init(void)
     tsc_base_tsc = tsc_rdtsc();
     tsc_base_us = pit_get_uptime_us();
     tsc_ready = 1;
+    if (hpet_available()) hpet_get_ns();
     printf("TSC: %llu Hz\n", (unsigned long long)tsc_freq_hz);
 }
 void tsc_init(void)

@@ -49,9 +49,7 @@ uint64_t ext4_file_read(ext4_fs_t *fs, uint32_t ino, uint64_t offset, uint64_t s
     }
 
     ic = ext4_get_inode(fs, ino);
-    if (!ic) {
-        return 0;
-    }
+    if (!ic) return (uint64_t)-5;
 
     file_size = ext4_inode_get_size(&ic->inode);
 
@@ -140,7 +138,7 @@ uint64_t ext4_file_read(ext4_fs_t *fs, uint32_t ino, uint64_t offset, uint64_t s
     }
 
     ext4_release_inode(ic);
-    return bytes_read;
+    return bytes_read ? bytes_read : (uint64_t)-5;
 }
 
 int ext4_inode_set_block(ext4_fs_t *fs, ext4_inode_cache_t *ic,
@@ -213,7 +211,6 @@ uint64_t ext4_file_write_workspace(ext4_fs_t *fs, uint32_t ino,
     uint32_t to_write;
     uint64_t phys_block;
     uint8_t *block;
-    int allocated_now;
     uint8_t *inline_data;
     uint32_t max_run_blocks;
     uint32_t run_blocks;
@@ -227,6 +224,10 @@ uint64_t ext4_file_write_workspace(ext4_fs_t *fs, uint32_t ino,
     if (!buffer || size == 0) {
         return 0;
     }
+
+    if (fs->truncate_pending && fs->truncate_pending->ino == ino &&
+        ext4_retry_truncate(fs) != 0)
+        return (uint64_t)-5;
 
     ic = ext4_get_inode(fs, ino);
     if (!ic) {
@@ -282,14 +283,22 @@ uint64_t ext4_file_write_workspace(ext4_fs_t *fs, uint32_t ino,
         run_blocks = ext4_inode_get_run(fs, &ic->inode, block_num,
                                        max_run_blocks, &phys_block);
         if (!run_blocks) phys_block = 0;
-        allocated_now = 0;
 
         if (phys_block == 0 && block_off == 0 &&
             to_write == fs->block_size) {
-            allocated_blocks = ext4_alloc_block_run(fs, 0,
-                max_run_blocks, &allocated_first);
+            set_index = max_run_blocks;
+            if (!(ic->inode.i_flags & EXT4_INODE_FLAG_EXTENTS)) {
+                for (set_index = 1; set_index < max_run_blocks; set_index++)
+                    if (ext4_inode_get_block(fs, &ic->inode, block_num + set_index)) break;
+            }
+            allocated_blocks = ext4_alloc_block_run(fs, 0, set_index, &allocated_first);
             if (allocated_blocks == 0) break;
 
+            if (ext4_write_blocks(fs, allocated_first, allocated_blocks,
+                                  buffer + bytes_written) != 0) {
+                ext4_free_blocks(fs, allocated_first, allocated_blocks);
+                break;
+            }
             run_blocks = 0;
             for (set_index = 0; set_index < allocated_blocks; set_index++) {
                 if (ext4_inode_set_block(fs, ic,
@@ -306,17 +315,32 @@ uint64_t ext4_file_write_workspace(ext4_fs_t *fs, uint32_t ino,
             }
             if (run_blocks == 0) break;
             run_bytes = run_blocks * fs->block_size;
-            if (ext4_write_blocks_unlocked(fs, allocated_first, run_blocks,
-                    buffer + bytes_written) != 0 || ic->ino != ino)
-                break;
             bytes_written += run_bytes;
             continue;
         }
 
         if (phys_block == 0) {
             new_block = ext4_alloc_block(fs, 0);
-            if (new_block < 0) {
-                break;
+            if (new_block < 0) break;
+
+            if (!block_off && fs->block_size != 4096 && scratch &&
+                scratch_capacity >= fs->block_size) {
+                memset(scratch, 0, fs->block_size);
+                memcpy(scratch, buffer + bytes_written, to_write);
+                if (ext4_write_block(fs, new_block, scratch) != 0) {
+                    ext4_free_block(fs, new_block);
+                    break;
+                }
+            } else {
+                block = ext4_get_block_overwrite(fs, new_block);
+                if (!block) {
+                    ext4_free_block(fs, new_block);
+                    break;
+                }
+                memset(block, 0, fs->block_size);
+                memcpy(block + block_off, buffer + bytes_written, to_write);
+                ext4_mark_block_dirty(fs, new_block);
+                ext4_release_block(fs, new_block);
             }
 
             if (ext4_inode_set_block(fs, ic, block_num, new_block) != 0) {
@@ -325,8 +349,8 @@ uint64_t ext4_file_write_workspace(ext4_fs_t *fs, uint32_t ino,
             }
 
             ext4_inode_add_blocks(fs, &ic->inode, 1);
-            phys_block = new_block;
-            allocated_now = 1;
+            bytes_written += to_write;
+            continue;
         }
 
         if (block_off == 0 && to_write == fs->block_size) {
@@ -348,25 +372,7 @@ uint64_t ext4_file_write_workspace(ext4_fs_t *fs, uint32_t ino,
             continue;
         }
 
-        if (allocated_now && block_off == 0 && fs->block_size != 4096 &&
-            scratch &&
-            scratch_capacity >= fs->block_size) {
-            memset(scratch, 0, fs->block_size);
-            memcpy(scratch, buffer + bytes_written, to_write);
-            if (ext4_write_block(fs, phys_block, scratch) != 0)
-                break;
-            bytes_written += to_write;
-            continue;
-        }
-
-        if (allocated_now) {
-            block = ext4_get_block_overwrite(fs, phys_block);
-            if (block) {
-                memset(block, 0, fs->block_size);
-            }
-        } else {
-            block = ext4_get_block(fs, phys_block);
-        }
+        block = ext4_get_block(fs, phys_block);
         if (!block) {
             break;
         }
@@ -395,51 +401,62 @@ uint64_t ext4_file_write(ext4_fs_t *fs, uint32_t ino, uint64_t offset,
     return ext4_file_write_workspace(fs, ino, offset, size, buffer, NULL, 0);
 }
 
+struct ext4_truncate_slot {
+    uint32_t index;
+    uint32_t physical;
+};
+
+struct ext4_truncate_reclaim {
+    uint32_t count;
+    struct ext4_truncate_slot slots[];
+};
+
+static int ext4_reclaim_truncate_blocks(ext4_fs_t *fs) {
+    struct ext4_truncate_reclaim *reclaim = fs->truncate_reclaim;
+
+    if (!reclaim) return 0;
+    if (ext4_sync_metadata(fs) != 0) return -1;
+    while (reclaim->count) {
+        if (ext4_free_block(fs, reclaim->slots[reclaim->count - 1].physical) != 0)
+            return -1;
+        reclaim->count--;
+    }
+    fs->truncate_reclaim = NULL;
+    kfree(reclaim);
+    return 0;
+}
+
 static int ext4_truncate_blocks(ext4_fs_t *fs, ext4_inode_cache_t *ic,
                                  uint32_t *entries, uint32_t count,
                                  unsigned int depth, uint64_t first,
                                  uint64_t new_size, uint64_t owner,
                                  uint64_t *retained) {
-    uint32_t *removed;
+    struct ext4_truncate_reclaim *removed = NULL;
     uint32_t *children;
     uint8_t *block;
-    uint32_t pointers;
-    uint32_t removed_count;
-    uint32_t i;
-    uint32_t j;
-    uint32_t physical;
-    uint32_t entry_index;
-    uint32_t tail;
-    uint64_t span;
-    uint64_t logical;
-    uint64_t keep;
+    uint32_t pointers, i, j, index, physical, tail;
+    uint64_t span, logical, keep;
     int empty;
-    int result;
 
     pointers = fs->block_size / sizeof(uint32_t);
-    removed = kmalloc((size_t)count * sizeof(uint32_t));
-    if (!removed) return -1;
-    removed_count = 0;
-    result = -1;
     span = 1;
     for (i = 0; i < depth; i++) span *= pointers;
-    keep = new_size / fs->block_size;
     tail = new_size % fs->block_size;
-    if (tail) keep++;
+    keep = new_size / fs->block_size + (tail != 0);
 
     for (i = 0; i < count; i++) {
-        entry_index = !owner && depth ? EXT4_NDIR_BLOCKS + depth - 1 : i;
-        physical = owner ? entries[entry_index] : ic->inode.i_block[entry_index];
+        index = !owner && depth ? EXT4_NDIR_BLOCKS + depth - 1 : i;
+        physical = owner ? entries[index] : ic->inode.i_block[index];
         if (!physical) continue;
         logical = first + i * span;
         empty = logical >= keep;
         if (depth) {
             children = (uint32_t *)ext4_get_block(fs, physical);
-            if (!children) goto out;
+            if (!children) goto fail;
             if (ext4_truncate_blocks(fs, ic, children, pointers,
-                    depth - 1, logical, new_size, physical, retained) != 0) {
+                                     depth - 1, logical, new_size, physical, retained) != 0) {
                 ext4_release_block(fs, physical);
-                goto out;
+                goto fail;
             }
             empty = 1;
             for (j = 0; j < pointers; j++) {
@@ -451,57 +468,110 @@ static int ext4_truncate_blocks(ext4_fs_t *fs, ext4_inode_cache_t *ic,
             ext4_release_block(fs, physical);
         } else if (tail && logical == keep - 1) {
             block = ext4_get_block(fs, physical);
-            if (!block) goto out;
+            if (!block) goto fail;
             memset(block + tail, 0, fs->block_size - tail);
             ext4_mark_block_dirty(fs, physical);
             ext4_release_block(fs, physical);
         }
-        if (empty) {
-            if (owner) {
-                entries[entry_index] = 0;
-                ext4_mark_block_dirty(fs, owner);
-            } else {
-                ic->inode.i_block[entry_index] = 0;
-                ext4_mark_inode_dirty(ic);
-            }
-            removed[removed_count++] = physical;
-        } else {
+        if (!empty) {
             (*retained)++;
+            continue;
         }
+        if (!removed) {
+            removed = kmalloc(sizeof(*removed) + (size_t)count * sizeof(removed->slots[0]));
+            if (!removed) goto fail;
+            removed->count = 0;
+        }
+        removed->slots[removed->count++] = (struct ext4_truncate_slot){index, physical};
     }
 
-    if (removed_count) {
-        if (ext4_sync(fs) != 0) goto out;
-        for (i = 0; i < removed_count; i++) {
-            if (ext4_free_block(fs, removed[i]) != 0) goto out;
-        }
+    if (!removed) return 0;
+    for (i = 0; i < removed->count; i++) {
+        index = removed->slots[i].index;
+        if (owner) entries[index] = 0;
+        else ic->inode.i_block[index] = 0;
     }
-    result = 0;
-out:
+    if (owner) ext4_mark_block_dirty(fs, owner);
+    else ext4_mark_inode_dirty(ic);
+    fs->truncate_reclaim = removed;
+    return ext4_reclaim_truncate_blocks(fs);
+
+fail:
     kfree(removed);
-    return result;
+    return -1;
 }
 
-static int ext4_free_detached_blocks(ext4_fs_t *fs, uint32_t physical,
-                                      unsigned int depth) {
-    uint32_t *children;
-    uint32_t count;
-    uint32_t i;
+int ext4_retry_truncate(ext4_fs_t *fs) {
+    ext4_inode_cache_t *ic = fs->truncate_pending;
+    uint64_t size, first, span, retained, sectors;
+    unsigned int depth;
 
-    if (!physical) return 0;
-    if (depth) {
-        children = (uint32_t *)ext4_get_block(fs, physical);
-        if (!children) return -1;
-        count = fs->block_size / sizeof(uint32_t);
-        for (i = 0; i < count; i++) {
-            if (ext4_free_detached_blocks(fs, children[i], depth - 1) != 0) {
-                ext4_release_block(fs, physical);
-                return -1;
-            }
-        }
-        ext4_release_block(fs, physical);
+    if (!ic) return 0;
+    if (ext4_reclaim_truncate_blocks(fs) != 0) return -1;
+    size = ext4_inode_get_size(&ic->inode);
+    retained = 0;
+    if (ext4_truncate_blocks(fs, ic, NULL, EXT4_NDIR_BLOCKS,
+                             0, 0, size, 0, &retained) != 0)
+        return -1;
+    first = EXT4_NDIR_BLOCKS;
+    span = fs->block_size / sizeof(uint32_t);
+    for (depth = 1; depth <= 3; depth++) {
+        if (ext4_truncate_blocks(fs, ic, NULL,
+                                 1, depth, first, size, 0, &retained) != 0)
+            return -1;
+        first += span;
+        span *= fs->block_size / sizeof(uint32_t);
     }
-    return ext4_free_block(fs, physical);
+    if (ic->inode.i_file_acl_lo || ic->inode.i_file_acl_high) retained++;
+    sectors = retained * fs->sectors_per_block;
+    ic->inode.i_blocks_lo = (uint32_t)sectors;
+    ic->inode.i_blocks_high = (uint16_t)(sectors >> 32);
+    ext4_mark_inode_dirty(ic);
+    if (ext4_sync_metadata(fs) != 0) return -1;
+    fs->truncate_pending = NULL;
+    ext4_release_inode(ic);
+    return 0;
+}
+
+void ext4_discard_truncate(ext4_fs_t *fs) {
+    kfree(fs->truncate_reclaim);
+    fs->truncate_reclaim = NULL;
+    ext4_release_inode(fs->truncate_pending);
+    fs->truncate_pending = NULL;
+}
+
+static int ext4_resize_inode(ext4_fs_t *fs, ext4_inode_cache_t *ic,
+                              uint64_t new_size, int defer_reclaim) {
+    uint64_t old_size;
+    unsigned int i;
+    int result;
+
+    old_size = ext4_inode_get_size(&ic->inode);
+    if (ext4_retry_truncate(fs) != 0)
+        return defer_reclaim && fs->truncate_pending == ic && new_size == old_size ? 0 : -1;
+    if (new_size == old_size && new_size != 0) return 0;
+    if (ic->inode.i_flags & EXT4_INODE_FLAG_EXTENTS) {
+        result = ext4_ext_truncate(fs, ic, new_size);
+        return result ? result : ext4_sync(fs);
+    }
+    if (!old_size && !new_size) {
+        for (i = 0; i < EXT4_N_BLOCKS && !ic->inode.i_block[i]; i++);
+        if (i == EXT4_N_BLOCKS) return 0;
+    }
+
+    ext4_inode_set_size(&ic->inode, new_size);
+    ext4_mark_inode_dirty(ic);
+    if (ext4_sync_metadata(fs) != 0) {
+        ext4_inode_set_size(&ic->inode, old_size);
+        ext4_mark_inode_dirty(ic);
+        return -1;
+    }
+    if (new_size > old_size) return 0;
+
+    ic->ref_count++;
+    fs->truncate_pending = ic;
+    result = ext4_retry_truncate(fs);
+    return defer_reclaim ? 0 : result;
 }
 
 int ext4_file_truncate(ext4_fs_t *fs, uint32_t ino, uint64_t new_size) {
@@ -512,7 +582,7 @@ int ext4_file_truncate(ext4_fs_t *fs, uint32_t ino, uint64_t new_size) {
     if (!ic) return -1;
     result = -1;
     if ((ic->inode.i_mode & 0xF000) == EXT4_S_IFREG) {
-        result = ext4_truncate_inode(fs, ic, new_size);
+        result = ext4_resize_inode(fs, ic, new_size, 1);
         if (result == 0) ext4_touch_modified(fs, ic);
     }
     ext4_release_inode(ic);
@@ -520,79 +590,7 @@ int ext4_file_truncate(ext4_fs_t *fs, uint32_t ino, uint64_t new_size) {
 }
 
 int ext4_truncate_inode(ext4_fs_t *fs, ext4_inode_cache_t *ic, uint64_t new_size) {
-    uint32_t detached[EXT4_N_BLOCKS];
-    uint64_t old_size;
-    uint64_t retained;
-    uint64_t first;
-    uint64_t span;
-    uint64_t sectors;
-    unsigned int depth;
-    unsigned int i;
-    int result;
-
-    result = -1;
-    old_size = ext4_inode_get_size(&ic->inode);
-    if (new_size == old_size && new_size != 0) return 0;
-    if (ic->inode.i_flags & EXT4_INODE_FLAG_EXTENTS) {
-        result = ext4_ext_truncate(fs, ic, new_size);
-        if (result == 0) result = ext4_sync(fs);
-        return result;
-    }
-    if (new_size == 0 && old_size == 0) {
-        for (i = 0; i < EXT4_N_BLOCKS; i++) {
-            if (ic->inode.i_block[i]) break;
-        }
-        if (i == EXT4_N_BLOCKS) {
-            result = 0;
-            goto out;
-        }
-    }
-    if (new_size == 0) {
-        memcpy(detached, ic->inode.i_block, sizeof(detached));
-        memset(ic->inode.i_block, 0, sizeof(ic->inode.i_block));
-        ext4_inode_set_size(&ic->inode, 0);
-        ic->inode.i_blocks_lo =
-            (ic->inode.i_file_acl_lo || ic->inode.i_file_acl_high) ?
-            fs->sectors_per_block : 0;
-        ic->inode.i_blocks_high = 0;
-        ext4_mark_inode_dirty(ic);
-        if (ext4_sync(fs) != 0) goto out;
-        for (i = 0; i < EXT4_N_BLOCKS; i++) {
-            depth = i < EXT4_NDIR_BLOCKS ? 0 : i - EXT4_NDIR_BLOCKS + 1;
-            if (ext4_free_detached_blocks(fs, detached[i], depth) != 0)
-                goto out;
-        }
-        result = ext4_sync(fs);
-        goto out;
-    }
-    if (new_size <= old_size) {
-        ext4_inode_set_size(&ic->inode, new_size);
-        ext4_mark_inode_dirty(ic);
-        if (ext4_sync(fs) != 0) goto out;
-        retained = 0;
-        if (ext4_truncate_blocks(fs, ic, NULL,
-                EXT4_NDIR_BLOCKS, 0, 0, new_size, 0, &retained) != 0)
-            goto out;
-        first = EXT4_NDIR_BLOCKS;
-        span = fs->block_size / sizeof(uint32_t);
-        for (depth = 1; depth <= 3; depth++) {
-            if (ext4_truncate_blocks(fs, ic, NULL,
-                    1, depth, first, new_size, 0, &retained) != 0)
-                goto out;
-            first += span;
-            span *= fs->block_size / sizeof(uint32_t);
-        }
-        if (ic->inode.i_file_acl_lo || ic->inode.i_file_acl_high)
-            retained++;
-        sectors = retained * fs->sectors_per_block;
-        ic->inode.i_blocks_lo = (uint32_t)sectors;
-        ic->inode.i_blocks_high = (uint16_t)(sectors >> 32);
-    }
-    ext4_inode_set_size(&ic->inode, new_size);
-    ext4_mark_inode_dirty(ic);
-    result = ext4_sync(fs);
-out:
-    return result;
+    return ext4_resize_inode(fs, ic, new_size, 0);
 }
 
 int ext4_create_owned_file(ext4_fs_t *fs, uint32_t parent_ino, const char *name,
@@ -793,42 +791,51 @@ int ext4_link_file(ext4_fs_t *fs, uint32_t ino, uint32_t parent_ino,
     return 0;
 }
 
-static void ext4_reparent_dir(ext4_fs_t *fs, uint32_t ino,
-                              uint32_t old_parent, uint32_t new_parent) {
-    ext4_inode_cache_t *ic;
-    ext4_dir_entry_t *dotdot;
-    uint64_t phys;
+struct ext4_dir_move {
+    ext4_inode_cache_t *dir, *old_parent, *new_parent;
     uint8_t *block;
+    uint64_t phys;
+    ext4_dir_entry_t *dotdot;
+};
 
-    ic = ext4_get_inode(fs, ino);
-    if (!ic) return;
-    phys = ext4_inode_get_block(fs, &ic->inode, 0);
-    block = phys ? ext4_get_block(fs, phys) : NULL;
-    if (block) {
-        dotdot = (ext4_dir_entry_t *)(block + ((ext4_dir_entry_t *)block)->rec_len);
-        if ((uint8_t *)dotdot + 12 <= block + fs->block_size &&
-            dotdot->name_len == 2 && dotdot->name[0] == '.' &&
-            dotdot->name[1] == '.' && dotdot->inode == old_parent) {
-            dotdot->inode = new_parent;
-            ext4_dir_csum(fs, ino, &ic->inode, block);
-            ext4_mark_block_dirty(fs, phys);
-        }
-        ext4_release_block(fs, phys);
+static int ext4_prepare_dir_move(ext4_fs_t *fs, struct ext4_dir_move *move,
+                                 uint32_t ino, uint32_t old_parent, uint32_t new_parent) {
+    unsigned int offset;
+
+    move->dir = ext4_get_inode(fs, ino);
+    if (!move->dir) return -5;
+    move->old_parent = ext4_get_inode(fs, old_parent);
+    move->new_parent = ext4_get_inode(fs, new_parent);
+    if (!move->old_parent || !move->new_parent) return -5;
+    move->phys = ext4_inode_get_block(fs, &move->dir->inode, 0);
+    if (!move->phys || !(move->block = ext4_get_block(fs, move->phys))) return -5;
+    offset = ((ext4_dir_entry_t *)move->block)->rec_len;
+    if (offset < 12 || offset > fs->block_size - 12) return -5;
+    move->dotdot = (ext4_dir_entry_t *)(move->block + offset);
+    if (move->dotdot->name_len != 2 || move->dotdot->name[0] != '.' ||
+        move->dotdot->name[1] != '.' || move->dotdot->inode != old_parent)
+        return -5;
+    return 0;
+}
+
+static void ext4_finish_dir_move(ext4_fs_t *fs, struct ext4_dir_move *move,
+                                 uint32_t ino, uint32_t new_parent, int success) {
+    if (success && move->dotdot) {
+        move->dotdot->inode = new_parent;
+        ext4_dir_csum(fs, ino, &move->dir->inode, move->block);
+        ext4_mark_block_dirty(fs, move->phys);
+        if (move->old_parent->inode.i_links_count > 2)
+            move->old_parent->inode.i_links_count--;
+        if (move->new_parent->inode.i_links_count > 1 &&
+            move->new_parent->inode.i_links_count < 65000)
+            move->new_parent->inode.i_links_count++;
+        ext4_mark_inode_dirty(move->old_parent);
+        ext4_mark_inode_dirty(move->new_parent);
     }
-    ext4_release_inode(ic);
-    ic = ext4_get_inode(fs, old_parent);
-    if (ic) {
-        if (ic->inode.i_links_count > 2) ic->inode.i_links_count--;
-        ext4_mark_inode_dirty(ic);
-        ext4_release_inode(ic);
-    }
-    ic = ext4_get_inode(fs, new_parent);
-    if (ic) {
-        if (ic->inode.i_links_count > 1 && ic->inode.i_links_count < 65000)
-            ic->inode.i_links_count++;
-        ext4_mark_inode_dirty(ic);
-        ext4_release_inode(ic);
-    }
+    if (move->block) ext4_release_block(fs, move->phys);
+    if (move->dir) ext4_release_inode(move->dir);
+    if (move->old_parent) ext4_release_inode(move->old_parent);
+    if (move->new_parent) ext4_release_inode(move->new_parent);
 }
 
 int ext4_rename_file(ext4_fs_t *fs, uint32_t old_parent_ino, const char *old_name,
@@ -845,12 +852,16 @@ int ext4_rename_file(ext4_fs_t *fs, uint32_t old_parent_ino, const char *old_nam
     int has_target;
     int orphan;
     int result;
+    struct ext4_dir_move move = {0};
 
     if (!old_name || !new_name || !strcmp(old_name, ".") ||
         !strcmp(old_name, "..") || !strcmp(new_name, ".") ||
         !strcmp(new_name, "..")) return -22;
-    if (ext4_dir_lookup(fs, old_parent_ino, old_name, &ino)) return -2;
-    has_target = !ext4_dir_lookup(fs, new_parent_ino, new_name, &existing_ino);
+    result = ext4_dir_lookup(fs, old_parent_ino, old_name, &ino);
+    if (result) return result;
+    result = ext4_dir_lookup(fs, new_parent_ino, new_name, &existing_ino);
+    if (result && result != -2) return result;
+    has_target = result == 0;
     if (has_target && (flags & VFS_RENAME_NOREPLACE)) return -17;
     if (has_target && existing_ino == ino) return 0;
 
@@ -892,8 +903,13 @@ int ext4_rename_file(ext4_fs_t *fs, uint32_t old_parent_ino, const char *old_nam
             ext4_release_inode(target);
             return -5;
         }
+    }
+    result = 0;
+    if (file_type == EXT4_FT_DIR && old_parent_ino != new_parent_ino)
+        result = ext4_prepare_dir_move(fs, &move, ino, old_parent_ino, new_parent_ino);
+    if (!result && target) {
         result = ext4_dir_replace_entry(fs, new_parent_ino, new_name, ino, file_type);
-    } else {
+    } else if (!result) {
         result = ext4_dir_add_entry(fs, new_parent_ino, new_name, ino, file_type);
     }
     if (!result && ext4_dir_remove_entry(fs, old_parent_ino, old_name)) {
@@ -903,13 +919,12 @@ int ext4_rename_file(ext4_fs_t *fs, uint32_t old_parent_ino, const char *old_nam
             ext4_dir_remove_entry(fs, new_parent_ino, new_name);
         result = -5;
     }
+    ext4_finish_dir_move(fs, &move, ino, new_parent_ino, !result);
     if (result) {
         if (orphan) ext4_orphan_cancel(fs, target);
         if (target) ext4_release_inode(target);
         return result;
     }
-    if (file_type == EXT4_FT_DIR && old_parent_ino != new_parent_ino)
-        ext4_reparent_dir(fs, ino, old_parent_ino, new_parent_ino);
     if (target) ext4_drop_link(fs, target, existing_ino, new_parent_ino);
     return 0;
 }

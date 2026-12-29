@@ -106,21 +106,25 @@ typedef struct {
     uint64_t size;
     iso9660_pvd_t *pvd;
     uint32_t block_size;
-    uint32_t root_extent;
+    uint64_t root_extent;
     uint32_t root_length;
     iso9660_read_fn read_fn;
     void *read_priv;
 } iso9660_context_t;
 
 typedef struct {
-    uint32_t lba;
+    uint64_t lba;
     uint32_t length;
+    uint8_t unit;
+    uint8_t gap;
 } iso9660_extent_t;
 
 typedef struct {
     vfs_node_t vfs;
-    uint32_t extent_lba;
+    uint64_t extent_lba;
     uint32_t data_length;
+    uint8_t unit;
+    uint8_t gap;
     iso9660_context_t *ctx;
     size_t extra_count;
     iso9660_extent_t extra[];

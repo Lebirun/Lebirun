@@ -565,7 +565,8 @@ static int syscall_core_console_write_user(const char *buf, int len) {
             if (chunk > PAGE_SIZE) chunk = PAGE_SIZE;
             written = console_write_from_user(con_id, (const char *)(buf_addr + total),
                                               (size_t)chunk);
-            if (written < 0) return total ? (int)total : -EFAULT;
+            if (written < 0) return total ? (int)total : written;
+            if (!written) return total ? (int)total : -ENOMEM;
             chunk = (size_t)written;
         } else {
             if (chunk > sizeof(stack_buf)) chunk = sizeof(stack_buf);

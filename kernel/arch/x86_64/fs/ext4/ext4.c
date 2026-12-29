@@ -753,7 +753,7 @@ static uint64_t ext4_vfs_write(vfs_node_t *node, uint64_t offset, uint64_t size,
     mutex_lock(&priv->fs->lock);
     written = ext4_file_write(priv->fs, priv->ino, offset, size, buffer);
 
-    if (written > 0) {
+    if (written && written <= size) {
         ic = ext4_get_inode(priv->fs, priv->ino);
         if (ic) {
             node->length = ext4_inode_get_size(&ic->inode);
@@ -802,7 +802,7 @@ uint64_t ext4_transfer_write(vfs_node_t *node, uint64_t offset,
                                         offset, size,
                                         buffer, scratch,
                                         scratch_capacity);
-    if (written > 0) {
+    if (written && written <= size) {
         ic = ext4_get_inode(priv->fs, priv->ino);
         if (ic) {
             node->length = ext4_inode_get_size(&ic->inode);
@@ -1473,6 +1473,7 @@ static int ext4_do_unmount(vfs_node_t *mountpoint) {
         return -1;
     }
 
+    ext4_discard_truncate(fs);
     ext4_free_vfs_nodes(fs);
 
     if (fs->block_cache) {
@@ -1641,6 +1642,7 @@ int ext4_unmount(ext4_fs_t *fs) {
         return -1;
     }
 
+    ext4_discard_truncate(fs);
     ext4_free_vfs_nodes(fs);
 
     if (fs->block_cache) {
@@ -1655,7 +1657,7 @@ int ext4_unmount(ext4_fs_t *fs) {
     return 0;
 }
 
-int ext4_sync(ext4_fs_t *fs) {
+int ext4_sync_metadata(ext4_fs_t *fs) {
     int ret;
 
     if (!fs) {
@@ -1683,6 +1685,12 @@ int ext4_sync(ext4_fs_t *fs) {
     ext4_compact_block_cache(fs);
     ext4_reclaim_inodes(fs);
     return 0;
+}
+
+int ext4_sync(ext4_fs_t *fs) {
+    if (!fs) return -1;
+    if (fs->truncate_pending) return ext4_retry_truncate(fs);
+    return ext4_sync_metadata(fs);
 }
 
 int ext4_sync_mounted(void) {
@@ -1781,7 +1789,7 @@ int ext4_sync_node(vfs_node_t *node, int data_only) {
     fs = ext4_find_node_mount(node);
     if (!fs) return 0;
     mutex_lock(&fs->lock);
-    if (data_only)
+    if (data_only && !fs->truncate_pending)
         ret = ext4_sync_data(fs);
     else
         ret = ext4_sync(fs);

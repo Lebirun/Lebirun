@@ -50,7 +50,7 @@ int task_file_mapping_past_eof(task_t *task, uint64_t fault_addr) {
     return 0;
 }
 
-int task_handle_file_page_fault(task_t *task, uint64_t fault_addr) {
+static int task_fault_file_page(task_t *task, uint64_t fault_addr, int prefetch) {
     vfs_node_t *node;
     vfs_node_t *backing;
     uint64_t inode;
@@ -226,11 +226,22 @@ int task_handle_file_page_fault(task_t *task, uint64_t fault_addr) {
     }
     mutex_unlock(&task_file_fault_commit_lock);
     task->kernel_cpu_pinned = pinned;
-    if (cached_page == 1 || cached_page == 2)
-        task->minor_faults++;
-    else
-        task->major_faults++;
+    if (!prefetch) {
+        if (cached_page == 1 || cached_page == 2) task->minor_faults++;
+        else task->major_faults++;
+        if ((task->vm->file_maps[match].map_flags & TASK_VMA_SEQUENTIAL) &&
+            page + PAGE_SIZE < task->vm->file_maps[match].vaddr +
+                               task->vm->file_maps[match].filesz &&
+            !vmm_get_phys_in_pml4(task->pml4_phys, page + PAGE_SIZE)) {
+            task_fd_io_end(&io);
+            task_fault_file_page(task, page + PAGE_SIZE, 1);
+        }
+    }
     return 1;
+}
+
+int task_handle_file_page_fault(task_t *task, uint64_t fault_addr) {
+    return task_fault_file_page(task, fault_addr, 0);
 }
 
 int task_handle_anon_page_fault(task_t *task, uint64_t fault_addr,

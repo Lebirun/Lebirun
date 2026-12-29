@@ -53,19 +53,21 @@ static void test_usb_keyboard_reports_transitions_and_repeat(void)
     usb_hid_kbd_state_t state = {0};
     uint8_t report[8] = {0x10, 0, 0x04};
     uint8_t rollover[8] = {0, 0, 1, 1, 1, 1, 1, 1};
-    const uint8_t expected[] = {0xe0, 0x1d, 0x1e, 0x1e, 0xe0, 0x9d, 0x9e};
+    const uint8_t expected[] = {0xe0, 0x1d, 0x1e, 0xe0, 0x9d, 0x1e, 0x9e};
 
     usb_hid_kbd_report(&state, report);
     assert(keyboard_usb_recent == usb_hid_kbd_recent && usb_hid_kbd_recent());
     usb_hid_kbd_report(&state, report);
-    usb_hid_kbd_report(&state, rollover);
     assert(scans == 3 && state.rpt_due == clock_ns + 500000000);
+    usb_hid_kbd_report(&state, rollover);
+    assert(scans == 5 && !state.mods && state.rpt == 0x04);
+    assert(state.rpt_due == clock_ns + 500000000);
     clock_ns = state.rpt_due - 1;
     usb_hid_kbd_repeat_one(&state);
-    assert(scans == 3 && !usb_hid_kbd_recent());
+    assert(scans == 5 && !usb_hid_kbd_recent());
     clock_ns++;
     usb_hid_kbd_repeat_one(&state);
-    assert(scans == 4 && usb_hid_kbd_recent());
+    assert(scans == 6 && usb_hid_kbd_recent());
     memset(report, 0, sizeof(report));
     usb_hid_kbd_report(&state, report);
     assert(scans == sizeof(expected) && memcmp(scan_codes, expected, sizeof(expected)) == 0);

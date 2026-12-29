@@ -660,7 +660,7 @@ int virtio_gpu_is_available(void) {
 }
 
 int virtio_gpu_set_mode(uint64_t width, uint64_t height, uint64_t *framebuffer_phys) {
-    uint64_t old_phys;
+    uint64_t old_phys, dirty_flags;
     uint64_t old_pages;
     uint32_t old_resource_id;
     uint32_t new_resource_id;
@@ -676,8 +676,10 @@ int virtio_gpu_set_mode(uint64_t width, uint64_t height, uint64_t *framebuffer_p
     old_height = gpu.height;
     new_resource_id = old_resource_id + 1;
     if (!new_resource_id) new_resource_id = 1;
+    dirty_flags = gpu_lock_acquire(&gpu.dirty_lock);
     gpu.active = 0;
-    __asm__ __volatile__("mfence" ::: "memory");
+    __atomic_store_n(&gpu.dirty_valid, 0, __ATOMIC_RELAXED);
+    gpu_lock_release(&gpu.dirty_lock, dirty_flags);
     if (create_scanout((uint32_t)width, (uint32_t)height, new_resource_id) < 0) {
         gpu.framebuffer_phys = old_phys;
         gpu.framebuffer_pages = old_pages;
@@ -702,10 +704,14 @@ void virtio_gpu_mark_dirty(uint64_t x, uint64_t y, uint64_t width, uint64_t heig
     uint64_t y2;
     uint64_t lock_flags;
 
-    if (!gpu.active || !width || !height || x >= gpu.width || y >= gpu.height) return;
+    if (!width || !height) return;
+    lock_flags = gpu_lock_acquire(&gpu.dirty_lock);
+    if (!gpu.active || x >= gpu.width || y >= gpu.height) {
+        gpu_lock_release(&gpu.dirty_lock, lock_flags);
+        return;
+    }
     x2 = width > gpu.width - x ? gpu.width : x + width;
     y2 = height > gpu.height - y ? gpu.height : y + height;
-    lock_flags = gpu_lock_acquire(&gpu.dirty_lock);
     if (!__atomic_load_n(&gpu.dirty_valid, __ATOMIC_RELAXED)) {
         gpu.dirty_x1 = (uint32_t)x;
         gpu.dirty_y1 = (uint32_t)y;
@@ -731,12 +737,11 @@ void virtio_gpu_flush(void) {
     uint32_t x;
     uint32_t y;
     uint32_t width;
-    uint32_t height;
+    uint32_t height, stride, resource;
     uint64_t lock_flags;
 
-    if (!gpu.active) return;
     lock_flags = gpu_lock_acquire(&gpu.dirty_lock);
-    if (!__atomic_load_n(&gpu.dirty_valid, __ATOMIC_RELAXED)) {
+    if (!gpu.active || !__atomic_load_n(&gpu.dirty_valid, __ATOMIC_RELAXED)) {
         gpu_lock_release(&gpu.dirty_lock, lock_flags);
         return;
     }
@@ -744,6 +749,8 @@ void virtio_gpu_flush(void) {
     y = gpu.dirty_y1;
     width = gpu.dirty_x2 - gpu.dirty_x1;
     height = gpu.dirty_y2 - gpu.dirty_y1;
+    resource = gpu.resource_id;
+    stride = gpu.width;
     __atomic_store_n(&gpu.dirty_valid, 0, __ATOMIC_RELAXED);
     gpu_lock_release(&gpu.dirty_lock, lock_flags);
     memset(&transfer, 0, sizeof(transfer));
@@ -752,8 +759,8 @@ void virtio_gpu_flush(void) {
     transfer.rect.y = y;
     transfer.rect.width = width;
     transfer.rect.height = height;
-    transfer.offset = ((uint64_t)y * gpu.width + x) * 4;
-    transfer.resource_id = gpu.resource_id;
+    transfer.offset = ((uint64_t)y * stride + x) * 4;
+    transfer.resource_id = resource;
     if (command_ok(&transfer, sizeof(transfer)) < 0) {
         virtio_gpu_mark_dirty(x, y, width, height);
         return;
@@ -764,7 +771,7 @@ void virtio_gpu_flush(void) {
     flush.rect.y = y;
     flush.rect.width = width;
     flush.rect.height = height;
-    flush.resource_id = gpu.resource_id;
+    flush.resource_id = resource;
     if (command_ok(&flush, sizeof(flush)) < 0)
         virtio_gpu_mark_dirty(x, y, width, height);
 }

@@ -1,6 +1,9 @@
 #include <lebirun/hpet.h>
 #include <lebirun/common.h>
 #include <lebirun/mem_map.h>
+#include <lebirun/timekeeping.h>
+#include <lebirun/spinlock.h>
+#include <lebirun/io.h>
 #include <stdint.h>
 
 #define HPET_VIRT_BASE (KERNEL_VMA + 0x37000000ULL)
@@ -13,6 +16,8 @@ extern void acpi_read_phys(uint64_t phys_addr, void *buf, uint64_t len);
 static volatile uint64_t *hpet_base;
 static uint64_t hpet_period_fs;
 static uint64_t hpet_last;
+static uint64_t hpet_reference;
+static spinlock_t hpet_lock;
 static int hpet_wide;
 
 void KERNEL_INIT hpet_init(uint64_t table_phys) {
@@ -57,20 +62,43 @@ int hpet_available(void) {
     return __atomic_load_n(&hpet_period_fs, __ATOMIC_ACQUIRE) != 0;
 }
 
+static uint64_t hpet_sample_narrow(void) {
+    uint64_t flags, reference, elapsed, estimate, now, delta, wraps;
+
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
+    spin_lock(&hpet_lock);
+    reference = tsc_available() ? tsc_get_ns() : 0;
+    now = (uint32_t)hpet_base[HPET_COUNTER];
+    delta = (uint32_t)(now - hpet_last);
+    if (reference && hpet_reference && reference >= hpet_reference) {
+        elapsed = reference - hpet_reference;
+        estimate = (uint64_t)((__uint128_t)elapsed * 1000000 / hpet_period_fs);
+        if (estimate > delta) {
+            wraps = (estimate - delta) >> 32;
+            if (((estimate - delta) & UINT32_MAX) >= (1ULL << 31)) wraps++;
+            delta += wraps << 32;
+        }
+    }
+    hpet_reference = reference;
+    hpet_last += delta;
+    now = hpet_last;
+    spin_unlock(&hpet_lock);
+    __asm__ volatile("pushq %0; popfq" : : "r"(flags) : "memory", "cc");
+    return now;
+}
+
+void hpet_tick(void) {
+    if (hpet_available() && !hpet_wide && !tsc_available()) hpet_sample_narrow();
+}
+
+uint64_t hpet_resolution_ns(void) {
+    return (__atomic_load_n(&hpet_period_fs, __ATOMIC_ACQUIRE) + 999999) / 1000000;
+}
+
 uint64_t hpet_get_ns(void) {
     uint64_t now;
-    uint64_t last;
 
     if (!hpet_available()) return 0;
-    if (hpet_wide) {
-        now = hpet_base[HPET_COUNTER];
-    } else {
-        last = __atomic_load_n(&hpet_last, __ATOMIC_RELAXED);
-        do {
-            now = (uint32_t)hpet_base[HPET_COUNTER] | (last & ~0xFFFFFFFFULL);
-            if (now < last) now += 1ULL << 32;
-        } while (!__atomic_compare_exchange_n(&hpet_last, &last, now, 0,
-                                             __ATOMIC_RELAXED, __ATOMIC_RELAXED));
-    }
+    now = hpet_wide ? hpet_base[HPET_COUNTER] : hpet_sample_narrow();
     return (uint64_t)((__uint128_t)now * hpet_period_fs / 1000000ULL);
 }

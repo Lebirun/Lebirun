@@ -362,6 +362,7 @@ static pid_t __attribute__((optimize("Oz"))) task_fork_locked(
     child->all_next = all_tasks_head;
     if (all_tasks_head) all_tasks_head->all_prev = child;
     all_tasks_head = child;
+    if (!child->thread) __atomic_add_fetch(&task_processes_created, 1, __ATOMIC_RELAXED);
     if (owns_child_pd) task_vm_fork_generation++;
     add_task_to_runqueue(child);
     unlock_scheduler();

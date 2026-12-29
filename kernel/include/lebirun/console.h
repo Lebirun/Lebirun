@@ -39,6 +39,13 @@ typedef struct {
     uint64_t scroll_top;
     uint64_t scroll_bottom;
     uint8_t cursor_visible;
+    uint8_t wrap_pending;
+    uint8_t saved_wrap_pending;
+    uint8_t alt_saved_wrap_pending;
+    uint8_t saved_ansi_fg;
+    uint8_t saved_ansi_bg;
+    uint8_t saved_ansi_bold;
+    uint8_t saved_ansi_reverse;
 
     uint64_t saved_cursor_x;
     uint64_t saved_cursor_y;

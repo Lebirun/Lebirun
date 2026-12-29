@@ -7,65 +7,59 @@ extern void ext4_mark_block_dirty(ext4_fs_t *fs, uint64_t block);
 extern void ext4_mark_inode_dirty(ext4_inode_cache_t *ic);
 
 int ext4_dir_lookup(ext4_fs_t *fs, uint32_t dir_ino, const char *name, uint32_t *result_ino) {
-    if (!name || !result_ino) {
-        return -1;
-    }
+    ext4_inode_cache_t *ic;
+    ext4_dir_entry_t *entry;
+    uint64_t dir_size, offset, phys_block;
+    uint32_t block_off;
+    size_t name_len;
+    uint8_t *block;
+    int result;
 
-    ext4_inode_cache_t *ic = ext4_get_inode(fs, dir_ino);
-    if (!ic) {
-        return -1;
-    }
-
+    if (!name || !result_ino) return -22;
+    ic = ext4_get_inode(fs, dir_ino);
+    if (!ic) return -5;
     if ((ic->inode.i_mode & 0xF000) != EXT4_S_IFDIR) {
         ext4_release_inode(ic);
-        return -1;
+        return -20;
     }
 
-    uint64_t dir_size = ext4_inode_get_size(&ic->inode);
-    uint64_t offset = 0;
-    size_t name_len = strlen(name);
-
+    dir_size = ext4_inode_get_size(&ic->inode);
+    offset = 0;
+    name_len = strlen(name);
+    result = -2;
     while (offset < dir_size) {
-        uint64_t block_num = offset / fs->block_size;
-        uint32_t block_off = offset % fs->block_size;
-
-        uint64_t phys_block = ext4_inode_get_block(fs, &ic->inode, block_num);
-        if (phys_block == 0) {
-            break;
-        }
-
-        uint8_t *block = ext4_get_block(fs, phys_block);
+        phys_block = ext4_inode_get_block(fs, &ic->inode, offset / fs->block_size);
+        block = phys_block ? ext4_get_block(fs, phys_block) : NULL;
         if (!block) {
+            result = -5;
             break;
         }
-
+        block_off = offset % fs->block_size;
         while (block_off < fs->block_size && offset < dir_size) {
-            ext4_dir_entry_t *entry = (ext4_dir_entry_t *)(block + block_off);
-
-            if (entry->rec_len == 0) {
-                ext4_release_block(fs, phys_block);
-                ext4_release_inode(ic);
-                return -1;
+            if (fs->block_size - block_off < 8 || dir_size - offset < 8) {
+                result = -5;
+                break;
             }
-
-            if (entry->inode != 0 && entry->name_len == name_len) {
-                if (memcmp(entry->name, name, name_len) == 0) {
-                    *result_ino = entry->inode;
-                    ext4_release_block(fs, phys_block);
-                    ext4_release_inode(ic);
-                    return 0;
-                }
+            entry = (ext4_dir_entry_t *)(block + block_off);
+            if (entry->rec_len < 8 || entry->rec_len > fs->block_size - block_off ||
+                entry->rec_len > dir_size - offset || entry->name_len > entry->rec_len - 8) {
+                result = -5;
+                break;
             }
-
+            if (entry->inode && entry->name_len == name_len &&
+                !memcmp(entry->name, name, name_len)) {
+                *result_ino = entry->inode;
+                result = 0;
+                break;
+            }
             offset += entry->rec_len;
             block_off += entry->rec_len;
         }
-
         ext4_release_block(fs, phys_block);
+        if (result != -2) break;
     }
-
     ext4_release_inode(ic);
-    return -1;
+    return result;
 }
 
 int ext4_dir_iterate(ext4_fs_t *fs, uint32_t dir_ino, int (*callback)(ext4_dir_entry_t *, void *), void *ctx) {

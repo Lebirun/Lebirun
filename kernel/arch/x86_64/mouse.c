@@ -17,6 +17,7 @@
 static uint8_t mouse_cycle = 0;
 static int8_t mouse_bytes[4];
 static uint32_t mouse_packet_size = 3;
+static uint8_t mouse_device_id;
 static uint8_t *ring_buffer;
 static volatile uint32_t ring_head = 0;
 static volatile uint32_t ring_tail = 0;
@@ -137,6 +138,7 @@ void mouse_handler(registers_t *regs) {
     int complete;
     uint8_t buttons;
     int8_t wheel;
+    int dx, dy, cx, cy;
 
     (void)regs;
 
@@ -146,7 +148,10 @@ void mouse_handler(registers_t *regs) {
 
     data = inb(PS2_DATA_PORT);
 
-    if (mouse_usb_recent && mouse_usb_recent()) return;
+    if (mouse_usb_recent && mouse_usb_recent()) {
+        mouse_cycle = 0;
+        return;
+    }
 
     complete = 0;
     switch (mouse_cycle) {
@@ -178,11 +183,20 @@ void mouse_handler(registers_t *regs) {
 
     if (!complete) return;
     buttons = (uint8_t)(mouse_bytes[0] & 0x07);
+    if (mouse_device_id == 4) buttons |= ((uint8_t)mouse_bytes[3] & 0x30) >> 1;
+    dx = (uint8_t)mouse_bytes[1] - ((mouse_bytes[0] & 0x10) ? 256 : 0);
+    dy = (uint8_t)mouse_bytes[2] - ((mouse_bytes[0] & 0x20) ? 256 : 0);
     wheel = mouse_packet_size == 4 ? mouse_bytes[3] & 0x0F : 0;
     if (wheel & 0x08) wheel -= 16;
-    mouse_inject_packet(buttons, mouse_bytes[1], mouse_bytes[2],
-                        mouse_bytes[3], mouse_packet_size == 4);
-    evdev_mouse_packet(buttons, mouse_bytes[1], mouse_bytes[2], wheel);
+    evdev_mouse_packet(buttons, dx, dy, wheel);
+    do {
+        cx = dx > 127 ? 127 : dx < -128 ? -128 : dx;
+        cy = dy > 127 ? 127 : dy < -128 ? -128 : dy;
+        mouse_inject_packet(buttons, cx, cy, wheel, mouse_packet_size == 4);
+        wheel = 0;
+        dx -= cx;
+        dy -= cy;
+    } while (dx || dy);
 }
 
 void mouse_open(void) {
@@ -256,6 +270,7 @@ void KERNEL_INIT mouse_init(void) {
     ring_capacity = 0;
     mouse_cycle = 0;
     mouse_packet_size = 3;
+    mouse_device_id = 0;
 
     flags = mouse_irqsave();
     if (inb(PS2_STATUS_PORT) == 0xFF) {
@@ -285,8 +300,10 @@ void KERNEL_INIT mouse_init(void) {
     ps2_mouse_cmd(80);
     if (ps2_mouse_cmd(0xF2) == 0xFA && ps2_wait_output() == 0) {
         device_id = inb(PS2_DATA_PORT);
-        if (device_id == 3 || device_id == 4)
+        if (device_id == 3 || device_id == 4) {
+            mouse_device_id = device_id;
             mouse_packet_size = 4;
+        }
     }
     ps2_mouse_cmd(0xF4);
     mouse_irqrestore(flags);

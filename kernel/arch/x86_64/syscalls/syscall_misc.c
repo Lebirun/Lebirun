@@ -1446,8 +1446,9 @@ static int sys_sched_getaffinity(int pid, int len, const char *mask_ptr) {
     int ret;
     task_t *target;
 
-    if (len < 4) return -EINVAL;
+    if (len < 4 || (uint64_t)len * 8 < (uint64_t)cpu_count) return -EINVAL;
     if (len <= 8) {
+        if (len != 4 && len != 8) return -EINVAL;
         target = sched_target(pid);
         if (!target) return -ESRCH;
         if (len >= 8) {
@@ -1572,17 +1573,18 @@ struct tms {
 
 static int64_t sys_times(struct tms *buf) {
     struct tms value;
+    task_usage_t usage;
     uint64_t frequency;
 
     memset(&value, 0, sizeof(value));
     frequency = pit_freq ? pit_freq : 1000;
-    if (current_task) {
-        value.tms_utime = (long)(current_task->utime * 100 / frequency);
-        value.tms_stime = (long)(current_task->stime * 100 / frequency);
-        value.tms_cutime =
-            (long)(current_task->child_utime * 100 / frequency);
-        value.tms_cstime =
-            (long)(current_task->child_stime * 100 / frequency);
+    if (current_task && task_get_usage(0, 0, 0, &usage) == 0) {
+        value.tms_utime = (long)(usage.utime * 100 / frequency);
+        value.tms_stime = (long)(usage.stime * 100 / frequency);
+    }
+    if (current_task && task_get_usage(0, 0, 1, &usage) == 0) {
+        value.tms_cutime = (long)(usage.utime * 100 / frequency);
+        value.tms_cstime = (long)(usage.stime * 100 / frequency);
     }
     if (buf && copy_to_user(buf, &value, sizeof(value)) < 0)
         return -EFAULT;

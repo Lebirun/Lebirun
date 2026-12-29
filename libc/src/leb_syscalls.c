@@ -172,6 +172,13 @@ int fb_set_mode(unsigned int width, unsigned int height, unsigned int refresh_ra
         (long)height, (long)refresh_rate);
 }
 
+int fb_set_mode_bpp(unsigned int width, unsigned int height, unsigned int refresh_rate,
+    unsigned int bpp)
+{
+    return (int)leb_syscall4(LEB_SYSCALL_FB_SET_MODE_BPP, (long)width,
+        (long)height, (long)refresh_rate, (long)bpp);
+}
+
 int fb_getinfo_detailed(unsigned int *width, unsigned int *height, unsigned int *bpp, unsigned int *refresh_rate)
 {
     unsigned int info[4];

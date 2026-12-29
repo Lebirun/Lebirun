@@ -84,7 +84,7 @@ void iso9660_init(uint64_t mod_start, uint64_t mod_end) {
     iso_ctx.read_priv = NULL;
 
     root_de = (iso9660_dirent_t *)pvd->root_dir_entry;
-    iso_ctx.root_extent = read_le32(root_de->extent_location.le);
+    iso_ctx.root_extent = (uint64_t)read_le32(root_de->extent_location.le) + root_de->ext_attr_length;
     iso_ctx.root_length = read_le32(root_de->data_length.le);
 
     iso_initialized = 1;
@@ -172,7 +172,7 @@ static int iso9660_init_ctx_device(iso9660_context_t *ctx, iso9660_read_fn read_
     ctx->read_priv = priv;
 
     root_de = (iso9660_dirent_t *)pvd->root_dir_entry;
-    ctx->root_extent = read_le32(root_de->extent_location.le);
+    ctx->root_extent = (uint64_t)read_le32(root_de->extent_location.le) + root_de->ext_attr_length;
     ctx->root_length = read_le32(root_de->data_length.le);
 
     return 0;
@@ -189,7 +189,7 @@ int iso9660_init_device(iso9660_read_fn read_fn, void *priv) {
 }
 
 static vfs_node_t *iso_create_vfs_node(iso9660_context_t *ctx, const char *name,
-                                        uint32_t extent_lba,
+                                        uint64_t extent_lba,
                                         uint32_t data_length, uint8_t flags, size_t extra_count) {
     iso9660_vfs_node_t *inode;
 
@@ -233,7 +233,7 @@ static uint64_t iso_vfs_read(vfs_node_t *node, uint64_t offset, uint64_t size,
                               uint8_t *buffer) {
     iso9660_vfs_node_t *inode;
     uint64_t extent_size;
-    uint64_t lba;
+    uint64_t lba, unit, stride, within, chunk;
     uint64_t done;
     uint64_t amount;
     size_t i;
@@ -252,10 +252,20 @@ static uint64_t iso_vfs_read(vfs_node_t *node, uint64_t offset, uint64_t size,
         }
         amount = extent_size - offset;
         if (amount > size - done) amount = size - done;
-        if (iso_read_data(inode->ctx, lba * inode->ctx->block_size + offset,
-                          amount, buffer + done) < 0)
-            return done ? done : (uint64_t)-5;
-        done += amount;
+        unit = (i ? inode->extra[i - 1].unit : inode->unit) * (uint64_t)inode->ctx->block_size;
+        stride = unit + (i ? inode->extra[i - 1].gap : inode->gap) *
+                        (uint64_t)inode->ctx->block_size;
+        while (amount) {
+            within = unit ? offset % unit : offset;
+            chunk = unit && unit - within < amount ? unit - within : amount;
+            if (iso_read_data(inode->ctx, lba * inode->ctx->block_size +
+                              (unit ? offset / unit * stride : 0) + within,
+                              chunk, buffer + done) < 0)
+                return done ? done : (uint64_t)-5;
+            offset += chunk;
+            amount -= chunk;
+            done += chunk;
+        }
         offset = 0;
     }
     return done;
@@ -352,7 +362,7 @@ static dirent_t *iso_vfs_readdir(vfs_node_t *node, uint64_t index) {
         if (index--) continue;
         iso_name_to_lower(record->name, record->name_length, name, sizeof(name));
         if (vfs_dirent_set_name(&iso_dirent, name) != 0) break;
-        iso_dirent.inode = read_le32(record->extent_location.le);
+        iso_dirent.inode = (uint64_t)read_le32(record->extent_location.le) + record->ext_attr_length;
         iso_dirent.type = (record->file_flags & ISO9660_DE_FLAG_DIRECTORY) ?
                           VFS_DIRECTORY : VFS_FILE;
         kfree(data);
@@ -389,18 +399,24 @@ static vfs_node_t *iso_vfs_finddir(vfs_node_t *node, const char *name) {
         iso_name_to_lower(record->name, record->name_length, entry_name, sizeof(entry_name));
         if (strcmp(entry_name, name)) continue;
         child = iso_create_vfs_node(directory->ctx, entry_name,
-                                    read_le32(record->extent_location.le),
+                                    (uint64_t)read_le32(record->extent_location.le) +
+                                    record->ext_attr_length,
                                     read_le32(record->data_length.le),
                                     record->file_flags, extra);
         if (!child) break;
         inode = child->private_data;
+        inode->unit = record->file_unit_size;
+        inode->gap = record->interleave_gap;
         child->length = total;
         child->flags |= VFS_DYNAMIC | VFS_EMBEDDED;
         child->parent = node;
         vfs_open(node, 0);
         for (i = 0; i < extra; i++) {
             record = iso_next_record(directory->ctx, data, directory->data_length, &next_extent);
-            inode->extra[i].lba = read_le32(record->extent_location.le);
+            inode->extra[i].lba = (uint64_t)read_le32(record->extent_location.le) +
+                                  record->ext_attr_length;
+            inode->extra[i].unit = record->file_unit_size;
+            inode->extra[i].gap = record->interleave_gap;
             inode->extra[i].length = read_le32(record->data_length.le);
         }
         break;

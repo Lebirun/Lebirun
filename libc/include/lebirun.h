@@ -39,6 +39,8 @@ int fb_getinfo(unsigned int *width, unsigned int *height, unsigned int *bpp,
 int fb_clear(void);
 int fb_set_mode(unsigned int width, unsigned int height,
 	unsigned int refresh_rate);
+int fb_set_mode_bpp(unsigned int width, unsigned int height,
+	unsigned int refresh_rate, unsigned int bpp);
 int fb_getinfo_detailed(unsigned int *width, unsigned int *height,
 	unsigned int *bpp, unsigned int *refresh_rate);
 int fb_getcaps(unsigned int *words, unsigned int count);

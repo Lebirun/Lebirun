@@ -36,28 +36,32 @@ static int sys_fb_clear(int unused1, const char *unused2, int unused3) {
     return 0;
 }
 
-static int sys_fb_set_mode(int width, const char *height_ptr, int refresh_rate) {
-    uint64_t height;
+static int sys_fb_set_mode_bpp(uint64_t width, uint64_t height, uint64_t refresh_rate,
+                               uint64_t bpp) {
     int result;
     framebuffer_t *fb;
     struct kernel_winsize previous;
     struct kernel_winsize size;
     int ci;
 
-    height = (uint64_t)(uintptr_t)height_ptr;
-
-    if (width <= 0 || height <= 0) {
+    if (!width || !height) {
         return -EINVAL;
     }
 
     fb = fb_get();
     previous = (struct kernel_winsize){fb->rows, fb->cols, fb->width, fb->height};
-    result = fb_set_mode((uint64_t)width, height, (uint64_t)refresh_rate);
+    result = fb_set_mode(width, height, refresh_rate, bpp);
     if (result) return result;
     size = (struct kernel_winsize){fb->rows, fb->cols, fb->width, fb->height};
     if (memcmp(&size, &previous, sizeof(size)) != 0)
         for (ci = 0; ci < tty_count; ci++) tty_set_winsize(ci, &size);
     return 0;
+}
+
+static int sys_fb_set_mode(int width, const char *height_ptr, int refresh_rate) {
+    if (width <= 0) return -EINVAL;
+    return sys_fb_set_mode_bpp((uint64_t)width, (uint64_t)(uintptr_t)height_ptr,
+                               (uint64_t)refresh_rate, 0);
 }
 
 static int sys_fb_get_detailed_info(uint64_t info_ptr, const char *unused1,
@@ -119,6 +123,7 @@ void syscalls_fb_init(void) {
     syscall_table_set(SYSCALL_FB_GETINFO, (void *)(sys_fb_getinfo));
     syscall_table_set(SYSCALL_FB_CLEAR, (void *)(sys_fb_clear));
     syscall_table_set(SYSCALL_FB_SET_MODE, (void *)(sys_fb_set_mode));
+    syscall_table_set(SYSCALL_FB_SET_MODE_BPP, (void *)(sys_fb_set_mode_bpp));
     syscall_table_set(SYSCALL_FB_GET_DETAILED_INFO, (void *)(sys_fb_get_detailed_info));
     syscall_table_set(SYSCALL_FB_GET_CAPS, (void *)(sys_fb_get_caps));
 }

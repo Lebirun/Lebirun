@@ -163,10 +163,14 @@ void terminal_writestring(const char* data) {
 }
 
 int KERNEL_EARLY_INIT terminal_load_psf_font(const void *data, size_t size) {
+    psf_font_t font;
+
     if (!use_framebuffer) {
         return -1;
     }
-    if (psf_load(data, size, &loaded_font) == 0) {
+    if (psf_load(data, size, &font) == 0) {
+        psf_free(&loaded_font);
+        loaded_font = font;
         fb_set_font(&loaded_font);
         return 0;
     }
@@ -175,6 +179,7 @@ int KERNEL_EARLY_INIT terminal_load_psf_font(const void *data, size_t size) {
 
 int KERNEL_EARLY_INIT terminal_load_embedded_font(const void *glyphs, size_t size) {
     if (!use_framebuffer || !glyphs || size != 4096) return -1;
+    psf_free(&loaded_font);
     loaded_font.version = 1;
     loaded_font.width = 8;
     loaded_font.height = 16;

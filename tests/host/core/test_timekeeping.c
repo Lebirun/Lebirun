@@ -1,3 +1,4 @@
+#include <lebirun/hpet.h>
 #include <lebirun/pit.h>
 #include <lebirun/rtc.h>
 #include <lebirun/task.h>
@@ -6,7 +7,18 @@
 #include "host.h"
 
 static uint64_t uptime_us = 100000;
+static uint64_t hpet_ns;
 static int notifications;
+
+int hpet_available(void)
+{
+    return hpet_ns != 0;
+}
+
+uint64_t hpet_get_ns(void)
+{
+    return hpet_ns;
+}
 
 uint64_t pit_get_uptime_us(void)
 {
@@ -35,6 +47,10 @@ static void test_monotonic_and_boottime(void)
     uptime_us += 125;
     assert(timekeeping_get_ns(TIMEKEEPING_CLOCK_BOOTTIME, &ns) == 0 && ns == 100125000);
     assert(timekeeping_get_ns(TIMEKEEPING_CLOCK_MONOTONIC_RAW, &ns) == 0 && ns == 100125000);
+    hpet_ns = 100125042;
+    assert(timekeeping_get_ns(TIMEKEEPING_CLOCK_MONOTONIC, &ns) == 0 && ns == hpet_ns);
+    hpet_ns = 0;
+    assert(timekeeping_monotonic_ns() == 100125000);
     assert(timekeeping_get_ns(-1, &ns) == -1);
     assert(timekeeping_get_ns(TIMEKEEPING_CLOCK_REALTIME, NULL) == -1);
 }

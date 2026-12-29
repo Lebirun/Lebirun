@@ -157,8 +157,8 @@ static void test_fat_long_names_and_alias_collisions(void)
     assert(fat_mount_fs(&fs, DISK_INDEX, PARTITION_START) == 0);
     entry.raw[11] = FAT_ATTR_ARCHIVE;
     entry.raw[28] = 23;
-    assert(fat_dir_create(&fs, 0, 1, name, entry.raw, NULL, NULL) == 0);
-    assert(fat_dir_create(&fs, 0, 1, other, entry.raw, NULL, NULL) == 0);
+    assert(fat_dir_create(&fs, 0, 1, name, entry.raw, NULL) == 0);
+    assert(fat_dir_create(&fs, 0, 1, other, entry.raw, NULL) == 0);
     assert(fat_dir_lookup(&fs, 0, 1, "LEBIRUN regression notes.txt", &first) == 0);
     assert(fat_dir_lookup(&fs, 0, 1, other, &second) == 0);
     assert(first.start < first.idx && second.start < second.idx);
@@ -230,6 +230,8 @@ static void test_fat_vfs_rename_into_directory(void)
     vfs_node_t *root;
     vfs_node_t *dir;
     vfs_node_t *file;
+    vfs_node_t *replaced;
+    uint8_t prior = 0x31;
     uint8_t value = 0x5a;
     uint8_t output;
 
@@ -243,14 +245,21 @@ static void test_fat_vfs_rename_into_directory(void)
     assert(file && file->write(file, 0, 1, &value) == 1);
     file->close(file);
     assert(dir->ops->create(dir, "two.txt", 0644) == 0);
+    replaced = dir->finddir(dir, "two.txt");
+    assert(replaced && replaced->write(replaced, 0, 1, &prior) == 1);
     assert(root->ops->rename(root, "one.txt", dir, "two.txt", VFS_RENAME_NOREPLACE) == -EEXIST);
     assert(root->ops->rename(root, "one.txt", dir, "two.txt", 0) == 0);
     assert(!root->finddir(root, "one.txt"));
+    assert(replaced->read(replaced, 0, 1, &output) == 1 && output == prior);
+    replaced->close(replaced);
     file = dir->finddir(dir, "two.txt");
     assert(file && file->read(file, 0, 1, &output) == 1 && output == value);
-    file->close(file);
     assert(root->ops->unlink(root, "docs") == -ENOTEMPTY);
     assert(dir->ops->unlink(dir, "two.txt") == 0);
+    assert(!dir->finddir(dir, "two.txt"));
+    assert(file->read(file, 0, 1, &output) == 1 && output == value);
+    assert(file->write(file, 10, 0, &value) == 0 && file->length == 1);
+    file->close(file);
     dir->close(dir);
     assert(root->ops->unlink(root, "docs") == 0);
     assert(registered->unmount(root) == 0);

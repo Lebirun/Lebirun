@@ -136,7 +136,12 @@ int syscall_mkdirat(int dirfd, const char *pathname, int mode) {
     kfree(parent_path);
     if (!parent) {
         kfree(dirname);
-        return -ENOENT;
+        return result;
+    }
+    if (VFS_GET_TYPE(parent->flags) != VFS_DIRECTORY) {
+        vfs_unpin(parent);
+        kfree(dirname);
+        return -ENOTDIR;
     }
     if (vfs_get_mount_flags_for_node(parent) & VFS_MS_RDONLY) {
         vfs_unpin(parent);
@@ -183,7 +188,12 @@ static int sys_mknodat(int dirfd, const char *pathname, int mode,
     kfree(parent_path);
     if (!parent) {
         kfree(name);
-        return -ENOENT;
+        return result;
+    }
+    if (VFS_GET_TYPE(parent->flags) != VFS_DIRECTORY) {
+        vfs_unpin(parent);
+        kfree(name);
+        return -ENOTDIR;
     }
     if (vfs_get_mount_flags_for_node(parent) & VFS_MS_RDONLY) {
         vfs_unpin(parent);

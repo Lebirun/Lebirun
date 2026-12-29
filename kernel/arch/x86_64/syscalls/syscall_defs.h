@@ -512,6 +512,7 @@ int syscall_faccessat(int dirfd, const char *path, int mode);
 #define SYSCALL_EXIT_GROUP 362
 #define SYSCALL_SHM_UNLINK 363
 #define SYSCALL_VFS_UMOUNT2 364
+#define SYSCALL_FB_SET_MODE_BPP 365
 #define SYSCALL_PREADV 10035
 #define SYSCALL_PWRITEV 10036
 #define SYSCALL_PWRITEV2 10057

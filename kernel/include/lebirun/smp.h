@@ -63,6 +63,8 @@ typedef struct cpu_info {
     task_t *rq_tail;
     uint8_t *fault_stack;
     uint8_t *nmi_stack;
+    char vendor[13];
+    uint32_t cpu_signature;
 } cpu_info_t;
 
 extern volatile uint32_t *lapic_base;

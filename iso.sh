@@ -12,10 +12,10 @@ done
 
 . ./build.sh
 build_output_init "$0" "$@"
-./build.sh $BUILD_ARGS
 
-TOTAL_STEPS=5
-CURRENT_STEP=0
+CURRENT_STEP=$(. ./config.sh; build_step_count)
+TOTAL_STEPS=$((CURRENT_STEP + 5))
+BUILD_STATUS_STEPS=$TOTAL_STEPS ./build.sh $BUILD_ARGS
 
 stage_start "Preparing ISO directory"
 rm -f isodir/boot/initrd.img isodir/boot/lebirun.kernel isodir/boot/rootfs.squashfs
@@ -24,6 +24,7 @@ mkdir -p isodir/boot/grub
 if [ -f initrd.img ]; then
     cp initrd.img isodir/boot/initrd.img
 fi
+stage_progress 1 2
 
 KERNEL_BIN="sysroot/boot/lebirun.kernel"
 if [ ! -f "$KERNEL_BIN" ]; then
@@ -67,6 +68,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 cp -a "$GRUB_DIRECTORY/." "$GRUB_ISO_DIRECTORY/"
 printf '%s\n' part_msdos > "$GRUB_ISO_DIRECTORY/partmap.lst"
+stage_progress 1 4
 
 cat > "$EFI_WORK_DIRECTORY/early.cfg" << EOF
 search --set=root --file /boot/grub/grub.cfg
@@ -98,6 +100,7 @@ if [ -n "$EFI_MODULE_DIR" ] && command -v grub-mkimage >/dev/null 2>&1 && comman
         printf "\033[0;33mWarning: EFI image build failed; building BIOS-only ISO.\033[0m\n"
     fi
 fi
+stage_progress 2 4
 
 if [ -n "$EFI_MODULE_DIR" ] && command -v grub-mkimage >/dev/null 2>&1; then
     if grub-mkimage -O x86_64-efi -d "$EFI_MODULE_DIR" -o "$EFI_WORK_DIRECTORY/BOOTX64DISK.EFI" -p /boot/grub -c "$EFI_WORK_DIRECTORY/early.cfg" efi_gop normal multiboot2 fat ext2 part_msdos part_gpt configfile search search_label; then
@@ -107,6 +110,7 @@ if [ -n "$EFI_MODULE_DIR" ] && command -v grub-mkimage >/dev/null 2>&1; then
         printf "\033[0;33mWarning: disk EFI image build failed; UEFI disk installs will lack a bootloader.\033[0m\n"
     fi
 fi
+stage_progress 3 4
 
 if [ "$HYBRID" -eq 1 ]; then
     GRUB_MODULES="xzio multiboot2 biosdisk part_msdos part_gpt iso9660"

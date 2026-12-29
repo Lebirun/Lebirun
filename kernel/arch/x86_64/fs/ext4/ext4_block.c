@@ -1086,9 +1086,14 @@ int ext4_free_blocks(ext4_fs_t *fs, uint64_t block, uint64_t count) {
             bitmap[i / 8] &= (uint8_t)~(1u << (i % 8));
         ext4_bitmap_csum(fs, &desc, bitmap, 0);
         ext4_set_group_free_blocks(fs, &desc, ext4_group_free_blocks(fs, &desc) + n);
+        if (ext4_write_group_desc(fs, group, &desc) != 0) {
+            for (i = bit; i < bit + n; i++)
+                bitmap[i / 8] |= (uint8_t)(1u << (i % 8));
+            ext4_release_block(fs, bitmap_block);
+            return -1;
+        }
         ext4_mark_block_dirty(fs, bitmap_block);
         ext4_release_block(fs, bitmap_block);
-        if (ext4_write_group_desc(fs, group, &desc) != 0) return -1;
         super_free = ext4_super_free_blocks(fs);
         ext4_set_super_free_blocks(fs, super_free + n);
         fs->super_dirty = true;

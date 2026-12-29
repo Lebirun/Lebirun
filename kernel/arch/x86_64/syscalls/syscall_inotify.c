@@ -9,6 +9,7 @@
 #define INOTIFY_ALL_EVENTS 0x00000fffu
 #define INOTIFY_MASK_ADD 0x20000000
 #define INOTIFY_MASK_CREATE 0x10000000
+#define INOTIFY_UNMOUNT 0x00002000U
 #define INOTIFY_IGNORED 0x00008000
 #define INOTIFY_MOVED_FROM 0x00000040U
 #define INOTIFY_MOVED_TO 0x00000080U
@@ -570,6 +571,8 @@ static void inotify_invalidate(vfs_node_t *node, vfs_mount_t *mount) {
                 if (node && ((*link)->mask & INOTIFY_DELETE_SELF))
                     queued |= inotify_queue(instance, (*link)->wd,
                                              INOTIFY_DELETE_SELF, NULL, 0);
+                if (mount) queued |= inotify_queue(instance, (*link)->wd,
+                                                   INOTIFY_UNMOUNT, NULL, 0);
                 queued |= inotify_detach_watch(instance, link, &detached);
             } else {
                 link = &(*link)->next;

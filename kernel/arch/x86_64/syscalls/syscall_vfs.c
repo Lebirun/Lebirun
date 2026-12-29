@@ -826,14 +826,14 @@ struct statfs_kernel {
 #define PROCFS_MAGIC    0x9FA0
 #define DEVFS_MAGIC     0x1373
 
-static void fill_statfs(vfs_node_t *node, struct statfs_kernel *buf) {
+static int fill_statfs(vfs_node_t *node, struct statfs_kernel *buf) {
     vfs_statfs_t st;
     const char *fsname;
     extern int ramfs_get_stats(ramfs_stats_t *stats);
     vfs_mount_t *best;
     vfs_mount_t *mount;
     int i;
-    int mount_count;
+    int mount_count, error;
     uint64_t total_kb;
     ramfs_stats_t rs;
     uint64_t used;
@@ -863,17 +863,17 @@ static void fill_statfs(vfs_node_t *node, struct statfs_kernel *buf) {
 
     if (best && best->fs_type && best->fs_type->statfs) {
         memset(&st, 0, sizeof(st));
-        if (best->fs_type->statfs(best->root, &st) == 0) {
-            buf->f_type = st.type;
-            buf->f_bsize = st.bsize;
-            buf->f_frsize = st.bsize;
-            buf->f_blocks = st.blocks;
-            buf->f_bfree = st.bfree;
-            buf->f_bavail = st.bfree > st.reserved ? st.bfree - st.reserved : 0;
-            buf->f_files = st.files;
-            buf->f_ffree = st.ffree;
-            return;
-        }
+        error = best->fs_type->statfs(best->root, &st);
+        if (error) return error < 0 ? error : -EIO;
+        buf->f_type = st.type;
+        buf->f_bsize = st.bsize;
+        buf->f_frsize = st.bsize;
+        buf->f_blocks = st.blocks;
+        buf->f_bfree = st.bfree;
+        buf->f_bavail = st.bfree > st.reserved ? st.bfree - st.reserved : 0;
+        buf->f_files = st.files;
+        buf->f_ffree = st.ffree;
+        return 0;
     }
 
     if (strcmp(fsname, "ramfs") == 0 || strcmp(fsname, "overlayfs") == 0) {
@@ -890,7 +890,7 @@ static void fill_statfs(vfs_node_t *node, struct statfs_kernel *buf) {
             buf->f_bavail = buf->f_bfree;
             buf->f_files = rs.file_count + rs.dir_count + 1000;
             buf->f_ffree = 1000;
-            return;
+            return 0;
         }
     }
 
@@ -902,29 +902,21 @@ static void fill_statfs(vfs_node_t *node, struct statfs_kernel *buf) {
         buf->f_blocks = (uint64_t)total_kb * 1024 / 4096;
         buf->f_bfree = buf->f_blocks;
         buf->f_bavail = buf->f_blocks;
-        return;
+        return 0;
     }
 
     if (strcmp(fsname, "devfs") == 0) {
-        total_kb = pfa_get_usable_ram_kb();
         buf->f_type = DEVFS_MAGIC;
         buf->f_bsize = 4096;
         buf->f_frsize = 4096;
-        buf->f_blocks = (uint64_t)total_kb * 1024 / 4096;
-        buf->f_bfree = buf->f_blocks;
-        buf->f_bavail = buf->f_blocks;
-        return;
+        return 0;
     }
 
     if (strcmp(fsname, "sysfs") == 0) {
-        total_kb = pfa_get_usable_ram_kb();
         buf->f_type = 0x62656572;
         buf->f_bsize = 4096;
         buf->f_frsize = 4096;
-        buf->f_blocks = (uint64_t)total_kb * 1024 / 4096;
-        buf->f_bfree = buf->f_blocks;
-        buf->f_bavail = buf->f_blocks;
-        return;
+        return 0;
     }
 
     buf->f_type = 0;
@@ -933,6 +925,7 @@ static void fill_statfs(vfs_node_t *node, struct statfs_kernel *buf) {
     buf->f_blocks = 0;
     buf->f_bfree = 0;
     buf->f_bavail = 0;
+    return 0;
 }
 
 static int sys_statfs(uint64_t path_ptr, const char *size_ptr,
@@ -975,8 +968,9 @@ static int sys_statfs(uint64_t path_ptr, const char *size_ptr,
     node = vfs_namei_error(path, 1, &error);
     kfree(path);
     if (!node) return error;
-    fill_statfs(node, &buf);
+    error = fill_statfs(node, &buf);
     vfs_release(node);
+    if (error < 0) return error;
     return copy_to_user((void *)buf_addr, &buf, sizeof(buf)) < 0 ?
            -EFAULT : 0;
 }
@@ -990,6 +984,7 @@ static int sys_fstatfs(int fd, const char *size_ptr, uint64_t buf_ptr_int) {
     vfs_node_t *node;
     int locked;
     unsigned long type;
+    int error;
 
     size = (int)(uintptr_t)size_ptr;
     buf_addr = (uint64_t)buf_ptr_int;
@@ -1020,8 +1015,9 @@ static int sys_fstatfs(int fd, const char *size_ptr, uint64_t buf_ptr_int) {
     if (node) vfs_pin(node);
     task_fd_unlock(locked);
     if (node) {
-        fill_statfs(node, &buf);
+        error = fill_statfs(node, &buf);
         vfs_unpin(node);
+        if (error < 0) return error;
     } else {
         if (!type) return -EBADF;
         memset(&buf, 0, sizeof(buf));

@@ -940,6 +940,22 @@ void smp_stop_other_cpus(void) {
     }
 }
 
+static void smp_read_cpu_id(cpu_info_t *cpu) {
+    uint32_t eax, ebx, ecx, edx;
+
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx),
+                     "=d"(edx) : "a"(0));
+    memcpy(cpu->vendor, &ebx, 4);
+    memcpy(cpu->vendor + 4, &edx, 4);
+    memcpy(cpu->vendor + 8, &ecx, 4);
+    cpu->vendor[12] = '\0';
+    if (eax >= 1) {
+        __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx),
+                         "=d"(edx) : "a"(1));
+        cpu->cpu_signature = eax;
+    }
+}
+
 void ap_main(void);
 extern int pt_temp_prepare_cpu(int cpu);
 
@@ -983,6 +999,7 @@ void ap_main(void) {
     lapic_write(LAPIC_REG_TPR, 0xFF);
 
     if (cpu_idx >= 0) {
+        smp_read_cpu_id(&cpus[cpu_idx]);
         cpus[cpu_idx].active = 1;
         cpus[cpu_idx].scheduler_lock_depth = 0;
         cpus[cpu_idx].sched_saved_rflags = 0;
@@ -1242,6 +1259,7 @@ void KERNEL_INIT smp_init(void) {
     for (i = 0; i < cpu_count; i++)
         cpus[i].self = &cpus[i];
     smp_set_cpu_base(smp_this_cpu());
+    smp_read_cpu_id(smp_this_cpu());
     smp_gs_ready = 1;
 
     ioapic_init();

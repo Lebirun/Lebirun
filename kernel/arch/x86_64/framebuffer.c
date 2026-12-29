@@ -10,6 +10,7 @@
 #include <lebirun/console.h>
 #include <lebirun/io.h>
 #include <lebirun/pit.h>
+#include <errno.h>
 #include <string.h>
 
 extern uint8_t unifont_glyphs_start[];
@@ -63,6 +64,82 @@ static uint8_t rgb_to_vga_index(uint64_t rgb) {
         if (rgb == fb_ansi_intense[i]) return ansi_to_vga[i + 8];
     }
     return 7;
+}
+
+static inline unsigned int fb_pixel_bytes(uint8_t bpp) {
+    return (bpp + 7u) / 8u;
+}
+
+uint32_t fb_palette_color(uint8_t palette_bits, uint8_t index) {
+    uint32_t red, green, blue;
+
+    if (palette_bits == 1) return (index & 1u) ? 0xFFFFFFu : 0;
+    if (palette_bits == 4)
+        return (uint32_t)((index & 8u) ? fb_ansi_intense[index & 7u] : fb_ansi_normal[index & 7u]) & 0xFFFFFFu;
+    red = (index >> 5) * 255u / 7u;
+    green = ((index >> 2) & 7u) * 255u / 7u;
+    blue = (index & 3u) * 85u;
+    return (red << 16) | (green << 8) | blue;
+}
+
+#if CONFIG_DRIVER_VGA
+static void fb_program_palette(uint8_t palette_bits) {
+    unsigned int index;
+    uint32_t rgb;
+
+    outb(0x3C6, 0xFF);
+    outb(0x3C8, 0);
+    for (index = 0; index < 256; index++) {
+        rgb = fb_palette_color(palette_bits, (uint8_t)index);
+        outb(0x3C9, (uint8_t)((rgb >> 18) & 63u));
+        outb(0x3C9, (uint8_t)((rgb >> 10) & 63u));
+        outb(0x3C9, (uint8_t)((rgb >> 2) & 63u));
+    }
+}
+#endif
+
+static uint32_t fb_encode_color(uint32_t rgb) {
+    int r, g, b, dr, dg, db, distance, best_distance;
+    unsigned int i, best;
+    uint32_t entry;
+
+    if (fb.bpp > 16) return rgb;
+    r = (rgb >> 16) & 255u;
+    g = (rgb >> 8) & 255u;
+    b = rgb & 255u;
+    if (fb.bpp == 16) return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+    if (fb.bpp == 15) return ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+    if (fb.palette_bits == 1) return 299 * r + 587 * g + 114 * b >= 128000;
+    if (fb.palette_bits != 4) return (r & 224) | ((g >> 3) & 28) | (b >> 6);
+
+    best = 0;
+    best_distance = 3 * 256 * 256;
+    for (i = 0; i < 16; i++) {
+        entry = fb_palette_color(4, (uint8_t)i);
+        dr = r - (int)((entry >> 16) & 255u);
+        dg = g - (int)((entry >> 8) & 255u);
+        db = b - (int)(entry & 255u);
+        distance = dr * dr + dg * dg + db * db;
+        if (distance < best_distance) {
+            best_distance = distance;
+            best = i;
+        }
+    }
+    return best;
+}
+
+static inline void fb_store_pixel(uint8_t *pixel, unsigned int bytes, uint32_t color) {
+    if (bytes == 4) {
+        *(uint32_t *)pixel = color;
+    } else if (bytes == 3) {
+        pixel[0] = (uint8_t)color;
+        pixel[1] = (uint8_t)(color >> 8);
+        pixel[2] = (uint8_t)(color >> 16);
+    } else if (bytes == 2) {
+        *(uint16_t *)pixel = (uint16_t)color;
+    } else {
+        *pixel = (uint8_t)color;
+    }
 }
 
 static void vga_text_update_cursor(uint64_t x, uint64_t y) {
@@ -266,45 +343,30 @@ static void fb_render_cursor_rows(uint64_t cx, uint64_t cy, int underline) {
     uint64_t bytes_per_line;
     uint64_t byte_idx;
     uint8_t bit;
-    uint32_t color;
+    uint32_t fg, bg, color;
     uint8_t *pixel;
-    uint8_t r;
-    uint8_t g;
-    uint8_t b;
-    uint16_t rgb565;
 
     if (!fb.font || !fb.font->glyphs) return;
     glyph = psf_get_glyph(fb.font, (uint8_t)cursor_char);
     if (!glyph) return;
-    bytes_per_pixel = fb.bpp / 8u;
+    bytes_per_pixel = fb_pixel_bytes(fb.bpp);
     if (bytes_per_pixel == 0) return;
     bytes_per_line = fb.font->bytesperglyph / fb.font->height;
     if (bytes_per_line == 0) bytes_per_line = (fb.font->width + 7) / 8;
     px = cx * fb.font->width;
     py = cy * fb.font->height + fb.font->height - 2;
+    fg = fb_encode_color(cursor_fg);
+    bg = fb_encode_color(cursor_bg);
+    if (fb.palette_bits == 1 && fg == bg && ((cursor_fg ^ cursor_bg) & 0xFFFFFFu)) fg ^= 1u;
     for (row = 0; row < 2; row++) {
         for (col = 0; col < fb.font->width; col++) {
             if (px + col >= hw_width || py + row >= hw_height) continue;
             byte_idx = (fb.font->height - 2 + row) * bytes_per_line + col / 8;
             bit = 7 - (col % 8);
-            color = underline ? cursor_fg :
-                    ((glyph[byte_idx] & (1u << bit)) ? cursor_fg : cursor_bg);
+            color = underline || (glyph[byte_idx] & (1u << bit)) ? fg : bg;
             pixel = (uint8_t *)fb.addr + (py + row) * hw_pitch +
                     (px + col) * bytes_per_pixel;
-            if (fb.bpp == 32)
-                *(uint32_t *)pixel = color;
-            else if (fb.bpp == 24) {
-                pixel[0] = (uint8_t)(color & 0xFF);
-                pixel[1] = (uint8_t)((color >> 8) & 0xFF);
-                pixel[2] = (uint8_t)((color >> 16) & 0xFF);
-            } else if (fb.bpp == 16) {
-                r = (uint8_t)((color >> 16) & 0xFF);
-                g = (uint8_t)((color >> 8) & 0xFF);
-                b = (uint8_t)(color & 0xFF);
-                rgb565 = (uint16_t)(((r >> 3) << 11) |
-                         ((g >> 2) << 5) | (b >> 3));
-                *(uint16_t *)pixel = rgb565;
-            }
+            fb_store_pixel(pixel, bytes_per_pixel, color);
         }
     }
 #if CONFIG_DRIVER_VIRTIO_VGA || CONFIG_DRIVER_VIRTIO_GPU_PCI
@@ -459,57 +521,26 @@ const uint8_t *KERNEL_INIT fb_get_default_font_data(void) {
 }
 
 static void fb_clear_region(uint64_t start_y, uint64_t end_y) {
-    uint64_t bytes_per_pixel;
-    uint64_t line_bytes;
-    uint64_t y;
+    unsigned int bytes_per_pixel;
+    uint64_t line_bytes, y, x;
     uint8_t *row;
-    uint64_t x;
-    uint8_t *p;
-    uint8_t r;
-    uint8_t g;
-    uint8_t b;
-    uint16_t rgb565;
-    uint32_t *p32;
-    uint32_t bg32;
-    
-    bytes_per_pixel = (uint64_t)(fb.bpp / 8u);
-    if (bytes_per_pixel == 0) return;
+    uint32_t color;
+
+    bytes_per_pixel = fb_pixel_bytes(fb.bpp);
+    if (!bytes_per_pixel) return;
     if (end_y > hw_height) end_y = hw_height;
     if (start_y >= end_y) return;
 
     line_bytes = hw_width * bytes_per_pixel;
     if (line_bytes > hw_pitch) line_bytes = hw_pitch;
-
+    color = fb_encode_color((uint32_t)fb.bg_color);
     for (y = start_y; y < end_y; y++) {
         row = (uint8_t *)fb.addr + y * hw_pitch;
-        if (fb.bpp == 32) {
-            if (fb.bg_color == 0) {
-                memset(row, 0, line_bytes);
-            } else {
-                p32 = (uint32_t *)row;
-                bg32 = (uint32_t)fb.bg_color;
-                
-                for (x = 0; x < hw_width; x++) {
-                    p32[x] = bg32;
-                }
-            }
-        } else if (fb.bg_color == 0) {
-            memset(row, 0, line_bytes);
+        if (!color || bytes_per_pixel == 1) {
+            memset(row, (uint8_t)color, line_bytes);
         } else {
-            for (x = 0; x < hw_width; x++) {
-                p = row + x * bytes_per_pixel;
-                if (fb.bpp == 24) {
-                    p[0] = (uint8_t)(fb.bg_color & 0xFF);
-                    p[1] = (uint8_t)((fb.bg_color >> 8) & 0xFF);
-                    p[2] = (uint8_t)((fb.bg_color >> 16) & 0xFF);
-                } else if (fb.bpp == 16) {
-                    r = (uint8_t)((fb.bg_color >> 16) & 0xFF);
-                    g = (uint8_t)((fb.bg_color >> 8) & 0xFF);
-                    b = (uint8_t)(fb.bg_color & 0xFF);
-                    rgb565 = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
-                    *(uint16_t *)p = rgb565;
-                }
-            }
+            for (x = 0; x + bytes_per_pixel <= line_bytes; x += bytes_per_pixel)
+                fb_store_pixel(row + x, bytes_per_pixel, color);
         }
     }
 #if CONFIG_DRIVER_VIRTIO_VGA || CONFIG_DRIVER_VIRTIO_GPU_PCI
@@ -569,6 +600,7 @@ int FB_INIT_SECTION fb_init(uint64_t addr, uint64_t width, uint64_t height,
     fb.pitch = pitch;
     fb.bpp = bpp;
     fb.type = type;
+    fb.palette_bits = 0;
     fb.phys_addr = addr;
     fb.refresh_rate = 60;
     
@@ -615,7 +647,7 @@ int FB_INIT_SECTION fb_init(uint64_t addr, uint64_t width, uint64_t height,
     if (console_is_initialized()) fb_detect_vram();
     hw_height = height;
     hw_pitch = pitch;
-    bytes_per_pixel = (uint64_t)(bpp / 8u);
+    bytes_per_pixel = fb_pixel_bytes(bpp);
     hw_width = bytes_per_pixel ? (pitch / bytes_per_pixel) : width;
     
     is_tty_mode = (type == 0);
@@ -758,7 +790,7 @@ void KERNEL_INIT fb_set_font(psf_font_t *font) {
             }
             console_force_redraw();
         } else if (screen_buffer && screen_buffer_rows > 0 && fb.cols > 0 && fb.rows > 0 && fb_graphical) {
-            bytes_per_pixel = (uint64_t)(fb.bpp / 8u);
+            bytes_per_pixel = fb_pixel_bytes(fb.bpp);
             clear_height = (fb.height < hw_height) ? fb.height : hw_height;
             if (clear_height > 0 && bytes_per_pixel > 0) fb_clear_region(0, clear_height);
             redraw_rows = fb.rows;
@@ -812,7 +844,7 @@ void fb_clear(void) {
         return;
     }
 
-    bytes_per_pixel = (uint64_t)(fb.bpp / 8u);
+    bytes_per_pixel = fb_pixel_bytes(fb.bpp);
     if (bytes_per_pixel == 0) return;
 
     clear_height = (fb.height < hw_height) ? fb.height : hw_height;
@@ -837,15 +869,11 @@ void fb_putpixel(uint64_t x, uint64_t y, uint64_t color) {
     uint64_t offset;
     uint64_t fb_size;
     uint8_t *p;
-    uint8_t r;
-    uint8_t g;
-    uint8_t b;
-    uint16_t rgb565;
 
     if (x >= hw_width || y >= hw_height) {
         return;
     }
-    bytes_per_pixel = (uint64_t)(fb.bpp / 8u);
+    bytes_per_pixel = fb_pixel_bytes(fb.bpp);
     if (bytes_per_pixel == 0) {
         return;
     }
@@ -856,19 +884,7 @@ void fb_putpixel(uint64_t x, uint64_t y, uint64_t color) {
     }
 
     p = (uint8_t *)fb.addr + offset;
-    if (fb.bpp == 32) {
-        *(uint32_t *)p = (uint32_t)color;
-    } else if (fb.bpp == 24) {
-        p[0] = (uint8_t)(color & 0xFF);
-        p[1] = (uint8_t)((color >> 8) & 0xFF);
-        p[2] = (uint8_t)((color >> 16) & 0xFF);
-    } else if (fb.bpp == 16) {
-        r = (uint8_t)((color >> 16) & 0xFF);
-        g = (uint8_t)((color >> 8) & 0xFF);
-        b = (uint8_t)(color & 0xFF);
-        rgb565 = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
-        *(uint16_t *)p = rgb565;
-    }
+    fb_store_pixel(p, bytes_per_pixel, fb_encode_color((uint32_t)color));
 #if CONFIG_DRIVER_VIRTIO_VGA || CONFIG_DRIVER_VIRTIO_GPU_PCI
     virtio_gpu_mark_dirty(x, y, 1, 1);
 #endif
@@ -890,12 +906,7 @@ void fb_putchar(char c, uint64_t cx, uint64_t cy) {
     uint64_t col;
     uint64_t byte_idx;
     uint8_t bit;
-    uint32_t color;
     uint8_t *p;
-    uint8_t r;
-    uint8_t g;
-    uint8_t b;
-    uint16_t rgb565;
     uint8_t uc;
 
     if (!fb_graphical) {
@@ -944,7 +955,7 @@ void fb_putchar(char c, uint64_t cx, uint64_t cy) {
     px = cx * fb.font->width;
     py = cy * fb.font->height;
 
-    bytes_per_pixel = (uint64_t)(fb.bpp / 8u);
+    bytes_per_pixel = fb_pixel_bytes(fb.bpp);
     if (bytes_per_pixel == 0) return;
 
     bytes_per_line = fb.font->bytesperglyph / fb.font->height;
@@ -974,41 +985,16 @@ void fb_putchar(char c, uint64_t cx, uint64_t cy) {
     }
 
     base = (uint8_t *)fb.addr;
-    if (fb.bpp == 32) {
-        for (row = 0; row < fb.font->height; row++) {
-            p = base + (py + row) * hw_pitch + px * bytes_per_pixel;
-            for (col = 0; col < fb.font->width; col++) {
-                byte_idx = row * bytes_per_line + col / 8;
-                bit = 7 - (col % 8);
-                color = (glyph[byte_idx] & (1u << bit)) ? (uint32_t)fb.fg_color : (uint32_t)fb.bg_color;
-                *((uint32_t *)(p + col * bytes_per_pixel)) = color;
-            }
-        }
-    } else if (fb.bpp == 24) {
-        for (row = 0; row < fb.font->height; row++) {
-            p = base + (py + row) * hw_pitch + px * bytes_per_pixel;
-            for (col = 0; col < fb.font->width; col++) {
-                byte_idx = row * bytes_per_line + col / 8;
-                bit = 7 - (col % 8);
-                color = (glyph[byte_idx] & (1u << bit)) ? (uint32_t)fb.fg_color : (uint32_t)fb.bg_color;
-                p[col * bytes_per_pixel] = (uint8_t)(color & 0xFF);
-                p[col * bytes_per_pixel + 1] = (uint8_t)((color >> 8) & 0xFF);
-                p[col * bytes_per_pixel + 2] = (uint8_t)((color >> 16) & 0xFF);
-            }
-        }
-    } else if (fb.bpp == 16) {
-        for (row = 0; row < fb.font->height; row++) {
-            p = base + (py + row) * hw_pitch + px * bytes_per_pixel;
-            for (col = 0; col < fb.font->width; col++) {
-                byte_idx = row * bytes_per_line + col / 8;
-                bit = 7 - (col % 8);
-                color = (glyph[byte_idx] & (1u << bit)) ? (uint32_t)fb.fg_color : (uint32_t)fb.bg_color;
-                r = (uint8_t)((color >> 16) & 0xFF);
-                g = (uint8_t)((color >> 8) & 0xFF);
-                b = (uint8_t)(color & 0xFF);
-                rgb565 = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
-                *((uint16_t *)(p + col * bytes_per_pixel)) = rgb565;
-            }
+    fg = fb_encode_color((uint32_t)fb.fg_color);
+    bg = fb_encode_color((uint32_t)fb.bg_color);
+    if (fb.palette_bits == 1 && fg == bg && ((fb.fg_color ^ fb.bg_color) & 0xFFFFFFu)) fg ^= 1u;
+    for (row = 0; row < fb.font->height; row++) {
+        p = base + (py + row) * hw_pitch + px * bytes_per_pixel;
+        for (col = 0; col < fb.font->width; col++) {
+            byte_idx = row * bytes_per_line + col / 8;
+            bit = 7 - (col % 8);
+            fb_store_pixel(p, bytes_per_pixel, (glyph[byte_idx] & (1u << bit)) ? fg : bg);
+            p += bytes_per_pixel;
         }
     }
 #if CONFIG_DRIVER_VIRTIO_VGA || CONFIG_DRIVER_VIRTIO_GPU_PCI
@@ -1092,7 +1078,7 @@ void fb_scroll(void) {
     line_height = fb.font->height;
     copy_height = (fb.rows - 1) * line_height;
 
-    bytes_per_pixel = (uint64_t)(fb.bpp / 8u);
+    bytes_per_pixel = fb_pixel_bytes(fb.bpp);
     if (bytes_per_pixel == 0) return;
 
     copy_bytes = copy_height * hw_pitch;
@@ -1126,6 +1112,7 @@ void fb_write_char(char c) {
         if (fb.cursor_y >= fb.rows) {
             fb_scroll();
             fb.cursor_y = fb.rows - 1;
+            fb_flush();
         }
         return;
     }
@@ -1283,7 +1270,7 @@ void fb_set_cursor_hidden(int hidden) {
     fb_update_cursor();
 }
 
-int fb_set_mode(uint64_t width, uint64_t height, uint64_t refresh_rate) {
+int fb_set_mode(uint64_t width, uint64_t height, uint64_t refresh_rate, uint64_t bpp) {
     uint64_t font_width;
     uint64_t font_height;
 #if CONFIG_DRIVER_VGA
@@ -1293,8 +1280,11 @@ int fb_set_mode(uint64_t width, uint64_t height, uint64_t refresh_rate) {
     int hw_changed;
     uint64_t new_pitch;
     uint8_t new_bpp;
+    uint8_t palette_bits;
 #if CONFIG_DRIVER_VGA
     uint16_t try_bpps[3];
+    uint16_t scanout_bpp;
+    int mode_result;
     int i;
     uint16_t bpp_try;
     uint64_t candidate_h;
@@ -1332,16 +1322,26 @@ int fb_set_mode(uint64_t width, uint64_t height, uint64_t refresh_rate) {
         return -3;
     }
 
-    if (width == 0 || height == 0) {
+    font_width = (fb.font && fb.font->width) ? fb.font->width : 8;
+    font_height = (fb.font && fb.font->height) ? fb.font->height : 16;
+    if (font_width == 0) font_width = 8;
+    if (font_height == 0) font_height = 16;
+
+    if (width < font_width || height < font_height) {
         return -2;
     }
 
+    if (bpp && bpp != 1 && bpp != 4 && bpp != 8 && bpp != 15 &&
+        bpp != 16 && bpp != 24 && bpp != 32)
+        return -EINVAL;
+    palette_bits = bpp <= 8 ? (uint8_t)bpp : 0;
+
 #if CONFIG_DRIVER_VIRTIO_VGA || CONFIG_DRIVER_VIRTIO_GPU_PCI
     if (virtio_gpu_is_available()) {
+        if (bpp && bpp != 32) return -EOPNOTSUPP;
         old_cols = fb.cols;
         if (virtio_gpu_set_mode(width, height, &virtio_fb_phys) < 0) return -5;
         if (fb_init(virtio_fb_phys, width, height, width * 4, 32, 1) < 0) return -6;
-        if (refresh_rate > 0) fb.refresh_rate = refresh_rate;
         if (console_is_initialized()) {
             if (old_cols != fb.cols) console_rewrap_all(old_cols, fb.cols, fb.rows);
             console_clamp_cursors(fb.cols, fb.rows);
@@ -1353,11 +1353,6 @@ int fb_set_mode(uint64_t width, uint64_t height, uint64_t refresh_rate) {
     }
 #endif
 
-    font_width = (fb.font && fb.font->width) ? fb.font->width : 8;
-    font_height = (fb.font && fb.font->height) ? fb.font->height : 16;
-    if (font_width == 0) font_width = 8;
-    if (font_height == 0) font_height = 16;
-
 #if CONFIG_DRIVER_VGA
     req_width = width;
     req_height = height;
@@ -1368,7 +1363,20 @@ int fb_set_mode(uint64_t width, uint64_t height, uint64_t refresh_rate) {
     new_bpp = fb.bpp;
 
 #if CONFIG_DRIVER_VGA
-    if (bga_is_available()) {
+    if (bpp && (bga_is_available() || vga_is_cirrus())) {
+        if (width > UINT16_MAX || height > UINT16_MAX) return -EOPNOTSUPP;
+        scanout_bpp = palette_bits ? 8 : (uint16_t)bpp;
+        mode_result = -1;
+        if (bga_is_available())
+            mode_result = bga_set_mode((uint16_t)width, (uint16_t)height, scanout_bpp, &new_pitch);
+        if (mode_result && vga_is_cirrus())
+            mode_result = vga_set_mode((uint16_t)width, (uint16_t)height, scanout_bpp, &new_pitch);
+        if (mode_result) return -EOPNOTSUPP;
+        hw_changed = 1;
+        new_bpp = (uint8_t)scanout_bpp;
+    }
+
+    if (!bpp && bga_is_available()) {
         try_bpps[0] = 32;
         try_bpps[1] = 24;
         try_bpps[2] = 16;
@@ -1376,10 +1384,10 @@ int fb_set_mode(uint64_t width, uint64_t height, uint64_t refresh_rate) {
             bpp_try = try_bpps[i];
             candidate_h = req_height;
             attempts_h = 0;
-            while (candidate_h > 0 && attempts_h < 64 && !hw_changed) {
+            while (candidate_h >= font_height && attempts_h < 64 && !hw_changed) {
                 candidate_w = req_width;
                 attempts_w = 0;
-                while (candidate_w > 0 && attempts_w < 64 && !hw_changed) {
+                while (candidate_w >= font_width && attempts_w < 64 && !hw_changed) {
                     if (bga_set_mode((uint16_t)candidate_w, (uint16_t)candidate_h, bpp_try, &new_pitch) == 0) {
                         hw_changed = 1;
                         new_bpp = (uint8_t)bpp_try;
@@ -1401,7 +1409,7 @@ int fb_set_mode(uint64_t width, uint64_t height, uint64_t refresh_rate) {
         }
     }
 
-    if (!hw_changed && vga_is_cirrus()) {
+    if (!bpp && !hw_changed && vga_is_cirrus()) {
         try_bpps[0] = 32;
         try_bpps[1] = 24;
         try_bpps[2] = 16;
@@ -1409,10 +1417,10 @@ int fb_set_mode(uint64_t width, uint64_t height, uint64_t refresh_rate) {
             bpp_try = try_bpps[i];
             candidate_h = req_height;
             attempts_h = 0;
-            while (candidate_h > 0 && attempts_h < 64 && !hw_changed) {
+            while (candidate_h >= font_height && attempts_h < 64 && !hw_changed) {
                 candidate_w = req_width;
                 attempts_w = 0;
-                while (candidate_w > 0 && attempts_w < 64 && !hw_changed) {
+                while (candidate_w >= font_width && attempts_w < 64 && !hw_changed) {
                     if (vga_set_mode((uint16_t)candidate_w, (uint16_t)candidate_h, bpp_try, &new_pitch) == 0) {
                         hw_changed = 1;
                         new_bpp = (uint8_t)bpp_try;
@@ -1436,6 +1444,8 @@ int fb_set_mode(uint64_t width, uint64_t height, uint64_t refresh_rate) {
 #endif
 
     if (!hw_changed) {
+        if (bpp && (palette_bits ? palette_bits != fb.palette_bits : bpp != fb.bpp))
+            return -EOPNOTSUPP;
         if (width > hw_width) width = hw_width;
         if (height > hw_height) height = hw_height;
         if (font_width) {
@@ -1458,7 +1468,7 @@ int fb_set_mode(uint64_t width, uint64_t height, uint64_t refresh_rate) {
             return -5;
         }
 
-        bytes_per_pixel = (uint64_t)(new_bpp / 8u);
+        bytes_per_pixel = fb_pixel_bytes(new_bpp);
         if (bytes_per_pixel == 0) {
             return -6;
         }
@@ -1471,6 +1481,10 @@ int fb_set_mode(uint64_t width, uint64_t height, uint64_t refresh_rate) {
 
         fb.pitch = new_pitch;
         fb.bpp = new_bpp;
+        fb.palette_bits = palette_bits;
+#if CONFIG_DRIVER_VGA
+        if (palette_bits) fb_program_palette(palette_bits);
+#endif
         original_fb_width = hw_width;
         original_fb_height = height;
         original_fb_pitch = new_pitch;
@@ -1524,7 +1538,7 @@ int fb_set_mode(uint64_t width, uint64_t height, uint64_t refresh_rate) {
         fb.refresh_rate = refresh_rate;
     }
 
-    bytes_per_pixel = (uint64_t)(fb.bpp / 8u);
+    bytes_per_pixel = fb_pixel_bytes(fb.bpp);
     if (bytes_per_pixel == 0 || hw_pitch == 0) {
         return -6;
     }
@@ -1552,8 +1566,6 @@ int fb_set_mode(uint64_t width, uint64_t height, uint64_t refresh_rate) {
         }
     }
 
-    fb.width = effective_width;
-    fb.height = height;
     if (fb.font && fb.font->width && fb.font->height) {
         uint64_t old_cols;
         uint64_t new_cols_val;
@@ -1574,13 +1586,14 @@ int fb_set_mode(uint64_t width, uint64_t height, uint64_t refresh_rate) {
 
         fb.cols = new_cols_val;
         fb.rows = new_rows_val;
-        fb.width = fb.cols * fb.font->width;
     }
 
     if (fb.cols == 0 || fb.rows == 0) {
         return -2;
     }
 
+    fb.width = effective_width;
+    fb.height = height;
     console_clamp_cursors(fb.cols, fb.rows);
 
     if (fb.cursor_x >= fb.cols) fb.cursor_x = fb.cols - 1;
@@ -1669,7 +1682,7 @@ int fb_get_caps(uint64_t *out_words, uint64_t words) {
     out_words[12] = flags;
     out_words[13] = fb.refresh_rate;
     out_words[14] = 0;
-    out_words[15] = 0;
+    out_words[15] = fb.palette_bits ? 1u << fb.palette_bits : 0;
 
     return 0;
 }

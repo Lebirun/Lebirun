@@ -552,13 +552,12 @@ static int sys_pipe(uint64_t pipefd_ptr, const char *unused1, int unused2) {
     return sys_pipe2((int *)(uintptr_t)pipefd_ptr, 0);
 }
 
-static int64_t sys_getcwd(uint64_t buf_ptr, const char *size_ptr, int unused) {
+static int64_t sys_getcwd(uint64_t buf_ptr, const char *size_ptr, int native) {
     uint64_t buf_addr;
     uint64_t size;
     char *cwd;
     int result;
     uint64_t len;
-    (void)unused;
     buf_addr = (uint64_t)buf_ptr;
     size = (uint64_t)(uintptr_t)size_ptr;
     if (!buf_addr || buf_addr >= KERNEL_VMA || buf_addr < 0x1000) return -EFAULT;
@@ -568,10 +567,9 @@ static int64_t sys_getcwd(uint64_t buf_ptr, const char *size_ptr, int unused) {
     len = strlen(cwd) + 1;
     result = 0;
     if (len > size) result = -ERANGE;
-    else if (!posix_user_range_mapped(buf_addr, len) ||
-             copy_to_user((void *)buf_addr, cwd, len) != 0) result = -EFAULT;
+    else if (copy_to_user((void *)buf_addr, cwd, len) != 0) result = -EFAULT;
     kfree(cwd);
-    return result ? result : (int64_t)buf_ptr;
+    return result ? result : (int64_t)(native ? buf_ptr : len);
 }
 
 static int sys_chdir(uint64_t path_ptr, const char *unused1, int unused2) {
@@ -1087,7 +1085,7 @@ static int sys_clock_getres(int clock_id, const char *tp_ptr, int unused) {
 
     (void)unused;
     if (timekeeping_get_ns(clock_id, &resolution) == 0) {
-        resolution = tsc_available() || hpet_available() ? 1 : 1000;
+        resolution = tsc_available() ? 1 : hpet_available() ? hpet_resolution_ns() : 1000;
     } else {
         if (syscall_cpu_clock(clock_id, &resolution) < 0) return -EINVAL;
         resolution = 1000000000ULL / (pit_freq ? pit_freq : 1000);
@@ -1145,14 +1143,15 @@ static int sys_clock_nanosleep(int clock_id, const char *flags_ptr,
             descriptor_ready_wait_borrowed_keys(generation, ticks, NULL, 0);
         }
     }
+    start_ns = now_ns;
+    sleep_ns = requested_ns;
     if (flags & 1) {
-        sleep_ns = requested_ns > now_ns ? requested_ns - now_ns : 0;
+        if (requested_ns <= now_ns) return 0;
+        deadline_ns = requested_ns;
     } else {
-        sleep_ns = requested_ns;
+        if (sleep_ns > UINT64_MAX - start_ns) return -EOVERFLOW;
+        deadline_ns = start_ns + sleep_ns;
     }
-    start_ns = timekeeping_monotonic_ns();
-    if (sleep_ns > UINT64_MAX - start_ns) return -EOVERFLOW;
-    deadline_ns = start_ns + sleep_ns;
     result = task_sleep_until(deadline_ns);
     if (result != -EINTR) return result;
     if (!(flags & 1) && remain_ptr) {

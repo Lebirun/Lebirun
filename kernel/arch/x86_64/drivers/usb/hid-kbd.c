@@ -49,6 +49,12 @@ static void hid_feed(uint8_t code, uint8_t ext, uint8_t release) {
     keyboard_feed_ps2(release ? (uint8_t)(code | 0x80) : code);
 }
 
+static int hid_repeats(uint8_t usage) {
+    return usage >= 0x04 && usage <= 0x65 &&
+           usage != 0x39 && usage != 0x46 && usage != 0x47 &&
+           usage != 0x48 && usage != 0x53 && hid_to_ps2[usage - 0x04];
+}
+
 static void hid_press(usb_hid_kbd_state_t *st, uint8_t usage) {
     uint16_t ps2;
 
@@ -56,7 +62,7 @@ static void hid_press(usb_hid_kbd_state_t *st, uint8_t usage) {
     ps2 = hid_to_ps2[usage - 0x04];
     if (!ps2) return;
     hid_feed((uint8_t)ps2, (uint8_t)(ps2 >> 8), 0);
-    if (st->rpt != usage) {
+    if (hid_repeats(usage) && st->rpt != usage) {
         st->rpt = usage;
         st->rpt_due = hid_now_ns() + HID_RPT_DELAY_NS;
     }
@@ -74,13 +80,15 @@ void usb_hid_kbd_report(usb_hid_kbd_state_t *st, uint8_t *r) {
     uint64_t j;
     uint8_t found;
 
-    if (r[2] == 0x01 && r[3] == 0x01 && r[4] == 0x01 &&
-        r[5] == 0x01 && r[6] == 0x01 && r[7] == 0x01) return;
+    uint16_t ps2;
+
     changed = (uint8_t)(r[0] ^ st->mods);
     for (i = 0; i < 8; i++) {
         if (changed & (1u << i))
             hid_feed(mod_code[i], mod_ext[i], !(r[0] & (1u << i)));
     }
+    st->mods = r[0];
+    for (i = 2; i < 8; i++) if (r[i] >= 1 && r[i] <= 3) return;
     for (i = 0; i < 6; i++) {
         if (!st->keys[i]) continue;
         found = 0;
@@ -93,7 +101,7 @@ void usb_hid_kbd_report(usb_hid_kbd_state_t *st, uint8_t *r) {
         if (found) continue;
         if (st->keys[i] == st->rpt) st->rpt = 0;
         if (st->keys[i] >= 0x04 && st->keys[i] <= 0x65) {
-            uint16_t ps2 = hid_to_ps2[st->keys[i] - 0x04];
+            ps2 = hid_to_ps2[st->keys[i] - 0x04];
             if (ps2) hid_feed((uint8_t)ps2, (uint8_t)(ps2 >> 8), 1);
         }
     }
@@ -108,9 +116,15 @@ void usb_hid_kbd_report(usb_hid_kbd_state_t *st, uint8_t *r) {
         }
         if (!found) hid_press(st, r[i]);
     }
-    st->mods = r[0];
-    for (i = 0; i < 6; i++)
-        st->keys[i] = r[2 + i];
+    for (i = 0; i < 6; i++) st->keys[i] = r[2 + i];
+    if (!st->rpt) {
+        for (i = 6; i > 0; i--) {
+            if (!hid_repeats(st->keys[i-1])) continue;
+            st->rpt = st->keys[i-1];
+            st->rpt_due = hid_now_ns() + HID_RPT_RATE_NS;
+            break;
+        }
+    }
 }
 
 void usb_hid_kbd_repeat_one(usb_hid_kbd_state_t *st) {

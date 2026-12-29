@@ -155,6 +155,7 @@ typedef unsigned int speed_t;
 #define VT_WAITACTIVE   0x5607
 #define VT_DISALLOCATE  0x5608
 #define VT_GETSTATE2    0x56F0
+#define VT_STATE_CONSOLE16 0x0001u
 
 #define KDSETMODE       0x4B3A
 #define KDGETMODE       0x4B3B
@@ -218,6 +219,7 @@ struct winsize {
     unsigned short ws_ypixel;
 };
 
+int tty_echo_enabled(int tty_id);
 int tty_get_foreground_pgrp(int tty_id);
 int tty_output_is_stopped(int tty_id);
 

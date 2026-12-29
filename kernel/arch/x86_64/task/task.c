@@ -1,3 +1,4 @@
+#include <lebirun/pit.h>
 #include "task_priv.h"
 
 _Static_assert(sizeof(task_t) == 976, "task size changed");
@@ -235,6 +236,7 @@ volatile uint32_t task_deferred_pending = 0;
 volatile uint64_t task_context_switches = 0;
 
 static uint64_t next_task_id = 1;
+uint64_t task_processes_created;
 static pid_t next_kernel_pid = -1;
 
 task_vm_t task_vm_none = { .refs = 1 };
@@ -268,6 +270,10 @@ void task_vm_unlock(task_t *t) {
 }
 uint64_t task_allocate_id(void) {
     return __atomic_fetch_add(&next_task_id, 1, __ATOMIC_RELAXED);
+}
+
+pid_t task_last_id(void) {
+    return (pid_t)(__atomic_load_n(&next_task_id, __ATOMIC_RELAXED) - 1);
 }
 
 pid_t getpid(void) {
@@ -601,6 +607,7 @@ task_t* KERNEL_INIT create_task_with_cr3(void (*entry)(void),
     new_task->all_next = all_tasks_head;
     if (all_tasks_head) all_tasks_head->all_prev = new_task;
     all_tasks_head = new_task;
+    if (user_mode) __atomic_add_fetch(&task_processes_created, 1, __ATOMIC_RELAXED);
     unlock_scheduler();
 
     return new_task;
@@ -644,22 +651,56 @@ void task_set_vring(task_t *task, uint8_t vring_minor) {
 }
 
 static int cached_proc_count = 1;
+static int cached_runnable = 1;
+static int cached_total = 1;
+static uint64_t load_average[3];
+static uint64_t load_tick;
 
 void task_update_cached_stats(void) {
+    static const unsigned int decay[] = {1884, 2014, 2037};
     task_t *t;
-    int count;
+    int count, total, running, i;
+    uint64_t now, period, average;
 
     if (!spin_trylock(&sched_lock)) return;
     count = 0;
-    for (t = all_tasks_head; t && task_ptr_valid(t); t = t->all_next)
-        if (t->state != TASK_DEAD) count++;
+    total = 0;
+    running = 0;
+    for (t = all_tasks_head; t && task_ptr_valid(t); t = t->all_next) {
+        if (t->state == TASK_DEAD) continue;
+        count++;
+        if (t->pid != 0) total++;
+        if (t->pid != 0 && (t->state == TASK_RUNNING || t->state == TASK_READY))
+            running++;
+    }
+    __atomic_store_n(&cached_proc_count, count > 0 ? count : 1, __ATOMIC_RELAXED);
+    cached_runnable = running;
+    cached_total = total;
+    now = tick_count;
+    period = (pit_freq ? pit_freq : 1000) * 5;
+    if (now - load_tick >= period) {
+        for (i = 0; i < 3; i++) {
+            average = load_average[i];
+            load_average[i] = (average * decay[i] +
+                               (uint64_t)running * 2048 * (2048 - decay[i]) + 1024) / 2048;
+        }
+        load_tick = now;
+    }
     spin_unlock(&sched_lock);
-    if (count < 1) count = 1;
-    cached_proc_count = count;
+}
+
+void task_get_load_stats(uint64_t averages[3], int *running, int *total) {
+    int i;
+
+    lock_scheduler();
+    for (i = 0; i < 3; i++) averages[i] = (load_average[i] * 100 + 1024) / 2048;
+    *running = cached_runnable;
+    *total = cached_total;
+    unlock_scheduler();
 }
 
 void task_get_cached_stats(int *proc_count, int *unused1, int *unused2, pid_t *unused3) {
-    if (proc_count) *proc_count = cached_proc_count;
+    if (proc_count) *proc_count = __atomic_load_n(&cached_proc_count, __ATOMIC_RELAXED);
     (void)unused1;
     (void)unused2;
     (void)unused3;

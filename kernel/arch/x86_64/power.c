@@ -4,6 +4,7 @@
 #include <lebirun/io.h>
 #include <lebirun/mem_map.h>
 #include <lebirun/power.h>
+#include <lebirun/rtc.h>
 #include <lebirun/watchdog.h>
 #include <lebirun/vfs.h>
 
@@ -102,6 +103,7 @@ void KERNEL_INIT power_acpi_init(uint64_t fadt_phys) {
     if (len < 116) return;
     acpi_read_phys(fadt_phys, f, len < sizeof(f) ? len : sizeof(f));
 
+    rtc_set_century_register(f[108]);
     smi_cmd = (uint16_t)*(uint32_t *)(f + 48);
     acpi_on = f[52];
     pm1a_cnt = (uint16_t)*(uint32_t *)(f + 64);

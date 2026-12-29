@@ -108,6 +108,7 @@ remove_dir_contents root/bin
 remove_dir_contents root/sbin
 remove_dir_contents root/usr/bin
 remove_dir_contents root/usr/sbin
+stage_progress 1 4
 find root/lib -mindepth 1 -maxdepth 1 ! -name lke -exec rm -rf {} + 2>/dev/null || true
 find root/lib/lke -mindepth 1 -maxdepth 1 -exec rm -f {} + 2>/dev/null || true
 if [ -d "modules" ]; then
@@ -115,6 +116,7 @@ if [ -d "modules" ]; then
 fi
 remove_dir_contents root/usr/lib
 remove_dir_contents root/usr/include
+stage_progress 2 4
 rm -rf root/usr/share/terminfo
 rm -rf root/etc/lebpkg/index
 rm -rf root/etc/lebpkg/installed
@@ -123,6 +125,7 @@ rm -f userprog/lsh/lsh userprog/lsh/highlight userprog/lsh/lsh.bin
 rm -f userprog/lsh/liblsh.gnu.sym userprog/lsh/liblsh.darwin.sym
 rm -rf userprog/lsh/.build userprog/lsh/build-cross
 rm -rf userprog/bin
+stage_progress 3 4
 rm -rf sysroot isodir lebirun.iso
 rm -f initrd.img rootfs.img rootfs.squashfs
 rm -rf include
@@ -133,10 +136,13 @@ stage_done
 stage_start "Cleaning object files"
 find userprog/lebutils -type f -name '*.o' -delete 2>/dev/null || true
 find kernel -type f -name '*.o' -delete 2>/dev/null || true
+stage_progress 1 4
 find libc -type f -name '*.o' -delete 2>/dev/null || true
 find userprog -type f -name '*.o' -delete 2>/dev/null || true
+stage_progress 2 4
 find kernel -type f -name '*.d' -delete 2>/dev/null || true
 find libc -type f -name '*.d' -delete 2>/dev/null || true
+stage_progress 3 4
 find userprog -type f -name '*.d' -delete 2>/dev/null || true
 
 stage_done
@@ -145,6 +151,7 @@ rm -f kernel/lebirun.kernel
 rm -f kernel/arch/x86_64/user_shell.bin
 rm -f kernel/arch/x86_64/user_shell_bin.o
 rm -f kernel/arch/x86_64/unifont_bin.o
+stage_progress 1 2
 rm -rf libc/leblibc/build-x86_64
 rm -f libc/lib/libc.a
 rm -f libc/lib/crt*.o

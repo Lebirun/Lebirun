@@ -41,6 +41,8 @@ typedef struct {
     uint8_t *dbuf;
     uint64_t dbuf_lba;
     mutex_t lock;
+    struct fat_node *nodes;
+    uint64_t next_orphan;
     uint16_t name[260];
     char u8[FSNAME_MAX * 3 + 1];
 } fat_fs_t;
@@ -87,7 +89,7 @@ int fat_dir_lookup(fat_fs_t *fs, uint32_t dir_cluster, int is_root,
                    const char *name, fat_found_t *f);
 int fat_dir_create(fat_fs_t *fs, uint32_t dir_cluster, int is_root,
                    const char *name, const uint8_t *tmpl,
-                   uint64_t *entry_lba, uint32_t *entry_off);
+                   fat_found_t *created);
 int fat_dir_remove(fat_fs_t *fs, uint32_t dir_cluster, int is_root,
                    const fat_found_t *f);
 void fat_dos_time(uint64_t unix, uint16_t *date, uint16_t *time);

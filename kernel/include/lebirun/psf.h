@@ -43,6 +43,7 @@ typedef struct {
     uint8_t *glyphs;
     uint16_t *unicode_table;
     uint64_t unicode_table_size;
+    uint32_t *byte_glyphs;
     uint8_t owns_data;
 } psf_font_t; 
 

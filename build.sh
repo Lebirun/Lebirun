@@ -8,11 +8,43 @@ fi
 build_clock() {
   local stamp=${EPOCHREALTIME:-$SECONDS.000000}
   stamp=${stamp/,/.}
-  build_tick=$((10#${stamp%.*} * 10 + 10#${stamp#*.} / 100000))
+  build_ms=$((10#${stamp%.*} * 1000 + 10#${stamp#*.} / 1000))
+  build_tick=$((build_ms / 100))
+}
+
+build_load_timings() {
+  local i duration weight=0
+  local -a timings prefix=(0)
+
+  [[ -n $build_timing_file && -r $build_timing_file ]] || return 0
+  mapfile -t timings < "$build_timing_file" || return 0
+  (( ${#timings[@]} == build_total )) || return 0
+  for ((i = 0; i < build_total; i++)); do
+    duration=${timings[i]}
+    [[ $duration =~ ^[1-9][0-9]*$ ]] || return 0
+    (( duration > 0 && duration <= 9223372036854775 - weight )) || return 0
+    weight=$((weight + duration))
+    prefix+=("$weight")
+  done
+  build_weights=("${prefix[@]}")
+}
+
+build_save_timings() {
+  local temp
+
+  [[ -n $build_timing_file ]] || return 0
+  (( build_completed == build_total && ${#build_durations[@]} == build_total )) || return 0
+  mkdir -p -- "${build_timing_file%/*}" 2>/dev/null || return 0
+  temp=$(mktemp "${build_timing_file}.XXXXXX" 2>/dev/null) || return 0
+  if ! printf '%s\n' "${build_durations[@]}" > "$temp" ||
+      ! mv -f -- "$temp" "$build_timing_file" 2>/dev/null; then
+    rm -f -- "$temp"
+  fi
 }
 
 build_draw() {
   local rows cols cursor_row cursor_col reply tenths percent elapsed detail width fill bar
+  local weight stage_elapsed
   if [[ $build_resized == 1 ]]; then
     read -r rows cols < <(stty size <&"$build_tty") || true
     rows=${rows:-0}
@@ -47,60 +79,116 @@ build_draw() {
     build_rows=$rows
     build_cols=$cols
     build_resized=0
+    build_last_bar=
+    build_bar_percent=-1 build_bar_width=0 build_bar_fill=0
   fi
   if (( build_rows <= 1 )); then return; fi
 
-  tenths=$(((build_completed * 1000 + (build_stage < 1000 ? build_stage : 999)) / build_total))
-  printf -v percent '%3d.%d%%' "$((tenths / 10))" "$((tenths % 10))"
+  if (( ${#build_weights[@]} )); then
+    weight=0
+    if (( build_completed < build_total )); then
+      weight=$((build_weights[build_completed + 1] - build_weights[build_completed]))
+      if (( build_stage_active && !build_stage_measured )); then
+        stage_elapsed=$((build_ms - build_stage_started))
+        if (( stage_elapsed < weight )); then
+          build_advance_stage "$((900 * stage_elapsed / weight))"
+        else
+          build_advance_stage "$((1000 - 100 * weight / stage_elapsed))"
+        fi
+      fi
+    fi
+    tenths=$(((build_weights[build_completed] * 1000 + weight * build_stage) /
+              build_weights[build_total]))
+  else
+    tenths=$(((build_completed * 1000 + build_stage) / build_total))
+  fi
+  if (( tenths >= 1000 )); then tenths=999; fi
+  printf -v percent '%2d.%d%%' "$((tenths / 10))" "$((tenths % 10))"
   elapsed=$((build_tick - build_started))
   printf -v detail ' %d.%ds' "$((elapsed / 10))" "$((elapsed % 10))"
-  if [[ -n $build_activity ]]; then detail+="  ${build_activity:0:build_cols/4}"; fi
-  width=$((build_cols - ${#percent} - ${#detail} - 4))
+  if (( tenths != build_bar_percent )); then
+    width=$((build_cols - ${#percent} - ${#detail} - 4))
+    if (( tenths > 0 && width * tenths / 1000 < build_bar_fill )); then
+      width=$(((1000 * build_bar_fill + tenths - 1) / tenths))
+    fi
+    build_bar_percent=$tenths
+    build_bar_width=$width
+    build_bar_fill=$((width > 0 ? tenths * width / 1000 : 0))
+  fi
+  width=$build_bar_width
   bar=$percent
   if (( width > 0 )); then
-    fill=$((tenths * width / 1000))
+    fill=$build_bar_fill
     printf -v bar '%*s' "$width" ''
     bar=${bar// /-}
     printf -v reply '%*s' "$fill" ''
-    bar="$percent [${reply// /#}${bar:fill}]$detail"
+    bar="$percent [${reply// /#}${bar:fill}]"
   fi
-  printf '\e7\e[%d;1H\r\e[2K%s\e8' "$build_rows" "${bar:0:build_cols-1}" >&2
+  bar+=$detail
+  bar=${bar:0:build_cols-1}
+  if [[ $bar != "$build_last_bar" ]]; then
+    build_last_bar=$bar
+    printf '\e7\e[%d;1H\r\e[2K%s\e8' "$build_rows" "$bar" >&2
+  fi
+}
+
+build_advance_stage() {
+  local progress=$1
+  if (( progress >= 1000 )); then progress=999; fi
+  if (( progress > build_stage )); then build_stage=$progress; fi
 }
 
 build_line() {
-  local line=$1 event count total title whole fraction
+  local line=$1 event count total stamp title whole fraction duration
   [[ -n $line ]] || return 0
   if [[ $line == $'\036'* ]]; then
-    IFS=$'\t' read -r event count total title <<< "${line:1}"
+    IFS=$'\t' read -r event count total stamp title <<< "${line:1}"
     case $event in
       start)
-        build_completed=$count build_total=$total build_started=$build_tick
-        build_stage=0 build_tool= build_activity=
+        build_completed=$count build_total=$total
+        if (( count == 0 )); then build_load_timings; fi
+        build_stage=0 build_stage_started=$stamp build_stage_active=1
+        build_stage_measured=0 build_tool=
         if [[ -z ${NO_COLOR:-} ]]; then
           printf '\e[1;36m%s...\e[0m\n' "$title" >&2
         else
           printf '%s...\n' "$title" >&2
         fi
         ;;
-      tool) build_tool=$count build_stage=0 build_activity= ;;
-      done) build_completed=$count build_stage=0 build_tool= build_activity= ;;
+      tool) build_tool=$count build_tool_total=0 build_tool_done=0 ;;
+      progress)
+        build_stage_measured=1
+        build_advance_stage "$((count * 1000 / total))"
+        ;;
+      done)
+        duration=$((total - build_stage_started))
+        build_durations[count - 1]=$((duration > 0 ? duration : 1))
+        build_completed=$count build_stage=0 build_stage_active=0
+        build_tool=
+        ;;
     esac
     build_force_draw=1
+  elif [[ $build_tool == mkinitrd.sh && $line =~ ^Creating\ initrd\ with\ ([0-9]+)\ entries ]]; then
+    build_tool_total=${BASH_REMATCH[1]}
+    build_stage_measured=1
+    printf '%s\n' "$line" >&2
+  elif [[ $build_tool == mkinitrd.sh && $build_tool_total -gt 0 &&
+          $line =~ ^[[:space:]]*Added\ (DIR|FILE): ]]; then
+    build_tool_done=$((build_tool_done + 1))
+    build_advance_stage "$((1000 * build_tool_done / build_tool_total))"
+    if (( build_verbose )); then printf '%s\n' "$line" >&2; fi
   elif [[ $build_tool == mksquashfs && $line =~ ^[[:space:]]*([0-9]{1,3})%?[[:space:]]*$ ]]; then
-    build_stage=$((10#${BASH_REMATCH[1]} * 10))
-    build_activity="Compression $((build_stage / 10))%"
+    whole=$((10#${BASH_REMATCH[1]}))
+    build_stage_measured=1
+    build_advance_stage "$((whole * 10))"
   elif [[ $build_tool == grub-mkrescue && $line =~ UPDATE[[:space:]]*:[[:space:]]*([0-9]+)(\.([0-9]+))?%[[:space:]]done ]]; then
     whole=${BASH_REMATCH[1]}
     fraction=${BASH_REMATCH[3]}
     fraction=${fraction:0:1}
-    build_stage=$((10#$whole * 10 + 10#${fraction:-0}))
-    build_activity="ISO write $((build_stage / 10)).$((build_stage % 10))%"
+    build_stage_measured=1
+    build_advance_stage "$((10#$whole * 10 + 10#${fraction:-0}))"
   else
     printf '%s\n' "$line" >&2
-    if [[ $line =~ ^[[:space:]]*(CC|CXX|LD|AR|AS|STRIP|CCLD|HOSTCC)[[:space:]] ]]; then
-      build_activity=${line#"${line%%[![:space:]]*}"}
-      build_activity=${build_activity//[^[:print:]]/ }
-    fi
   fi
 }
 
@@ -119,6 +207,7 @@ build_restore() {
 
 build_output_init() {
   local status flags pending= chunk line eof=0 last_tick=-1
+  local cache_key cache_dir layout=cold
   if [[ ${BUILD_STATUS_ACTIVE:-0} == 1 || $STATUS_TTY != 1 || ! -t 0 || ! -t 1 ]]; then
     return 0
   fi
@@ -130,7 +219,15 @@ build_output_init() {
     return 1
   fi
   build_rows=0 build_cols=80 build_resized=1 build_force_draw=1 build_pid=
-  build_completed=0 build_total=1 build_stage=0 build_activity= build_tool=
+  build_completed=0 build_total=1 build_stage=0 build_stage_active=0
+  build_tool= build_last_bar= build_verbose=${VERBOSE:-0}
+  build_bar_percent=-1 build_bar_width=0 build_bar_fill=0
+  build_weights=() build_durations=() build_timing_file=
+  cache_dir=${XDG_CACHE_HOME:-${HOME:+$HOME/.cache}}
+  if [[ -n $cache_dir ]] && cache_key=$(printf '%s' "$PWD" | cksum 2>/dev/null); then
+    if [[ -f sysroot/boot/lebirun.kernel ]]; then layout=incremental; fi
+    build_timing_file="$cache_dir/lebirun/${cache_key%% *}/${1##*/}-$layout.progress"
+  fi
   build_clock
   build_started=$build_tick
 
@@ -172,16 +269,35 @@ build_output_init() {
   status=0
   wait "$build_pid" || status=$?
   build_pid=
+  if (( status == 0 )); then build_save_timings; fi
   exit "$status"
+}
+
+build_step_count() {
+  local project count=4
+  for project in $PROJECTS; do
+    count=$((count + 1))
+  done
+  if [ -d initrd ]; then count=$((count + 1)); fi
+  if [ -d root ]; then count=$((count + 1)); fi
+  if [ -d modules ]; then count=$((count + 1)); fi
+  printf '%d\n' "$count"
 }
 
 stage_start() {
   if [ "${BUILD_STATUS_ACTIVE:-0}" -eq 1 ]; then
-    printf '\036start\t%d\t%d\t%s\n' "$CURRENT_STEP" "$TOTAL_STEPS" "$1" >&2
+    build_clock
+    printf '\036start\t%d\t%d\t%d\t%s\n' "$CURRENT_STEP" "$TOTAL_STEPS" "$build_ms" "$1" >&2
   elif [ "$STATUS_TTY" -eq 1 ] && [ -z "${NO_COLOR:-}" ]; then
     printf '\033[1;36m%s...\033[0m\n' "$1" >&2
   else
     printf '%s...\n' "$1" >&2
+  fi
+}
+
+stage_progress() {
+  if [ "${BUILD_STATUS_ACTIVE:-0}" -eq 1 ]; then
+    printf '\036progress\t%d\t%d\n' "$1" "$2" >&2
   fi
 }
 
@@ -191,7 +307,8 @@ stage_done() {
     printf '  %s\n' "$1" >&2
   fi
   if [ "${BUILD_STATUS_ACTIVE:-0}" -eq 1 ]; then
-    printf '\036done\t%d\n' "$CURRENT_STEP" >&2
+    build_clock
+    printf '\036done\t%d\t%d\n' "$CURRENT_STEP" "$build_ms" >&2
   fi
 }
 
@@ -213,8 +330,13 @@ stage_compact() (
         _stage_target=${_stage_target#"${_stage_target%%[![:space:]]*}"}
         printf '  %-8s%s\n' "$_stage_action" "$_stage_target"
         ;;
-      'Installing headers for '*)
+      'Installing headers for '*|'Creating initrd with '*)
         printf '%s\n' "$_stage_line"
+        ;;
+      'Added DIR: '*|'Added FILE: '*)
+        if [[ ${BUILD_STATUS_ACTIVE:-0} == 1 && ${1##*/} == mkinitrd.sh ]]; then
+          printf '%s\n' "$_stage_line"
+        fi
         ;;
     esac
   done < "$_stage_dir/stdout" &
@@ -275,18 +397,17 @@ done
 build_output_init "$0" "$@"
 
 BUILD_START=$(date +%s)
-TOTAL_STEPS=4
-for PROJECT in $PROJECTS; do
-  TOTAL_STEPS=$((TOTAL_STEPS + 1))
-done
-[ -d "initrd" ] && TOTAL_STEPS=$((TOTAL_STEPS + 1))
-[ -d "root" ] && TOTAL_STEPS=$((TOTAL_STEPS + 1))
-[ -d "modules" ] && TOTAL_STEPS=$((TOTAL_STEPS + 1))
+TOTAL_STEPS=${BUILD_STATUS_STEPS:-$(build_step_count)}
 CURRENT_STEP=0
 
 stage_run "Installing system headers" ./headers.sh
 
-MAKEFLAGS="${MAKEFLAGS:--j$(nproc 2>/dev/null || echo 4) --output-sync=line}"
+if [[ -z ${MAKEFLAGS:-} ]]; then
+  MAKEFLAGS="-j$(nproc 2>/dev/null || echo 4)"
+  if [[ ${BUILD_STATUS_ACTIVE:-0} != 1 ]]; then
+    MAKEFLAGS+=" --output-sync=line"
+  fi
+fi
 export MAKEFLAGS V="$VERBOSE"
 
 for PROJECT in $PROJECTS; do
@@ -358,6 +479,7 @@ GRUBEOF
     cp /usr/lib/grub/i386-pc/boot.img root/boot/grub/i386-pc/boot.img
   fi
 fi
+stage_progress 1 4
 
 KERNEL_BIN="sysroot/boot/lebirun.kernel"
 if [ -f "$KERNEL_BIN" ]; then
@@ -400,6 +522,7 @@ fi
 for f in root/bin/* root/sbin/*; do
   [ -f "$f" ] && "$TOOLCHAIN_STRIP" --strip-debug "$f" 2>/dev/null || true
 done
+stage_progress 2 4
 
 if [ -d "root" ]; then
   get_define_version() {
@@ -462,6 +585,7 @@ if [ -d "root" ]; then
   write_pkg_db lebutils "$_lebutils_ver" "Lebirun core command utilities" "lebirun-base" $_lebutils_files
   write_pkg_db lebinit "$_lebinit_ver" "Lebirun init system" "lebirun-base" $_lebinit_files
 fi
+stage_progress 3 4
 
 if [ -d "root" ]; then
   mkdir -p root/var/log

@@ -64,6 +64,12 @@ static int ramfs_vfs_rename(vfs_node_t *old_parent, const char *old_name,
                             vfs_node_t *new_parent, const char *new_name, unsigned int flags);
 static void ramfs_setup_vfs_file_callbacks(vfs_node_t *vn);
 static void ramfs_setup_vfs_dir_callbacks(vfs_node_t *vn);
+static uint64_t tmpfs_bytes;
+
+uint64_t ramfs_tmpfs_bytes(void) {
+    return __atomic_load_n(&tmpfs_bytes, __ATOMIC_RELAXED);
+}
+
 static int ramfs_limits_fits(ramfs_limits_t *lim, uint64_t bytes,
                              uint64_t inodes);
 static void ramfs_limits_add(ramfs_limits_t *lim, uint64_t bytes,
@@ -517,8 +523,9 @@ static int ramfs_limits_fits(ramfs_limits_t *lim, uint64_t bytes,
 static void ramfs_limits_add(ramfs_limits_t *lim, uint64_t bytes,
                              uint64_t inodes) {
     if (!lim) return;
+    if (bytes > lim->max_bytes - lim->used_bytes) bytes = lim->max_bytes - lim->used_bytes;
     lim->used_bytes += bytes;
-    if (lim->used_bytes > lim->max_bytes) lim->used_bytes = lim->max_bytes;
+    __atomic_add_fetch(&tmpfs_bytes, bytes, __ATOMIC_RELAXED);
     lim->used_inodes += inodes;
     if (lim->used_inodes > lim->max_inodes) lim->used_inodes = lim->max_inodes;
 }
@@ -526,8 +533,9 @@ static void ramfs_limits_add(ramfs_limits_t *lim, uint64_t bytes,
 static void ramfs_limits_sub(ramfs_limits_t *lim, uint64_t bytes,
                              uint64_t inodes) {
     if (!lim) return;
-    if (bytes >= lim->used_bytes) lim->used_bytes = 0;
-    else lim->used_bytes -= bytes;
+    if (bytes > lim->used_bytes) bytes = lim->used_bytes;
+    lim->used_bytes -= bytes;
+    __atomic_sub_fetch(&tmpfs_bytes, bytes, __ATOMIC_RELAXED);
     if (inodes >= lim->used_inodes) lim->used_inodes = 0;
     else lim->used_inodes -= inodes;
 }

@@ -106,6 +106,8 @@ typedef struct task_file_map_list {
 #define TASK_VMA_SHM       0x0200u
 #define TASK_VMA_BRK       0x0400u
 #define TASK_VMA_MMAP_FILE 0x1000u
+#define TASK_VMA_SEQUENTIAL 0x2000u
+#define TASK_VMA_RANDOM     0x4000u
 
 typedef struct task_vm {
     int refs;
@@ -280,7 +282,6 @@ typedef struct task_ext {
     uint64_t dl_next_replenish;
     uint64_t cgroup_mem_kb;
     uint64_t cgroup_anon_kb;
-    uint64_t readahead_pages;
     void *seccomp_filter;
     void *posix_timers;
     void *ofd_locks;
@@ -496,6 +497,9 @@ unsigned long task_rlimit_get(task_t *task, int resource, int maximum);
 int task_rlimit_copy(task_t *dest, task_t *src);
 void task_rlimit_free(task_t *task);
 int task_get_nice(task_t *task);
+pid_t task_last_id(void);
+void task_get_load_stats(uint64_t averages[3], int *running, int *total);
+extern uint64_t task_processes_created;
 int task_set_nice(task_t *task, int nice_value);
 int task_set_scheduler(task_t *task, int policy, int priority);
 int task_get_scheduler(task_t *task, int *priority);

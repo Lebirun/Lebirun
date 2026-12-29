@@ -333,7 +333,7 @@ static void evdev_kbd_observer(struct keyboard_event event) {
     if (queued) descriptor_ready_notify_irq();
 }
 
-void evdev_mouse_packet(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel) {
+void evdev_mouse_packet(uint8_t buttons, int dx, int dy, int8_t wheel) {
     uint8_t changed;
     uint64_t flags;
     uint64_t now;
@@ -352,6 +352,10 @@ void evdev_mouse_packet(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel) {
         evdev_queue_event(&evdev_mouse, EV_KEY, BTN_RIGHT, (buttons & 2) != 0, now);
     if (changed & 4)
         evdev_queue_event(&evdev_mouse, EV_KEY, BTN_MIDDLE, (buttons & 4) != 0, now);
+    if (changed & 8)
+        evdev_queue_event(&evdev_mouse, EV_KEY, BTN_SIDE, (buttons & 8) != 0, now);
+    if (changed & 16)
+        evdev_queue_event(&evdev_mouse, EV_KEY, BTN_EXTRA, (buttons & 16) != 0, now);
     prev_mouse_buttons = buttons;
     if (dx || dy || wheel || changed)
         evdev_queue_event(&evdev_mouse, EV_SYN, SYN_REPORT, 0, now);
@@ -436,6 +440,7 @@ static uint16_t evdev_extended_key(uint8_t scancode) {
     case 0x1D: return KEY_RIGHTCTRL;
     case 0x35: return KEY_KPSLASH;
     case 0x38: return KEY_RIGHTALT;
+    case 0x45: return KEY_PAUSE;
     case 0x47: return KEY_HOME;
     case 0x48: return KEY_UP;
     case 0x49: return KEY_PAGEUP;
@@ -612,7 +617,7 @@ int evdev_ioctl(vfs_node_t *node, unsigned long request, void *arg) {
     }
     if (!arg && len) return -14;
     if (copylen > len) copylen = len;
-    return copy_to_user(arg, src, copylen) < 0 ? -14 : 0;
+    return copy_to_user(arg, src, copylen) < 0 ? -14 : (int)copylen;
 }
 
 static dirent_t *evdev_input_readdir(vfs_node_t *node, uint64_t index) {
@@ -834,6 +839,8 @@ void KERNEL_INIT evdev_init(void) {
     set_bit(evdev_mouse.key_bits, BTN_LEFT);
     set_bit(evdev_mouse.key_bits, BTN_RIGHT);
     set_bit(evdev_mouse.key_bits, BTN_MIDDLE);
+    set_bit(evdev_mouse.key_bits, BTN_SIDE);
+    set_bit(evdev_mouse.key_bits, BTN_EXTRA);
     set_bit(evdev_mouse.rel_bits, REL_X);
     set_bit(evdev_mouse.rel_bits, REL_Y);
     set_bit(evdev_mouse.rel_bits, REL_WHEEL);

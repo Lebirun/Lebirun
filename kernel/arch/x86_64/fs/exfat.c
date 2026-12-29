@@ -1,3 +1,4 @@
+#include <lebirun/timekeeping.h>
 #include <string.h>
 #include <lebirun/fs/exfat.h>
 #include <lebirun/mem_map.h>
@@ -19,6 +20,8 @@ typedef struct {
     uint32_t cc;
 } ex_stream_t;
 
+typedef struct ex_node ex_node_t;
+
 typedef struct {
     uint64_t dev;
     uint64_t part;
@@ -38,6 +41,8 @@ typedef struct {
     uint64_t buf_lba;
     int dirty;
     int vdirty;
+    uint64_t next_orphan;
+    ex_node_t *nodes;
     mutex_t lock;
     uint16_t name[FSNAME_MAX];
     char u8[FSNAME_MAX * 3 + 1];
@@ -52,15 +57,17 @@ typedef struct {
     uint8_t len;
 } ex_ent_t;
 
-typedef struct {
+struct ex_node {
     vfs_node_t vfs;
     ex_fs_t *fs;
+    ex_node_t *next;
+    uint64_t orphan;
     ex_stream_t st;
     uint64_t valid;
     ex_stream_t pd;
     uint64_t idx;
     int root;
-} ex_node_t;
+};
 
 static const vfs_node_ops_t ex_ops;
 static vfs_fs_type_t ex_fs_type;
@@ -101,7 +108,7 @@ static int ex_flag(ex_fs_t *fs, int on) {
         if (!on && fs->nfree != UINT32_MAX)
             b[112] = (uint8_t)((uint64_t)(fs->count - fs->nfree) * 100 / fs->count);
         r = blkdev_write(d, fs->part, 1, b);
-        blkdev_flush(d);
+        if (!r) r = blkdev_flush(d);
     }
     kfree(b);
     return r;
@@ -121,10 +128,9 @@ static int ex_dev(ex_fs_t *fs, uint64_t lba, uint64_t n, void *b, int w) {
 
 static int ex_sync(ex_fs_t *fs) {
     if (!fs->dirty) return 0;
+    if (ex_dev(fs, fs->buf_lba, 1, fs->buf, 1)) return -1;
     fs->dirty = 0;
-    if (!ex_dev(fs, fs->buf_lba, 1, fs->buf, 1)) return 0;
-    fs->buf_lba = ~0ULL;
-    return -1;
+    return 0;
 }
 
 static uint8_t *ex_get(ex_fs_t *fs, uint64_t lba, int read) {
@@ -137,19 +143,14 @@ static uint8_t *ex_get(ex_fs_t *fs, uint64_t lba, int read) {
 }
 
 static int ex_io(ex_fs_t *fs, uint64_t lba, uint64_t n, uint8_t *b, int w) {
-    if (fs->buf_lba - lba < n) {
-        if (w) {
-            fs->dirty = 0;
-            fs->buf_lba = ~0ULL;
-        } else if (ex_sync(fs)) {
-            return -1;
-        }
-    }
-    return ex_dev(fs, lba, n, b, w);
+    if (fs->buf_lba - lba < n && ex_sync(fs)) return -1;
+    if (ex_dev(fs, lba, n, b, w)) return -1;
+    if (w && fs->buf_lba - lba < n) fs->buf_lba = ~0ULL;
+    return 0;
 }
 
 static int ex_done(ex_fs_t *fs, int r) {
-    if (ex_sync(fs) && !r) r = -1;
+    if (ex_sync(fs) && !r) r = -5;
     mutex_unlock(&fs->lock);
     return r;
 }
@@ -384,7 +385,7 @@ static uint32_t ex_ts(uint64_t t) {
            (s / 3600) << 11 | (s / 60 % 60) << 5 | (s % 60 / 2);
 }
 
-static uint64_t ex_unix(uint32_t ts) {
+static uint64_t ex_unix(uint32_t ts, uint8_t zone, uint8_t hundredths) {
     int64_t m = ts >> 21 & 15;
     int64_t y = (ts >> 25) + 1980 - (m <= 2);
     int64_t era = y / 400;
@@ -392,9 +393,15 @@ static uint64_t ex_unix(uint32_t ts) {
     int64_t doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + (ts >> 16 & 31) - 1;
     int64_t days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
 
-    if (!m || days < 0) return 0;
-    return (uint64_t)days * 86400 + (ts >> 11 & 31) * 3600 +
-           (ts >> 5 & 63) * 60 + (ts & 31) * 2;
+    int offset = 0;
+    int64_t seconds;
+
+    if (!m || m > 12 || days < 0) return 0;
+    if (zone & 0x80) offset = (zone & 0x3f) - ((zone & 0x40) ? 64 : 0);
+    seconds = days * 86400 + (ts >> 11 & 31) * 3600 +
+              (ts >> 5 & 63) * 60 + (ts & 31) * 2 - offset * 900;
+    if (hundredths < 200) seconds += hundredths / 100;
+    return seconds > 0 ? seconds : 0;
 }
 
 static uint8_t *ex_ent(ex_fs_t *fs, ex_stream_t *d, uint64_t i) {
@@ -502,6 +509,7 @@ static int ex_load(ex_node_t *n) {
     uint64_t size;
     int nofat;
 
+    if (n->orphan) return 0;
     if (n->root) {
         n->st = fs->root;
         return 0;
@@ -525,7 +533,19 @@ static int ex_load(ex_node_t *n) {
 static int ex_store(ex_node_t *n) {
     ex_fs_t *fs = n->fs;
     uint8_t *p;
+    ex_node_t *other;
 
+    if (n->orphan) {
+        for (other = fs->nodes; other; other = other->next) {
+            if (other->orphan != n->orphan || other == n) continue;
+            other->st = n->st;
+            other->valid = n->valid;
+            other->vfs.length = n->vfs.length;
+            other->vfs.mtime = n->vfs.mtime;
+            other->vfs.mtime_nsec = n->vfs.mtime_nsec;
+        }
+        return 0;
+    }
     if (n->root) {
         fs->root = n->st;
         return 0;
@@ -538,7 +558,8 @@ static int ex_store(ex_node_t *n) {
     fs->dirty = 1;
     if (!(p = ex_ent(fs, &n->pd, n->idx)) || p[0] != 0x85) return -1;
     wr(p + 12, ex_ts(n->vfs.mtime), 4);
-    p[21] = 0;
+    p[21] = (uint8_t)((n->vfs.mtime & 1) * 100 + n->vfs.mtime_nsec / 10000000);
+    p[23] = 0x80;
     fs->dirty = 1;
     return ex_fix(fs, &n->pd, n->idx);
 }
@@ -552,12 +573,13 @@ static int ex_add(ex_node_t *dn, const uint16_t *nm, int len,
     int k;
     int j;
     uint64_t i;
-    uint64_t old;
+    uint64_t old, old_valid;
     uint8_t *p;
 
     for (i = 0; run < cnt; i++) {
         if (i * 32 >= dn->st.size) {
             old = dn->st.size;
+            old_valid = dn->valid;
             if (ex_grow(fs, &dn->st, old + fs->bpc)) return -1;
             dn->st.size += fs->bpc;
             if (ex_zero(fs, ex_clus(fs, &dn->st, old / fs->bpc))) {
@@ -566,7 +588,13 @@ static int ex_add(ex_node_t *dn, const uint16_t *nm, int len,
                 return -1;
             }
             dn->valid = dn->st.size;
-            if (ex_store(dn)) return -1;
+            if (ex_store(dn)) {
+                ex_free(fs, &dn->st, old / fs->bpc);
+                dn->st.size = old;
+                dn->valid = old_valid;
+                ex_store(dn);
+                return -1;
+            }
         }
         if (!(p = ex_ent(fs, &dn->st, i))) return -1;
         run = p[0] & 0x80 ? 0 : run + 1;
@@ -642,7 +670,9 @@ static uint64_t ex_vfs_read(vfs_node_t *v, uint64_t off, uint64_t len,
     uint64_t z;
 
     mutex_lock(&n->fs->lock);
-    if (!ex_load(n) && off < v->length) {
+    if (ex_load(n)) {
+        done = (uint64_t)-5;
+    } else if (off < v->length) {
         if (len > v->length - off) len = v->length - off;
         z = off < n->valid ? n->valid - off : 0;
         if (z > len) z = len;
@@ -650,9 +680,11 @@ static uint64_t ex_vfs_read(vfs_node_t *v, uint64_t off, uint64_t len,
         if (done == z) {
             memset(b + z, 0, len - z);
             done = len;
+        } else if (!done) {
+            done = (uint64_t)-5;
         }
     }
-    ex_done(n->fs, 0);
+    if (ex_done(n->fs, 0) && !done) return (uint64_t)-5;
     return done;
 }
 
@@ -661,25 +693,43 @@ static uint64_t ex_vfs_write(vfs_node_t *v, uint64_t off, uint64_t len,
     ex_node_t *n = (ex_node_t *)v;
     ex_fs_t *fs = n->fs;
     uint64_t done = 0;
+    uint64_t original, written_end, now;
+    int result = 0;
 
+    if (!len) return 0;
+    if (off > UINT64_MAX - len) return (uint64_t)-27;
     mutex_lock(&fs->lock);
-    if (!len || VFS_GET_TYPE(v->flags) != VFS_FILE || ex_load(n))
+    if (VFS_GET_TYPE(v->flags) != VFS_FILE || ex_load(n)) {
+        result = -5;
         goto out;
-    if (off + len > n->st.size) {
-        if (ex_grow(fs, &n->st, off + len)) goto out;
+    }
+    original = n->st.size;
+    if (off + len > original) {
+        if (ex_grow(fs, &n->st, off + len)) {
+            result = -28;
+            goto out;
+        }
         n->st.size = off + len;
     }
     if (off <= n->valid ||
-        ex_rw(n, n->valid, off - n->valid, NULL, 1) == off - n->valid) {
+        ex_rw(n, n->valid, off - n->valid, NULL, 1) == off - n->valid)
         done = ex_rw(n, off, len, b, 1);
-        if (off + done > n->valid) n->valid = off + done;
+    written_end = done && off + done > original ? off + done : original;
+    if (written_end < n->st.size) {
+        ex_free(fs, &n->st, written_end / fs->bpc + (written_end % fs->bpc != 0));
+        n->st.size = written_end;
     }
+    if (done && off + done > n->valid) n->valid = off + done;
     v->length = n->st.size;
-    v->mtime = ramfs_get_time();
-    ex_store(n);
+    if (done) {
+        now = timekeeping_realtime_ns();
+        v->mtime = now / 1000000000;
+        v->mtime_nsec = now % 1000000000;
+    }
+    if (ex_store(n) || !done) result = -5;
 out:
-    ex_done(fs, 0);
-    return done;
+    result = ex_done(fs, result);
+    return result ? (uint64_t)result : done;
 }
 
 static int ex_vfs_truncate(vfs_node_t *v, uint64_t len) {
@@ -707,11 +757,22 @@ static int ex_vfs_truncate(vfs_node_t *v, uint64_t len) {
 }
 
 static void ex_vfs_close(vfs_node_t *v) {
+    ex_node_t *n = (ex_node_t *)v, **link, *other;
+    ex_fs_t *fs = n->fs;
     vfs_node_t *parent;
 
-    if (v->ref_count) return;
-    parent = !((ex_node_t *)v)->root && VFS_GET_TYPE(v->flags) == VFS_DIRECTORY ?
-             v->parent : NULL;
+    if (__atomic_load_n(&v->ref_count, __ATOMIC_ACQUIRE)) return;
+    if (!n->root) {
+        mutex_lock(&fs->lock);
+        for (link = &fs->nodes; *link && *link != n; link = &(*link)->next);
+        if (*link) *link = n->next;
+        if (n->orphan) {
+            for (other = fs->nodes; other && other->orphan != n->orphan; other = other->next);
+            if (!other) ex_free(fs, &n->st, 0);
+        }
+        ex_done(fs, 0);
+    }
+    parent = !n->root && VFS_GET_TYPE(v->flags) == VFS_DIRECTORY ? v->parent : NULL;
     vfs_node_release_name(v);
     kfree(v);
     vfs_close(parent);
@@ -745,8 +806,9 @@ static vfs_node_t *ex_mknode(ex_fs_t *fs, const char *name,
         n->pd = *pd;
         n->idx = e->idx;
         n->vfs.inode = (uint64_t)pd->first << 32 | e->idx;
-        n->vfs.mtime = ex_unix((uint32_t)rd(e->fe + 12, 4));
-        n->vfs.atime = ex_unix((uint32_t)rd(e->fe + 16, 4));
+        n->vfs.mtime = ex_unix((uint32_t)rd(e->fe + 12, 4), e->fe[23], e->fe[21]);
+        if (e->fe[21] < 200) n->vfs.mtime_nsec = (e->fe[21] % 100) * 10000000u;
+        n->vfs.atime = ex_unix((uint32_t)rd(e->fe + 16, 4), e->fe[24], 0);
         n->vfs.ctime = n->vfs.mtime;
         if (!dir) n->vfs.length = e->st.size;
     } else {
@@ -767,6 +829,10 @@ static vfs_node_t *ex_mknode(ex_fs_t *fs, const char *name,
     n->vfs.readdir = ex_vfs_readdir;
     n->vfs.finddir = ex_vfs_finddir;
     n->vfs.ops = &ex_ops;
+    if (e) {
+        n->next = fs->nodes;
+        fs->nodes = n;
+    }
     return &n->vfs;
 }
 
@@ -872,6 +938,23 @@ static int ex_vfs_mkdir(vfs_node_t *v, const char *name, uint64_t perms) {
     return ex_mk(v, name, 1, 1);
 }
 
+static void ex_drop_entry(ex_fs_t *fs, const ex_stream_t *dir, ex_ent_t *entry) {
+    ex_node_t *n;
+    uint64_t orphan = 0;
+
+    for (n = fs->nodes; n; n = n->next) {
+        if (n->orphan || n->pd.first != dir->first || n->idx != entry->idx) continue;
+        if (!orphan) orphan = ++fs->next_orphan;
+        n->orphan = orphan;
+        n->st = entry->st;
+        n->valid = entry->valid;
+        if (VFS_GET_TYPE(n->vfs.flags) == VFS_FILE) n->vfs.length = entry->st.size;
+    }
+    if (!orphan) ex_free(fs, &entry->st, 0);
+}
+
+static void ex_restore(ex_fs_t *fs, ex_stream_t *dir, const ex_ent_t *entry);
+
 static int ex_vfs_unlink(vfs_node_t *v, const char *name) {
     ex_node_t *n = (ex_node_t *)v;
     ex_fs_t *fs = n->fs;
@@ -891,8 +974,10 @@ static int ex_vfs_unlink(vfs_node_t *v, const char *name) {
         goto out;
     }
     if (!(r = ex_del(fs, &n->st, &e))) {
-        ex_free(fs, &e.st, 0);
+        ex_drop_entry(fs, &n->st, &e);
         v->mtime = ramfs_get_time();
+    } else {
+        ex_restore(fs, &n->st, &e);
     }
 out:
     return ex_done(fs, r);
@@ -919,6 +1004,7 @@ static int ex_vfs_rename(vfs_node_t *ov, const char *on, vfs_node_t *nv,
     ex_ent_t t;
     ex_ent_t c;
     ex_ent_t added;
+    ex_node_t *n;
     uint64_t i = 0;
     int dir;
     int replace;
@@ -972,7 +1058,13 @@ static int ex_vfs_rename(vfs_node_t *ov, const char *on, vfs_node_t *nv,
             ex_del(fs, &d->st, &added);
             goto out;
         }
-        ex_free(fs, &t.st, 0);
+        ex_drop_entry(fs, &d->st, &t);
+    }
+    for (n = fs->nodes; n; n = n->next) {
+        if (n->orphan || n->pd.first != o->st.first || n->idx != e.idx) continue;
+        n->pd = d->st;
+        n->idx = added.idx;
+        n->vfs.inode = (uint64_t)n->pd.first << 32 | n->idx;
     }
 out:
     return ex_done(fs, r);
@@ -1071,10 +1163,19 @@ static vfs_node_t *ex_do_mount(const char *device, const char *mountpoint) {
 
 static int ex_do_sync(vfs_node_t *node, int data_only) {
     blkdev_t *d BLKDEV_REF = NULL;
+    ex_fs_t *fs;
+    int result;
 
     (void)data_only;
-    if (!node || !(d = blkdev_get(((ex_node_t *)node)->fs->dev))) return -1;
-    return d->ops->flush ? d->ops->flush(d) : 0;
+    if (!node) return -5;
+    fs = ((ex_node_t *)node)->fs;
+    d = blkdev_get(fs->dev);
+    if (!d) return -5;
+    mutex_lock(&fs->lock);
+    result = ex_sync(fs);
+    if (!result) result = blkdev_flush(d);
+    mutex_unlock(&fs->lock);
+    return result ? -5 : 0;
 }
 
 static int ex_do_statfs(vfs_node_t *root, vfs_statfs_t *st) {
@@ -1108,8 +1209,14 @@ static int ex_do_unmount(vfs_node_t *root) {
     if (!root) return -1;
     if (__atomic_load_n(&root->ref_count, __ATOMIC_ACQUIRE) != 1) return -16;
     fs = ((ex_node_t *)root)->fs;
-    ex_do_sync(root, 0);
-    if (fs->vdirty == 1) ex_flag(fs, 0);
+    mutex_lock(&fs->lock);
+    if (fs->nodes) {
+        mutex_unlock(&fs->lock);
+        return -16;
+    }
+    mutex_unlock(&fs->lock);
+    if (ex_do_sync(root, 0)) return -5;
+    if (fs->vdirty == 1 && ex_flag(fs, 0)) return -5;
     __atomic_sub_fetch(&root->ref_count, 1, __ATOMIC_ACQ_REL);
     vfs_release(root);
     ex_fini(fs);

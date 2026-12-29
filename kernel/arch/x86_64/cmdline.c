@@ -4,6 +4,7 @@
 #include <lebirun/mem_map.h>
 #include <string.h>
 #include <stdio.h>
+#include <limits.h>
 
 static char *cmdline_buf;
 static char *init_path KERNEL_INIT_BSS;
@@ -15,15 +16,23 @@ static uint32_t screen_res_h KERNEL_INIT_BSS;
 static int screen_res_set KERNEL_INIT_BSS;
 static int lke_enabled KERNEL_INIT_BSS;
 
-static int KERNEL_EARLY_INIT parse_int(const char *s)
+static int KERNEL_EARLY_INIT cmdline_space(char c)
 {
-    int val;
-    int i;
+    return c == ' ' || c == '\t';
+}
 
+static int KERNEL_EARLY_INIT parse_int(const char *s, int fallback)
+{
+    int val, digit;
+
+    if (*s < '0' || *s > '9') return fallback;
     val = 0;
-    for (i = 0; s[i] >= '0' && s[i] <= '9'; i++)
-        val = val * 10 + (s[i] - '0');
-    return val;
+    for (; *s >= '0' && *s <= '9'; s++) {
+        digit = *s - '0';
+        if (val > (INT_MAX - digit) / 10) return fallback;
+        val = val * 10 + digit;
+    }
+    return !*s || cmdline_space(*s) ? val : fallback;
 }
 
 static int KERNEL_EARLY_INIT parse_resolution(const char *s, uint32_t *w, uint32_t *h)
@@ -47,7 +56,7 @@ static int KERNEL_EARLY_INIT parse_resolution(const char *s, uint32_t *w, uint32
         s++;
     }
     if (height == 0) return -1;
-    if (*s && *s != ' ') return -1;
+    if (*s && !cmdline_space(*s)) return -1;
     *w = width;
     *h = height;
     return 0;
@@ -61,12 +70,13 @@ static const char *KERNEL_EARLY_INIT find_param(const char *cmdline,
 
     klen = strlen(key);
     p = cmdline;
+    while (cmdline_space(*p)) p++;
     while (*p) {
         if (strncmp(p, key, klen) == 0 && p[klen] == '=')
             return p + klen + 1;
-        while (*p && *p != ' ')
+        while (*p && !cmdline_space(*p))
             p++;
-        while (*p == ' ')
+        while (cmdline_space(*p))
             p++;
     }
     return NULL;
@@ -78,7 +88,7 @@ static char *KERNEL_EARLY_INIT duplicate_value(const char *start)
     char *value;
 
     length = 0;
-    while (start[length] && start[length] != ' ') length++;
+    while (start[length] && !cmdline_space(start[length])) length++;
     if (length == SIZE_MAX) return NULL;
     value = (char *)kmalloc(length + 1);
     if (!value) return NULL;
@@ -114,7 +124,7 @@ void KERNEL_EARLY_INIT cmdline_parse(const char *cmdline_str)
 
         val = find_param(raw, "consoles");
         if (val) {
-            num_consoles = parse_int(val);
+            num_consoles = parse_int(val, num_consoles);
             if (num_consoles < 1)
                 num_consoles = 1;
         }
@@ -125,7 +135,7 @@ void KERNEL_EARLY_INIT cmdline_parse(const char *cmdline_str)
 
         val = find_param(raw, "text");
         if (val)
-            text_mode = parse_int(val);
+            text_mode = parse_int(val, text_mode);
 
         val = find_param(raw, "screen.res");
         if (val)
@@ -134,7 +144,7 @@ void KERNEL_EARLY_INIT cmdline_parse(const char *cmdline_str)
 
         val = find_param(raw, "lke");
         if (val)
-            lke_enabled = parse_int(val);
+            lke_enabled = parse_int(val, lke_enabled);
     }
 
     if (raw[0]) printf("CMDLINE: \"%s\"\n", raw);

@@ -4,10 +4,14 @@
 #include "host.h"
 
 task_t *all_tasks_head;
+static _Thread_local task_t *running_task;
+static _Thread_local int scheduler_depth;
+static int held_io_locks;
+static task_fd_io_t *blocking_io;
 
 task_t *task_current(void)
 {
-    return NULL;
+    return running_task;
 }
 
 void smp_tlb_flush_poll(void)
@@ -16,10 +20,64 @@ void smp_tlb_flush_poll(void)
 
 void lock_scheduler(void)
 {
+    scheduler_depth++;
 }
 
 void unlock_scheduler(void)
 {
+    assert(scheduler_depth > 0);
+    if (--scheduler_depth == 0 && running_task &&
+        running_task->state == TASK_BLOCKED)
+        assert(held_io_locks == 0);
+}
+
+void mutex_lock(mutex_t *mutex)
+{
+    assert(!mutex->locked);
+    mutex->locked = 1;
+    held_io_locks++;
+}
+
+void mutex_unlock(mutex_t *mutex)
+{
+    assert(mutex->locked && held_io_locks > 0);
+    mutex->locked = 0;
+    held_io_locks--;
+}
+
+void waitq_add(wait_queue_t *queue, task_t *task)
+{
+    lock_scheduler();
+    assert(!queue->head);
+    queue->head = task;
+    task->state = TASK_BLOCKED;
+    unlock_scheduler();
+}
+
+void waitq_wake_all(wait_queue_t *queue)
+{
+    lock_scheduler();
+    assert(queue->head && queue->head->state == TASK_BLOCKED);
+    queue->head->state = TASK_READY;
+    queue->head = NULL;
+    unlock_scheduler();
+}
+
+void schedule(void)
+{
+    task_t *waiter = running_task;
+
+    assert(waiter && waiter->state == TASK_BLOCKED && !held_io_locks && !scheduler_depth);
+    running_task = blocking_io->owner;
+    task_fd_io_end(blocking_io);
+    running_task = waiter;
+    assert(waiter->state == TASK_READY);
+    waiter->state = TASK_RUNNING;
+}
+
+void task_remove_wait_locked(task_t *task)
+{
+    assert(task == running_task && scheduler_depth && !blocking_io->waiters.head);
 }
 
 int task_ptr_valid(task_t *task)
@@ -95,6 +153,27 @@ static void test_shared_offsets_and_status(void)
     assert(task_fd_position_release(&copy) == 1);
 }
 
+static void test_file_io_wait_releases_locks_before_reschedule(void)
+{
+    task_t writer = {.state = TASK_RUNNING};
+    task_t reader = {.state = TASK_RUNNING};
+    vfs_node_t node = {.flags = VFS_FILE};
+    task_fd_io_t write_io = {0};
+    task_fd_io_t read_io = {0};
+
+    running_task = &writer;
+    task_fd_io_begin_node_access(&write_io, &node);
+    assert(write_io.owner == &writer);
+    blocking_io = &write_io;
+    running_task = &reader;
+    task_fd_io_begin_node_access(&read_io, &node);
+    assert(read_io.owner == &reader && !write_io.owner);
+    task_fd_io_end(&read_io);
+    assert(!read_io.owner && !held_io_locks && !scheduler_depth);
+    blocking_io = NULL;
+    running_task = NULL;
+}
+
 enum { WORKERS = 2, DESCRIPTORS_PER_WORKER = 32 };
 
 struct allocation_worker {
@@ -156,6 +235,7 @@ int main(void)
     RUN(test_descriptor_growth_and_reclaim);
     RUN(test_shared_table_growth);
     RUN(test_shared_offsets_and_status);
+    RUN(test_file_io_wait_releases_locks_before_reschedule);
     RUN(test_concurrent_descriptor_allocation);
     return 0;
 }

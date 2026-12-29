@@ -431,6 +431,10 @@ static void termios_init_defaults(int tty_id) {
     tty_pgrp[tty_id] = 0;
 }
 
+int tty_echo_enabled(int tty_id) {
+    return tty_valid_id(tty_id) && (tty_termios[tty_id].c_lflag & ECHO);
+}
+
 static int get_tty_id_for_fd(int fd) {
     task_fd_t *tfd;
     vfs_node_t *node;
@@ -512,10 +516,10 @@ static int sys_tcsetattr(int fd, const char *actions_ptr,
     struct kernel_termios value;
 
     actions = (int)(uintptr_t)actions_ptr;
+    if (actions < TCSANOW || actions > TCSAFLUSH) return -EINVAL;
 
     pty_fd = pty_task_endpoint(fd);
     if (pty_fd >= 0) {
-        if (actions < TCSANOW || actions > TCSAFLUSH) return -EINVAL;
         addr = termios_ptr;
         if (!addr || !user_access_ok((void *)(uintptr_t)addr,
                                      sizeof(value), UACCESS_READ))
@@ -625,7 +629,7 @@ static int pty_ioctl_user(int pty_fd, unsigned long request, uint64_t arg) {
     return result;
 }
 
-static int sys_ioctl(int fd, const char *request_ptr, uint64_t arg) {
+static int sys_ioctl(int fd, const char *request_ptr, uint64_t arg, int native) {
     unsigned long request;
     int tty_id;
     int graphics_result;
@@ -743,6 +747,9 @@ static int sys_ioctl(int fd, const char *request_ptr, uint64_t arg) {
             (void)arg;
             return 0;
 
+        case TCSBRK:
+            return tty_id >= 0 ? 0 : -ENOTTY;
+
         case TCXONC:
             return sys_tcflow(fd, (const char *)(uintptr_t)arg, 0);
 
@@ -833,11 +840,11 @@ static int sys_ioctl(int fd, const char *request_ptr, uint64_t arg) {
             return 0;
 
         case FIONREAD:
-            if (fd == 0 && tty_id >= 0) {
+            if (tty_id >= 0) {
                 if (!arg || !user_access_ok((void *)(uintptr_t)arg,
                                             sizeof(int),
                                             UACCESS_WRITE)) return -EFAULT;
-                tmp_int = keyboard_has_data_for(tty_id) ? 1 : 0;
+                tmp_int = keyboard_pending_bytes_for(tty_id);
                 if (copy_to_user((void *)(uintptr_t)arg, &tmp_int,
                                  sizeof(int)) < 0) return -EFAULT;
                 return 0;
@@ -877,8 +884,8 @@ static int sys_ioctl(int fd, const char *request_ptr, uint64_t arg) {
                                         UACCESS_WRITE)) return -EFAULT;
             memset(&tmp_vst, 0, sizeof(tmp_vst));
             tmp_vst.v_active = (uint16_t)(console_get_current() + 1);
-            tmp_vst.v_state = 0;
-            for (ci = 0; ci < tty_count && ci < 16; ci++) {
+            tmp_vst.v_state = native && tty_count >= 16 ? VT_STATE_CONSOLE16 : 0;
+            for (ci = 0; ci < tty_count && ci + 1 < (int)(8 * sizeof(tmp_vst.v_state)); ci++) {
                 tmp_vst.v_state |= (uint16_t)(1 << (ci + 1));
             }
             if (copy_to_user((void *)(uintptr_t)arg, &tmp_vst,
@@ -1115,6 +1122,8 @@ static int sys_tcflow(int fd, const char *action_ptr, int unused) {
     int tty_id;
     int pty_fd;
     int result;
+    char control;
+    extern void serial_write_direct(const char *, size_t);
 
     (void)unused;
     action = (int)(uintptr_t)action_ptr;
@@ -1140,7 +1149,12 @@ static int sys_tcflow(int fd, const char *action_ptr, int unused) {
         descriptor_ready_notify();
         return 0;
     }
-    if (action == TCIOFF || action == TCION) return 0;
+    if (action == TCIOFF || action == TCION) {
+        if (tty_id != 0) return -ENOTTY;
+        control = tty_termios[tty_id].c_cc[action == TCIOFF ? VSTOP : VSTART];
+        if (control) serial_write_direct(&control, 1);
+        return 0;
+    }
     return -EINVAL;
 }
 
@@ -1202,7 +1216,7 @@ static int sys_tcsetpgrp(int fd, const char *pgrp_ptr, int unused) {
     pty_fd = pty_task_endpoint(fd);
     if (pty_fd >= 0) {
         result = pty_ioctl(pty_fd, TIOCSPGRP, &pgrp);
-        return result < 0 ? -ENOTTY : 0;
+        return result < 0 ? result : 0;
     }
 
     tty_id = get_tty_id_for_fd(fd);

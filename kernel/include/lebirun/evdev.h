@@ -31,6 +31,8 @@
 #define BTN_LEFT        0x110
 #define BTN_RIGHT       0x111
 #define BTN_MIDDLE      0x112
+#define BTN_SIDE        0x113
+#define BTN_EXTRA       0x114
 #define BTN_TOOL_FINGER 0x145
 #define BTN_TOOL_QUINTTAP 0x148
 #define BTN_TOUCH       0x14A
@@ -138,6 +140,7 @@
 #define KEY_PAGEDOWN    109
 #define KEY_INSERT      110
 #define KEY_DELETE      111
+#define KEY_PAUSE       119
 #define KEY_MAX         0x2FF
 
 #define BUS_I8042       0x11
@@ -222,7 +225,7 @@ void evdev_release_grabs(pid_t pid);
 struct evdev_device *evdev_get_kbd(void);
 struct evdev_device *evdev_get_mouse(void);
 void evdev_mouse_set_abs(int32_t max);
-void evdev_mouse_packet(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel);
+void evdev_mouse_packet(uint8_t buttons, int dx, int dy, int8_t wheel);
 struct evdev_device *evdev_register_touchpad(const struct input_id *id,
     const struct input_absinfo *axes, uint32_t slots, int button);
 int evdev_touchpad_frame(struct evdev_device *dev,

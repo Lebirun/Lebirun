@@ -21,6 +21,7 @@
 #include <lebirun/evdev.h>
 #include <lebirun/keyboard.h>
 #include <lebirun/rng.h>
+#include <lebirun/ramfs.h>
 #include <string.h>
 #include <stdio.h>
 #include <errno.h>
@@ -725,19 +726,26 @@ static uint64_t proc_version_read(vfs_node_t *node, uint64_t offset, uint64_t si
     return size;
 }
 
+static uint64_t proc_cpu_stopped_ticks(cpu_info_t *cpu);
+extern volatile uint64_t cpu_idle_ticks;
+
 static uint64_t proc_uptime_read(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buffer) {
     char buf[64];
-    uint64_t seconds;
-    int len;
+    uint64_t uptime, idle, frequency;
+    int len, i;
     uint64_t remaining;
-    
+
     (void)node;
-    
-    seconds = tick_count / pit_freq;
-    len = snprintf(buf, sizeof(buf), "%lu.%02lu %lu.%02lu\n", 
-        seconds, (tick_count % pit_freq) * 100 / pit_freq,
-        seconds, 0UL);
-    
+
+    frequency = pit_freq ? pit_freq : 1000;
+    uptime = timekeeping_monotonic_ns() / 10000000;
+    idle = cpu_idle_ticks;
+    for (i = 0; cpus && i < cpu_count; i++)
+        idle += proc_cpu_stopped_ticks(&cpus[i]);
+    len = snprintf(buf, sizeof(buf), "%lu.%02lu %lu.%02lu\n",
+                   uptime / 100, uptime % 100,
+                   idle / frequency, idle % frequency * 100 / frequency);
+
     if (offset >= (uint64_t)len) return 0;
     remaining = (uint64_t)len - offset;
     if (size > remaining) size = remaining;
@@ -795,11 +803,11 @@ static uint64_t proc_meminfo_read(vfs_node_t *node, uint64_t offset, uint64_t si
         used_kb,
         reclaimable_kb,
         0UL,
+        reclaimable_kb,
         0UL,
         0UL,
         0UL,
-        0UL,
-        0UL,
+        ramfs_tmpfs_bytes() / 1024,
         0UL,
         heap_total_kb,
         heap_used_kb,
@@ -814,38 +822,24 @@ static uint64_t proc_meminfo_read(vfs_node_t *node, uint64_t offset, uint64_t si
 
 static uint64_t proc_cpuinfo_read(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buffer) {
     char *info;
-    char vendor[13];
     size_t capacity;
-    uint64_t len;
-    uint64_t remaining;
-    uint32_t eax;
-    uint32_t ebx;
-    uint32_t ecx;
-    uint32_t edx;
-    uint32_t family;
-    uint32_t model;
-    int written;
-    int i;
-    
+    uint64_t len, remaining;
+    uint32_t signature, family, model;
+    int written, i;
+
     (void)node;
-    
-    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx),
-                     "=d"(edx) : "a"(0));
-    memcpy(vendor, &ebx, 4);
-    memcpy(vendor + 4, &edx, 4);
-    memcpy(vendor + 8, &ecx, 4);
-    vendor[12] = '\0';
-    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx),
-                     "=d"(edx) : "a"(1));
-    family = (eax >> 8) & 0xF;
-    if (family == 0xF) family += (eax >> 20) & 0xFF;
-    model = (eax >> 4) & 0xF;
-    if (family == 6 || family == 15) model |= ((eax >> 16) & 0xF) << 4;
+
     capacity = (size_t)(cpu_count > 0 ? cpu_count : 1) * 160;
     info = (char *)kmalloc(capacity);
     if (!info) return 0;
     len = 0;
-    for (i = 0; i < (cpu_count > 0 ? cpu_count : 1); i++) {
+    for (i = 0; cpus && i < cpu_count; i++) {
+        if (!cpus[i].active) continue;
+        signature = cpus[i].cpu_signature;
+        family = (signature >> 8) & 0xf;
+        model = (signature >> 4) & 0xf;
+        if (family == 6 || family == 15) model |= ((signature >> 16) & 0xf) << 4;
+        if (family == 15) family += (signature >> 20) & 0xff;
         written = snprintf(info + len, capacity - len,
             "processor\t: %d\n"
             "vendor_id\t: %s\n"
@@ -853,8 +847,7 @@ static uint64_t proc_cpuinfo_read(vfs_node_t *node, uint64_t offset, uint64_t si
             "model\t\t: %u\n"
             "stepping\t: %u\n"
             "apicid\t\t: %lu\n\n",
-            i, vendor, family, model, eax & 0xF,
-            cpus && i < cpu_count ? cpus[i].lapic_id : 0);
+            i, cpus[i].vendor, family, model, signature & 0xf, cpus[i].lapic_id);
         if (written < 0) break;
         len += (uint64_t)written;
         if (len >= capacity) {
@@ -875,15 +868,18 @@ static uint64_t proc_cpuinfo_read(vfs_node_t *node, uint64_t offset, uint64_t si
 }
 
 static uint64_t proc_loadavg_read(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buffer) {
-    char buf[64];
-    int len;
-    uint64_t remaining;
-    
+    char buf[96];
+    int len, running, total;
+    uint64_t remaining, averages[3];
+
     (void)node;
-    
-    len = snprintf(buf, sizeof(buf), "0.00 0.00 0.00 1/1 %d\n",
-        current_task ? current_task->pid : 1);
-    
+    task_get_load_stats(averages, &running, &total);
+    len = snprintf(buf, sizeof(buf), "%lu.%02lu %lu.%02lu %lu.%02lu %d/%d %d\n",
+                   averages[0] / 100, averages[0] % 100,
+                   averages[1] / 100, averages[1] % 100,
+                   averages[2] / 100, averages[2] % 100,
+                   running, total, task_last_id());
+
     if (offset >= (uint64_t)len) return 0;
     remaining = (uint64_t)len - offset;
     if (size > remaining) size = remaining;
@@ -902,15 +898,31 @@ static uint64_t proc_self_stat_read(vfs_node_t *node, uint64_t offset, uint64_t 
     uint64_t vsize_val;
     uint64_t rss_val;
     task_state_t state;
-    
+    uint64_t frequency;
+    unsigned int threads;
+    pid_t group;
+    task_t *member;
+    int nice;
+
     len = 0;
-    task = procfs_get_task(node);
+    task = task_find_retain(procfs_node_pid(node));
     
     if (task) {
         state = task->state;
-        utime_val = task->utime;
-        stime_val = task->stime;
-        starttime_val = task->start_tick;
+        frequency = pit_freq ? pit_freq : 1000;
+        utime_val = task->utime * 100 / frequency;
+        stime_val = task->stime * 100 / frequency;
+        starttime_val = task->start_tick * 100 / frequency;
+        nice = task_get_nice(task);
+        group = task->thread ? task->ppid : task->pid;
+        threads = 0;
+        lock_scheduler();
+        for (member = all_tasks_head; member; member = member->all_next) {
+            if ((member->thread ? member->ppid : member->pid) == group &&
+                (member == task || member->state != TASK_DEAD))
+                threads++;
+        }
+        unlock_scheduler();
         vsize_val = task->vm->user_pages_count * 4096;
         rss_val = task->vm->user_pages_count;
         if (task->is_kernel_task && rss_val == 0) {
@@ -918,7 +930,7 @@ static uint64_t proc_self_stat_read(vfs_node_t *node, uint64_t offset, uint64_t 
             rss_val = task->kernel_stack_size / 4096;
         }
         len = snprintf(buf, sizeof(buf),
-            "%d (%s) %c %d %d %d 0 -1 0 0 0 0 0 %lu %lu 0 0 20 0 1 0 %lu %lu %lu -1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+            "%d (%s) %c %d %d %d 0 -1 0 0 0 0 0 %lu %lu 0 0 %d %d %u 0 %lu %lu %lu -1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
             task->pid,
             task->name[0] ? task->name : "unknown",
             state == TASK_RUNNING || state == TASK_READY ? 'R' :
@@ -930,9 +942,13 @@ static uint64_t proc_self_stat_read(vfs_node_t *node, uint64_t offset, uint64_t 
             task->sid,
             utime_val,
             stime_val,
+            20 + nice,
+            nice,
+            threads,
             starttime_val,
             vsize_val,
             rss_val);
+        task_release_ref(task);
     }
     
     if (offset >= (uint64_t)len) return 0;
@@ -945,19 +961,32 @@ static uint64_t proc_self_stat_read(vfs_node_t *node, uint64_t offset, uint64_t 
 static uint64_t proc_self_statm_read(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buffer) {
     char buf[128];
     int len;
-    uint64_t pages;
-    uint64_t remaining;
+    uint64_t pages, shared, remaining, addr, end;
     task_t *task;
-    
+    task_file_map_t *map;
+    int i;
+
     len = 0;
-    task = procfs_get_task(node);
-    
+    task = task_find_retain(procfs_node_pid(node));
     if (task) {
+        task_vm_lock(task);
         pages = task->vm->user_pages_count;
+        shared = 0;
+        for (i = 0; i < task->vm->file_map_count; i++) {
+            map = &task->vm->file_maps[i];
+            if (!(map->map_flags & (TASK_VMA_FILE | TASK_VMA_SHARED)) ||
+                (map->map_flags & TASK_VMA_DEVICE)) continue;
+            end = map->vaddr + map->memsz;
+            for (addr = map->vaddr & ~(PAGE_SIZE - 1); addr < end; addr += PAGE_SIZE)
+                if (vmm_get_phys_in_pml4(task->pml4_phys, addr)) shared++;
+        }
+        task_vm_unlock(task);
+        if (shared > pages) shared = pages;
         len = snprintf(buf, sizeof(buf), "%lu %lu %lu 1 0 %lu 0\n",
-            pages, pages, pages / 2, pages);
+                       pages, pages, shared, pages);
+        task_release_ref(task);
     }
-    
+
     if (offset >= (uint64_t)len) return 0;
     remaining = (uint64_t)len - offset;
     if (size > remaining) size = remaining;
@@ -1090,20 +1119,20 @@ static uint64_t proc_stat_read(vfs_node_t *node, uint64_t offset, uint64_t size,
     int len;
     int written;
     int i;
-    int process_count;
+    uint64_t process_count;
     int blocked;
     uint64_t remaining;
     uint64_t uptime_ns;
     uint64_t btime;
     extern volatile uint64_t cpu_user_ticks;
     extern volatile uint64_t cpu_system_ticks;
-    extern volatile uint64_t cpu_idle_ticks;
     uint64_t user_t;
     uint64_t sys_t;
     uint64_t idle_t;
     uint64_t running;
     task_t *t;
     extern volatile uint64_t task_context_switches;
+    extern uint64_t hardware_interrupts;
     
     (void)node;
     
@@ -1128,8 +1157,7 @@ static uint64_t proc_stat_read(vfs_node_t *node, uint64_t offset, uint64_t size,
     btime = timekeeping_realtime_ns();
     btime = btime > uptime_ns ? (btime - uptime_ns) / 1000000000ULL : 0;
     
-    process_count = 0;
-    task_get_cached_stats(&process_count, NULL, NULL, NULL);
+    process_count = __atomic_load_n(&task_processes_created, __ATOMIC_RELAXED);
     capacity = (size_t)(cpu_count + 10) * 96;
     buf = (char *)kmalloc(capacity);
     if (!buf) return 0;
@@ -1150,11 +1178,11 @@ static uint64_t proc_stat_read(vfs_node_t *node, uint64_t offset, uint64_t size,
         "intr %lu 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"
         "ctxt %lu\n"
         "btime %lu\n"
-        "processes %d\n"
+        "processes %lu\n"
         "procs_running %lu\n"
         "procs_blocked %d\n"
         "softirq 0 0 0 0 0 0 0 0 0 0 0\n",
-        tick_count,
+        __atomic_load_n(&hardware_interrupts, __ATOMIC_RELAXED),
         task_context_switches,
         btime,
         process_count,

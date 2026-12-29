@@ -340,15 +340,18 @@ int fat_sync_fsinfo(fat_fs_t *fs) {
 
     if (!fs->fsinfo || !fs->fsinfo_dirty) return 0;
     if (fat_read_lba(fs, fs->fsinfo, p) != 0) return -1;
-    fs->fsinfo_dirty = 0;
-    if (fat_get32(p) != 0x41615252 || fat_get32(p + 484) != 0x61417272)
+    if (fat_get32(p) != 0x41615252 || fat_get32(p + 484) != 0x61417272) {
+        fs->fsinfo_dirty = 0;
         return 0;
+    }
     if (hint < 2 || hint >= fs->cluster_count + 2) hint = UINT32_MAX;
     for (i = 0; i < 4; i++) {
         p[488 + i] = (uint8_t)(fs->free_count >> (i * 8));
         p[492 + i] = (uint8_t)(hint >> (i * 8));
     }
-    return fat_write_lba(fs, fs->fsinfo, p);
+    if (fat_write_lba(fs, fs->fsinfo, p) != 0) return -1;
+    fs->fsinfo_dirty = 0;
+    return 0;
 }
 
 int fat_to_sfn(const char *name, uint8_t sfn[FAT_SFN_LEN]) {
@@ -677,7 +680,7 @@ static int fat_sfn_used(fat_fs_t *fs, uint32_t dir_cluster, int is_root,
 
 int fat_dir_create(fat_fs_t *fs, uint32_t dir_cluster, int is_root,
                    const char *name, const uint8_t *tmpl,
-                   uint64_t *entry_lba, uint32_t *entry_off) {
+                   fat_found_t *created) {
     fat_entry_t e;
     fat_cur_t cur = {0, 0};
     uint8_t basis[FAT_SFN_LEN];
@@ -748,8 +751,14 @@ int fat_dir_create(fat_fs_t *fs, uint32_t dir_cluster, int is_root,
         }
         if (fat_dir_emit(fs, lba, off, &e) != 0) return -1;
     }
-    if (entry_lba) *entry_lba = lba;
-    if (entry_off) *entry_off = off;
+    if (created) {
+        created->start = i;
+        created->idx = i + n - 1;
+        created->lba = lba;
+        created->off = off;
+        created->e = e;
+        created->len = len;
+    }
     return 0;
 }
 
@@ -761,12 +770,15 @@ int fat_dir_remove(fat_fs_t *fs, uint32_t dir_cluster, int is_root,
     uint64_t lba;
     uint32_t off;
 
-    for (i = f->start; i <= f->idx; i++) {
+    e = f->e;
+    e.raw[0] = 0xE5;
+    if (fat_dir_emit(fs, f->lba, f->off, &e) != 0) return -5;
+    for (i = f->start; i < f->idx; i++) {
         if (fat_dir_slot(fs, dir_cluster, is_root, i, &lba, &off, &cur) != 0 ||
             fat_read_entry(fs, lba, off, &e) != 0)
-            return -1;
+            break;
         e.raw[0] = 0xE5;
-        if (fat_dir_emit(fs, lba, off, &e) != 0) return -1;
+        if (fat_dir_emit(fs, lba, off, &e) != 0) break;
     }
     return 0;
 }

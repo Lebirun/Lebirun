@@ -782,7 +782,6 @@ static int sys_madvise(void *addr, size_t length, int advice) {
     uint64_t start;
     uint64_t stop;
     task_file_map_t *map;
-    task_ext_t *e;
     uint32_t set;
     uint32_t clear;
     int result;
@@ -867,15 +866,11 @@ static int sys_madvise(void *addr, size_t length, int advice) {
     }
     if (advice == MADV_NORMAL || advice == MADV_SEQUENTIAL ||
         advice == MADV_RANDOM) {
-        e = task_ext_get(current_task, 1);
-        if (!e) return -ENOMEM;
-        if (advice == MADV_SEQUENTIAL)
-            e->readahead_pages = 17;
-        else if (advice == MADV_RANDOM)
-            e->readahead_pages = 1;
-        else
-            e->readahead_pages = 2;
-        return 0;
+        if (!user_range_covered_by_vmas(base, size)) return -ENOMEM;
+        set = advice == MADV_SEQUENTIAL ? TASK_VMA_SEQUENTIAL :
+              advice == MADV_RANDOM ? TASK_VMA_RANDOM : 0;
+        return task_advise_vm_areas(current_task, base, size, set,
+                                   TASK_VMA_SEQUENTIAL | TASK_VMA_RANDOM) == 0 ? 0 : -ENOMEM;
     }
     if (advice == MADV_WILLNEED) {
         if (!user_range_covered_by_vmas(base, size)) return -ENOMEM;

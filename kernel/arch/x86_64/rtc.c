@@ -11,7 +11,6 @@
 #define RTC_DAY      0x07
 #define RTC_MONTH    0x08
 #define RTC_YEAR     0x09
-#define RTC_CENTURY  0x32
 #define RTC_STATUS_A 0x0A
 #define RTC_STATUS_B 0x0B
 
@@ -29,21 +28,37 @@ static int is_updating(void) {
     return (inb(CMOS_DATA) & 0x80) != 0;
 }
 
-static void read_rtc(uint8_t *second, uint8_t *minute, uint8_t *hour,
+static uint8_t rtc_century_register;
+
+void rtc_set_century_register(uint8_t reg) {
+    if (reg < 0x80) rtc_century_register = reg;
+}
+
+static unsigned int rtc_month_days(uint16_t year, uint8_t month) {
+    static const uint8_t days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+
+    return days[month - 1] +
+           (month == 2 && year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
+}
+
+static int read_rtc(uint8_t *second, uint8_t *minute, uint8_t *hour,
                      uint8_t *day, uint8_t *month, uint16_t *year) {
     uint8_t century;
     uint8_t status_b;
     uint8_t pm;
+    unsigned int polls = 0;
 
     do {
-        while (is_updating());
+        do {
+            if (++polls == 100000) return -1;
+        } while (is_updating());
         *second = read_cmos(RTC_SECONDS);
         *minute = read_cmos(RTC_MINUTES);
         *hour = read_cmos(RTC_HOURS);
         *day = read_cmos(RTC_DAY);
         *month = read_cmos(RTC_MONTH);
         *year = read_cmos(RTC_YEAR);
-        century = read_cmos(RTC_CENTURY);
+        century = rtc_century_register ? read_cmos(rtc_century_register) : 0;
         status_b = read_cmos(RTC_STATUS_B);
     } while (is_updating() || read_cmos(RTC_SECONDS) != *second);
 
@@ -64,13 +79,13 @@ static void read_rtc(uint8_t *second, uint8_t *minute, uint8_t *hour,
 
     if (!century) century = *year < 70 ? 20 : 19;
     *year = *year + (century * 100);
+    return 0;
 }
 
 static uint64_t days_since_epoch(uint16_t year, uint8_t month, uint8_t day) {
     uint64_t days;
     uint16_t y;
     uint8_t m;
-    const uint8_t days_in_month[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
 
     days = 0;
 
@@ -82,12 +97,7 @@ static uint64_t days_since_epoch(uint16_t year, uint8_t month, uint8_t day) {
         }
     }
 
-    for (m = 1; m < month; m++) {
-        days += days_in_month[m - 1];
-        if (m == 2 && ((year % 4 == 0 && year % 100 != 0) || (year % 400 == 0))) {
-            days += 1;
-        }
-    }
+    for (m = 1; m < month; m++) days += rtc_month_days(year, m);
 
     days += day - 1;
 
@@ -100,8 +110,8 @@ uint64_t rtc_get_time(void) {
     uint64_t days;
     uint64_t timestamp;
 
-    read_rtc(&second, &minute, &hour, &day, &month, &year);
-    if (year < 1970 || !month || month > 12 || !day || day > 31 ||
+    if (read_rtc(&second, &minute, &hour, &day, &month, &year) < 0) return 0;
+    if (year < 1970 || !month || month > 12 || !day || day > rtc_month_days(year, month) ||
         hour > 23 || minute > 59 || second > 59)
         return 0;
 

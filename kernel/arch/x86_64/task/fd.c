@@ -575,6 +575,7 @@ static void fd_io_claim(task_fd_io_t *io, uint64_t first, uint64_t second) {
         link = fd_io_conflict(bucket[0], first, task, io);
         if (!link && second) link = fd_io_conflict(bucket[1], second, task, io);
         if (link) {
+            lock_scheduler();
             waitq_add(&link->io->waiters, task);
         } else {
             io->owner = task;
@@ -592,6 +593,7 @@ static void fd_io_claim(task_fd_io_t *io, uint64_t first, uint64_t second) {
         if (bucket[1] != bucket[0]) mutex_unlock(&fd_io_locks[bucket[1]]);
         mutex_unlock(&fd_io_locks[bucket[0]]);
         if (io->owner) return;
+        unlock_scheduler();
         schedule();
         lock_scheduler();
         task_remove_wait_locked(task);

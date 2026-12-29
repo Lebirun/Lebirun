@@ -660,13 +660,26 @@ static void socket_drop_operation(int *index) {
 }
 
 void socket_close_task(task_t *task) {
+    task_t *running;
+    uint8_t pinned;
     int i;
     int locked;
     int idx;
 
     if (!task || !task->fds) return;
     locked = task_fd_lock(task);
-    spin_lock(&socket_table_lock);
+    running = current_task;
+    pinned = running ? running->kernel_cpu_pinned : 0;
+    if (running && !pinned) {
+        for (;;) {
+            running->kernel_cpu_pinned = 1;
+            if (spin_trylock(&socket_table_lock)) break;
+            running->kernel_cpu_pinned = 0;
+            cpu_relax();
+        }
+    } else {
+        spin_lock(&socket_table_lock);
+    }
     for (i = 0; i < task->fds_capacity; i++) {
         if (!task->fds[i].in_use || task->fds[i].type != FD_TYPE_SOCKET)
             continue;
@@ -676,6 +689,7 @@ void socket_close_task(task_t *task) {
     }
     socket_reclaim_storage();
     spin_unlock(&socket_table_lock);
+    if (running) running->kernel_cpu_pinned = pinned;
     task_fd_unlock(locked);
     descriptor_ready_notify();
 }

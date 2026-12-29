@@ -10,6 +10,7 @@
 #include <lebirun/cmdline.h>
 #include <string.h>
 #include <stdint.h>
+#include <errno.h>
 
 extern void terminal_putchar(char c);
 extern void serial_putchar(char c);
@@ -528,6 +529,7 @@ static void console_enter_alt_screen(console_t *con) {
     con->alt_saved_cols = con->buffer_cols;
     con->alt_saved_cx = con->cursor_x;
     con->alt_saved_cy = con->cursor_y;
+    con->alt_saved_wrap_pending = con->wrap_pending;
     con->alt_saved_scroll = con->scroll_offset;
 
     con->buffer = new_buf;
@@ -536,6 +538,7 @@ static void console_enter_alt_screen(console_t *con) {
     con->cursor_x = 0;
     con->cursor_y = 0;
     con->scroll_offset = 0;
+    con->wrap_pending = 0;
     con->alt_screen_active = 1;
 
     spin_unlock(&console_lock);
@@ -574,6 +577,7 @@ static void console_leave_alt_screen(console_t *con) {
     con->buffer_cols = con->alt_saved_cols;
     con->cursor_x = con->alt_saved_cx;
     con->cursor_y = con->alt_saved_cy;
+    con->wrap_pending = con->alt_saved_wrap_pending;
     con->scroll_offset = con->alt_saved_scroll;
 
     con->alt_saved_buffer = NULL;
@@ -1420,6 +1424,7 @@ static void console_rewrap_one(console_t *con, uint64_t old_cols, uint64_t new_c
                 con->cursor_y = src_row;
                 con->cursor_x = new_cursor_chars - chars_counted;
                 if (con->cursor_x >= new_cols) con->cursor_x = new_cols - 1;
+    if (old_cols != new_cols) con->wrap_pending = 0;
                 break;
             }
 
@@ -1518,6 +1523,12 @@ void KERNEL_EARLY_INIT console_init(void) {
         con->scroll_top = 0;
         con->scroll_bottom = 0;
         con->cursor_visible = 1;
+        con->wrap_pending = 0;
+        con->saved_wrap_pending = 0;
+        con->saved_ansi_fg = 7;
+        con->saved_ansi_bg = 0;
+        con->saved_ansi_bold = 0;
+        con->saved_ansi_reverse = 0;
         con->saved_cursor_x = 0;
         con->saved_cursor_y = 0;
         con->alt_screen_active = 0;
@@ -1795,11 +1806,11 @@ void console_putchar(char c) {
     console_write_internal(current_console, &c, 1, 0, NULL);
 }
 
-static int parse_csi_params(const char *buf, int len, int *params, int max_params) {
+static int parse_csi_params(const char *buf, int len, int *params, int max_params, int default_value) {
     int count;
     int val;
     int has_digit;
-    int i;
+    int i, j, separators;
 
     count = 0;
     val = 0;
@@ -1811,15 +1822,21 @@ static int parse_csi_params(const char *buf, int len, int *params, int max_param
             else
                 val = INT32_MAX;
             has_digit = 1;
-        } else if (buf[i] == ';') {
-            params[count++] = has_digit ? val : 1;
+        } else if (buf[i] == ';' || (buf[i] == ':' && default_value == 0)) {
+            params[count++] = has_digit ? val : default_value;
+            if (buf[i] == ':' && count >= 2 && params[count-1] == 2 &&
+                (params[count-2] == 38 || params[count-2] == 48)) {
+                separators = 0;
+                for (j = i + 1; j < len && buf[j] != ';'; j++)
+                    if (buf[j] == ':') separators++;
+                if (separators == 3)
+                    while (i + 1 < len && buf[++i] != ':');
+            }
             val = 0;
             has_digit = 0;
         }
     }
-    if (has_digit && count < max_params) {
-        params[count++] = val;
-    }
+    if (len && count < max_params) params[count++] = has_digit ? val : default_value;
     return count;
 }
 
@@ -1958,6 +1975,40 @@ static int console_esc_append(console_t *con, char c) {
     return 1;
 }
 
+static int console_nearest_color(int red, int green, int blue) {
+    uint64_t rgb;
+    int i, best, distance, best_distance, dr, dg, db;
+
+    best = 0;
+    best_distance = INT32_MAX;
+    for (i = 0; i < 16; i++) {
+        rgb = console_ansi_color(i & 7, i >= 8);
+        dr = red - (int)((rgb >> 16) & 255);
+        dg = green - (int)((rgb >> 8) & 255);
+        db = blue - (int)(rgb & 255);
+        distance = dr * dr + dg * dg + db * db;
+        if (distance < best_distance) {
+            best = i;
+            best_distance = distance;
+        }
+    }
+    return best;
+}
+
+static int console_indexed_color(int color) {
+    static const int levels[] = {0, 95, 135, 175, 215, 255};
+
+    if ((unsigned)color > 255) return -1;
+    if (color < 16) return color;
+    if (color >= 232) {
+        color = 8 + (color - 232) * 10;
+        return console_nearest_color(color, color, color);
+    }
+    color -= 16;
+    return console_nearest_color(levels[color / 36], levels[color / 6 % 6],
+                                 levels[color % 6]);
+}
+
 static void console_handle_csi(int console_num, console_t *con, framebuffer_t *fb, uint64_t rows, uint64_t cols, int is_active) {
     char cmd;
     char *esc_data;
@@ -1976,14 +2027,14 @@ static void console_handle_csi(int console_num, console_t *con, framebuffer_t *f
     uint64_t c2;
     uint64_t top;
     uint64_t bot;
-    int count;
-    (void)console_num;
+    int count, color, red, green, blue;
 
     if (con->esc_len == 0) return;
     esc_data = console_esc_data(con);
+    cmd = esc_data[con->esc_len - 1];
     param_capacity = 1;
     for (n = 0; n < con->esc_len - 1; n++) {
-        if (esc_data[n] == ';') {
+        if (esc_data[n] == ';' || (cmd == 'm' && esc_data[n] == ':')) {
             if (param_capacity == INT32_MAX) return;
             param_capacity++;
         }
@@ -2002,8 +2053,6 @@ static void console_handle_csi(int console_num, console_t *con, framebuffer_t *f
     if (cols > con->buffer_cols) cols = con->buffer_cols;
     console_ensure_nondefault_color(con);
 
-    cmd = esc_data[con->esc_len - 1];
-    
     param_start = 0;
     is_private = 0;
     if (esc_data[0] == '?') {
@@ -2014,30 +2063,24 @@ static void console_handle_csi(int console_num, console_t *con, framebuffer_t *f
     memset(params, 0, (size_t)param_capacity * sizeof(int));
     nparams = parse_csi_params(esc_data + param_start,
                                con->esc_len - 1 - param_start,
-                               params, param_capacity);
+                               params, param_capacity, cmd == 'm' ? 0 : 1);
 
     if (is_private) {
-        if (cmd == 'h') {
-            if (nparams >= 1 && params[0] == 25) {
-                con->cursor_visible = 1;
-                if (is_active && fb) fb_set_cursor_hidden(0);
-            }
-            if (nparams >= 1 && params[0] == 1049) {
-                con->alt_screen_pending = 1;
-            }
-        } else if (cmd == 'l') {
-            if (nparams >= 1 && params[0] == 25) {
-                con->cursor_visible = 0;
-                if (is_active && fb) fb_set_cursor_hidden(1);
-            }
-            if (nparams >= 1 && params[0] == 1049) {
-                con->alt_screen_pending = -1;
+        if (cmd == 'h' || cmd == 'l') {
+            for (n = 0; n < nparams; n++) {
+                if (params[n] == 25) {
+                    con->cursor_visible = cmd == 'h';
+                    if (is_active && fb) fb_set_cursor_hidden(cmd == 'l');
+                } else if (params[n] == 1049) {
+                    con->alt_screen_pending = cmd == 'h' ? 1 : -1;
+                }
             }
         }
         if (params != inline_params) kfree(params);
         return;
     }
 
+    if (strchr("HfABCDEFGdr", cmd)) con->wrap_pending = 0;
     switch (cmd) {
     case 'H':
     case 'f':
@@ -2092,7 +2135,7 @@ static void console_handle_csi(int console_num, console_t *con, framebuffer_t *f
         break;
     case 'J':
         mode = (nparams >= 1) ? params[0] : 0;
-        if (mode == 2 || mode == 3) {
+        if (mode == 2) {
             if (con->allocated && con->buffer) {
                 for (r = 0; r < con->buffer_rows; r++) {
                     for (c2 = 0; c2 < con->buffer_cols; c2++) {
@@ -2102,23 +2145,21 @@ static void console_handle_csi(int console_num, console_t *con, framebuffer_t *f
                     con->line_wrapped[r] = 0;
                 }
             }
-            con->cursor_x = 0;
-            con->cursor_y = 0;
-            if (is_active && fb) {
-                fb->cursor_x = 0;
-                fb->cursor_y = 0;
-                console_fast_redraw_locked(console_num);
-            }
+            if (is_active && fb) console_fast_redraw_locked(console_num);
+        } else if (mode == 3) {
+            con->scroll_offset = 0;
         } else if (mode == 0) {
             for (c2 = con->cursor_x; c2 < cols && c2 < con->buffer_cols; c2++) {
                 console_char_row(con, con->cursor_y)[c2] = ' ';
                 if (con->color_buffer) console_color_row(con, con->cursor_y)[c2] = console_current_attr(con);
             }
-            for (r = con->cursor_y + 1; r < rows && r < con->buffer_rows; r++)
+            for (r = con->cursor_y + 1; r < rows && r < con->buffer_rows; r++) {
+                con->line_wrapped[r] = 0;
                 for (c2 = 0; c2 < cols && c2 < con->buffer_cols; c2++) {
                     console_char_row(con, r)[c2] = ' ';
                     if (con->color_buffer) console_color_row(con, r)[c2] = console_current_attr(con);
                 }
+            }
             if (is_active && fb) {
                 for (c2 = con->cursor_x; c2 < cols; c2++)
                     fb_putchar(' ', c2, con->cursor_y);
@@ -2127,11 +2168,13 @@ static void console_handle_csi(int console_num, console_t *con, framebuffer_t *f
                         fb_putchar(' ', c2, r);
             }
         } else if (mode == 1) {
-            for (r = 0; r < con->cursor_y && r < con->buffer_rows; r++)
+            for (r = 0; r < con->cursor_y && r < con->buffer_rows; r++) {
+                con->line_wrapped[r] = 0;
                 for (c2 = 0; c2 < cols && c2 < con->buffer_cols; c2++) {
                     console_char_row(con, r)[c2] = ' ';
                     if (con->color_buffer) console_color_row(con, r)[c2] = console_current_attr(con);
                 }
+            }
             for (c2 = 0; c2 <= con->cursor_x && c2 < con->buffer_cols; c2++) {
                 console_char_row(con, con->cursor_y)[c2] = ' ';
                 if (con->color_buffer) console_color_row(con, con->cursor_y)[c2] = console_current_attr(con);
@@ -2217,7 +2260,8 @@ static void console_handle_csi(int console_num, console_t *con, framebuffer_t *f
         n = (nparams >= 1 && params[0] > 0) ? params[0] : 1;
         top = con->cursor_y;
         bot = (con->scroll_bottom > 0) ? con->scroll_bottom : rows;
-        if (top >= bot) break;
+        if (top < con->scroll_top || top >= bot) break;
+        if ((uint64_t)n > bot - top) n = bot - top;
         for (count = 0; count < n; count++) {
             console_scroll_region_down(con, top, bot, cols);
         }
@@ -2234,7 +2278,8 @@ static void console_handle_csi(int console_num, console_t *con, framebuffer_t *f
         n = (nparams >= 1 && params[0] > 0) ? params[0] : 1;
         top = con->cursor_y;
         bot = (con->scroll_bottom > 0) ? con->scroll_bottom : rows;
-        if (top >= bot) break;
+        if (top < con->scroll_top || top >= bot) break;
+        if ((uint64_t)n > bot - top) n = bot - top;
         for (count = 0; count < n; count++) {
             console_scroll_region_up(con, top, bot, cols);
         }
@@ -2319,7 +2364,26 @@ static void console_handle_csi(int console_num, console_t *con, framebuffer_t *f
         } else {
             for (n = 0; n < nparams; n++) {
                 p = params[n];
-                if (p == 0) {
+                if (p == 38 || p == 48) {
+                    if (++n >= nparams) break;
+                    color = -1;
+                    if (params[n] == 5) {
+                        if (++n >= nparams) break;
+                        color = console_indexed_color(params[n]);
+                    } else if (params[n] == 2) {
+                        if (nparams - n < 4) break;
+                        red = params[++n];
+                        green = params[++n];
+                        blue = params[++n];
+                        if ((unsigned)red <= 255 && (unsigned)green <= 255 &&
+                            (unsigned)blue <= 255)
+                            color = console_nearest_color(red, green, blue);
+                    }
+                    if (color >= 0) {
+                        if (p == 38) con->ansi_fg = color;
+                        else con->ansi_bg = color;
+                    }
+                } else if (p == 0) {
                     con->ansi_fg = 7;
                     con->ansi_bg = 0;
                     con->ansi_bold = 0;
@@ -2455,7 +2519,6 @@ static int64_t console_write_internal(int console_num, const char *data,
     int fb_ok;
     char c;
     uint64_t tab_stop;
-    uint64_t t;
     uint64_t sc_top;
     uint64_t sc_bot;
     uint64_t sr;
@@ -2464,7 +2527,7 @@ static int64_t console_write_internal(int console_num, const char *data,
     framebuffer_t *fb;
 
     if (!console_initialized) {
-        if (user_buffer) return -1;
+        if (user_buffer) return -EFAULT;
         for (i = 0; i < size; i++) terminal_putchar(data[i]);
         return size;
     }
@@ -2476,7 +2539,7 @@ static int64_t console_write_internal(int console_num, const char *data,
 
     if (!consoles[target_console].allocated) {
         console_ensure_alloc(target_console);
-        if (!consoles[target_console].allocated) return size;
+        if (!consoles[target_console].allocated) return -ENOMEM;
     }
 
     con = &consoles[target_console];
@@ -2562,9 +2625,10 @@ static int64_t console_write_internal(int console_num, const char *data,
                     continue;
                 }
                 if (c == 'M') {
+                    con->wrap_pending = 0;
                     sc_top = con->scroll_top;
                     sc_bot = (con->scroll_bottom > 0) ? con->scroll_bottom : rows;
-                    if (con->cursor_y <= sc_top) {
+                    if (con->cursor_y == sc_top) {
                         console_scroll_region_down(con, sc_top, sc_bot, cols);
                         if (fb_ok) {
                             for (sr = sc_top; sr < sc_bot; sr++)
@@ -2574,7 +2638,7 @@ static int64_t console_write_internal(int console_num, const char *data,
                                 }
                             console_apply_colors(con, fb);
                         }
-                    } else {
+                    } else if (con->cursor_y > 0) {
                         con->cursor_y--;
                         if (fb_ok) { fb->cursor_y = con->cursor_y; }
                     }
@@ -2582,9 +2646,10 @@ static int64_t console_write_internal(int console_num, const char *data,
                     continue;
                 }
                 if (c == 'D') {
+                    con->wrap_pending = 0;
                     sc_top = con->scroll_top;
                     sc_bot = (con->scroll_bottom > 0) ? con->scroll_bottom : rows;
-                    if (con->cursor_y + 1 >= sc_bot) {
+                    if (con->cursor_y + 1 == sc_bot) {
                         console_scroll_region_up(con, sc_top, sc_bot, cols);
                         if (fb_ok) {
                             for (sr = sc_top; sr < sc_bot; sr++)
@@ -2594,7 +2659,7 @@ static int64_t console_write_internal(int console_num, const char *data,
                                 }
                             console_apply_colors(con, fb);
                         }
-                    } else {
+                    } else if (con->cursor_y + 1 < rows) {
                         con->cursor_y++;
                         if (fb_ok) { fb->cursor_y = con->cursor_y; }
                     }
@@ -2609,24 +2674,40 @@ static int64_t console_write_internal(int console_num, const char *data,
                     con->scroll_top = 0;
                     con->scroll_bottom = 0;
                     con->cursor_visible = 1;
-                    if (fb_ok) console_apply_colors(con, fb);
+                    con->wrap_pending = 0;
+                    if (fb_ok) {
+                        fb_set_cursor_hidden(0);
+                        console_apply_colors(con, fb);
+                    }
                     con->esc_state = 0;
                     continue;
                 }
                 if (c == '7') {
                     con->saved_cursor_x = con->cursor_x;
                     con->saved_cursor_y = con->cursor_y;
+                    con->saved_wrap_pending = con->wrap_pending;
+                    con->saved_ansi_fg = con->ansi_fg;
+                    con->saved_ansi_bg = con->ansi_bg;
+                    con->saved_ansi_bold = con->ansi_bold;
+                    con->saved_ansi_reverse = con->ansi_reverse;
                     con->esc_state = 0;
                     continue;
                 }
                 if (c == '8') {
                     con->cursor_x = con->saved_cursor_x;
                     con->cursor_y = con->saved_cursor_y;
+                    con->wrap_pending = con->saved_wrap_pending && con->cursor_x + 1 == cols;
+                    con->ansi_fg = con->saved_ansi_fg;
+                    con->ansi_bg = con->saved_ansi_bg;
+                    con->ansi_bold = con->saved_ansi_bold;
+                    con->ansi_reverse = con->saved_ansi_reverse;
+                    console_ensure_nondefault_color(con);
                     if (con->cursor_x >= cols) con->cursor_x = cols - 1;
                     if (con->cursor_y >= rows) con->cursor_y = rows - 1;
                     if (fb_ok) {
                         fb->cursor_x = con->cursor_x;
                         fb->cursor_y = con->cursor_y;
+                        console_apply_colors(con, fb);
                     }
                     con->esc_state = 0;
                     continue;
@@ -2641,14 +2722,14 @@ static int64_t console_write_internal(int console_num, const char *data,
             }
 
             if (con->esc_state == 2) {
-                if ((c >= '0' && c <= '9') || c == ';' || c == '?') {
+                if (c >= 0x20 && c <= 0x3f) {
                     if (!console_esc_append(con, c)) {
                         con->esc_state = 0;
                         console_esc_reset(con);
                     }
                     continue;
                 }
-                if (console_esc_append(con, c))
+                if (c >= 0x40 && c <= 0x7e && console_esc_append(con, c))
                     console_handle_csi(target_console, con, fb, rows, cols, fb_ok);
                 con->esc_state = 0;
                 console_esc_reset(con);
@@ -2670,15 +2751,15 @@ static int64_t console_write_internal(int console_num, const char *data,
             }
 
             if (c == '\n') {
+                con->wrap_pending = 0;
                 con->cursor_x = 0;
                 sc_top = con->scroll_top;
                 sc_bot = (con->scroll_bottom > 0) ? con->scroll_bottom : rows;
-                con->cursor_y++;
-                if (con->cursor_y >= sc_bot) {
-                    con->cursor_y = sc_bot - 1;
+                if (con->cursor_y + 1 == sc_bot)
                     fb_ok = console_scroll_batch(con, fb, sc_top, sc_bot,
                                                  rows, cols, fb_ok, 1);
-                }
+                else if (con->cursor_y + 1 < rows)
+                    con->cursor_y++;
                 if (fb_ok) {
                     fb->cursor_x = con->cursor_x;
                     fb->cursor_y = con->cursor_y;
@@ -2687,6 +2768,7 @@ static int64_t console_write_internal(int console_num, const char *data,
             }
 
             if (c == '\r') {
+                con->wrap_pending = 0;
                 con->cursor_x = 0;
                 if (fb_ok) {
                     fb->cursor_x = 0;
@@ -2695,7 +2777,8 @@ static int64_t console_write_internal(int console_num, const char *data,
             }
 
             if (c == '\b') {
-                if (con->cursor_x > 0) {
+                if (con->wrap_pending) con->wrap_pending = 0;
+                else if (con->cursor_x > 0) {
                     con->cursor_x--;
                     if (fb_ok) {
                         fb->cursor_x = con->cursor_x;
@@ -2705,29 +2788,23 @@ static int64_t console_write_internal(int console_num, const char *data,
             }
 
             if (c == '\t') {
-                tab_stop = 8 - (con->cursor_x % 8);
-                for (t = 0; t < tab_stop; t++) {
-                    if (con->cursor_y < con->buffer_rows && con->cursor_x < con->buffer_cols) {
-                        console_char_row(con, con->cursor_y)[con->cursor_x] = ' ';
-                        if (con->color_buffer) console_color_row(con, con->cursor_y)[con->cursor_x] = console_current_attr(con);
-                    }
-                    if (fb_ok) {
-                        fb_putchar(' ', con->cursor_x, con->cursor_y);
-                    }
-                    con->cursor_x++;
-                    if (con->cursor_x >= cols) {
-                        con->cursor_x = 0;
-                        sc_top = con->scroll_top;
-                        sc_bot = (con->scroll_bottom > 0) ? con->scroll_bottom : rows;
-                        con->cursor_y++;
-                        if (con->cursor_y >= sc_bot) {
-                            con->cursor_y = sc_bot - 1;
-                            fb_ok = console_scroll_batch(con, fb, sc_top, sc_bot,
-                                                         rows, cols, fb_ok, 0);
-                        }
-                    }
-                }
+                con->wrap_pending = 0;
+                tab_stop = con->cursor_x + 8 - (con->cursor_x % 8);
+                con->cursor_x = tab_stop < cols ? tab_stop : cols - 1;
+                if (fb_ok) fb->cursor_x = con->cursor_x;
                 continue;
+            }
+
+            if (con->wrap_pending) {
+                con->wrap_pending = 0;
+                if (con->cursor_y < con->buffer_rows) con->line_wrapped[con->cursor_y] = 1;
+                con->cursor_x = 0;
+                sc_top = con->scroll_top;
+                sc_bot = con->scroll_bottom > 0 ? con->scroll_bottom : rows;
+                if (con->cursor_y + 1 == sc_bot)
+                    fb_ok = console_scroll_batch(con, fb, sc_top, sc_bot, rows, cols, fb_ok, 0);
+                else if (con->cursor_y + 1 < rows)
+                    con->cursor_y++;
             }
 
             if (con->cursor_y < con->buffer_rows && con->cursor_x < con->buffer_cols) {
@@ -2739,18 +2816,8 @@ static int64_t console_write_internal(int console_num, const char *data,
                 fb_putchar(c, con->cursor_x, con->cursor_y);
             }
 
-            con->cursor_x++;
-            if (con->cursor_x >= cols) {
-                con->cursor_x = 0;
-                sc_top = con->scroll_top;
-                sc_bot = (con->scroll_bottom > 0) ? con->scroll_bottom : rows;
-                con->cursor_y++;
-                if (con->cursor_y >= sc_bot) {
-                    con->cursor_y = sc_bot - 1;
-                    fb_ok = console_scroll_batch(con, fb, sc_top, sc_bot,
-                                                 rows, cols, fb_ok, 0);
-                }
-            }
+            if (con->cursor_x + 1 < cols) con->cursor_x++;
+            else con->wrap_pending = 1;
 
             if (fb_ok) {
                 fb->cursor_x = con->cursor_x;
@@ -2804,7 +2871,7 @@ static int64_t console_write_internal(int console_num, const char *data,
         console_interrupts_enabled()) {
         console_process_pending();
     }
-    return off || !fault ? (int64_t)off : -1;
+    return off || !fault ? (int64_t)off : -EFAULT;
 }
 
 void console_writestring(const char *data) {

@@ -39,6 +39,8 @@ typedef struct ext4_inode_cache {
     struct ext4_inode_cache *next;
 } ext4_inode_cache_t;
 
+struct ext4_truncate_reclaim;
+
 typedef struct ext4_fs {
     uint32_t port_index;
     uint64_t partition_start_lba;
@@ -72,6 +74,8 @@ typedef struct ext4_fs {
     uint32_t alloc_last_bit;
     uint64_t free_gen;
     ext4_io_t *io_inflight;
+    ext4_inode_cache_t *truncate_pending;
+    struct ext4_truncate_reclaim *truncate_reclaim;
     bool super_dirty;
     vfs_node_t *root_node;
     vfs_node_t *vfs_nodes;
@@ -185,6 +189,9 @@ int ext4_prepare_root_node(vfs_node_t *node);
 ext4_fs_t *ext4_mount_disk(uint32_t port_index, const char *mountpoint);
 int ext4_unmount(ext4_fs_t *fs);
 int ext4_sync(ext4_fs_t *fs);
+int ext4_sync_metadata(ext4_fs_t *fs);
+int ext4_retry_truncate(ext4_fs_t *fs);
+void ext4_discard_truncate(ext4_fs_t *fs);
 int ext4_sync_data(ext4_fs_t *fs);
 int ext4_sync_mounted(void);
 int ext4_sync_file_range(vfs_node_t *node, uint64_t start, uint64_t end,

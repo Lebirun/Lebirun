@@ -100,6 +100,7 @@ int ramfs_set_backing(const char *path, const uint8_t *data, uint64_t length);
 ramfs_node_t *ramfs_get_root(void);
 ramfs_node_t *ramfs_find_node(const char *path);
 int ramfs_get_stats(ramfs_stats_t *stats);
+uint64_t ramfs_tmpfs_bytes(void);
 
 vfs_node_t *ramfs_create_memfd(const char *name, int allow_sealing);
 int ramfs_node_add_seals(vfs_node_t *node, uint32_t seals);
