@@ -26,6 +26,10 @@ sudo apt install libncurses-dev
 
 Whenever you clone this repository, please add --recurse-submodules to the git clone command. Otherwise, the operating system will refuse to build.
 
+### Logging in (Live CD)
+
+Log in with the username "root" to Live CD, without any password. Some previous versions had a password field on root but you needed to only press enter on that to log in as root on the Live CD.
+
 ### License
 
 This project is licensed under the GNU General Public License v3. 

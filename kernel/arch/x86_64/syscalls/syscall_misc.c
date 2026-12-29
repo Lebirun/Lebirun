@@ -1336,7 +1336,7 @@ static int sys_lke_load(const char *pathname) {
     char *path;
     int ret;
 
-    if (!current_task || current_task->uid != 0) return -EPERM;
+    if (!current_task || !creds_has_capability(current_task, 21)) return -EPERM;
     path = copy_string_from_user_alloc(pathname);
     if (!path) return -EFAULT;
     ret = lke_load(path);
@@ -1353,7 +1353,7 @@ static int sys_lke_unload(const char *name) {
     char *kname;
     int ret;
 
-    if (!current_task || current_task->uid != 0) return -EPERM;
+    if (!current_task || !creds_has_capability(current_task, 21)) return -EPERM;
     kname = copy_string_from_user_alloc(name);
     if (!kname) return -EFAULT;
     ret = lke_unload(kname);
@@ -1486,7 +1486,7 @@ static int hostname_set(char *dst, const char *src, size_t len) {
     char name[64];
 
     if (len > sizeof(name)) return -EINVAL;
-    if (current_task && current_task->uid != 0 && current_task->euid != 0)
+    if (!current_task || !creds_has_capability(current_task, 21))
         return -EPERM;
     if (len && copy_from_user(name, src, len) < 0) return -EFAULT;
     spin_lock(&hostname_lock);
@@ -1534,6 +1534,8 @@ static int sys_syslog(int type, char *buf, int len) {
     int want;
     int piece;
 
+    if (type >= 2 && (!current_task || !creds_has_capability(current_task, 34)))
+        return -EPERM;
     if (type == 9 || type == 10) {
         total = klog_snapshot(NULL, 0);
         return total < 0 ? 0 : total;

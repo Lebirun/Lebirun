@@ -446,6 +446,7 @@ static uint64_t proc_sysrq_trigger_write(vfs_node_t *node, uint64_t offset,
 
     (void)node;
     (void)offset;
+    if (!current_task || !creds_has_capability(current_task, 21)) return (uint64_t)-EPERM;
     for (i = 0; i < size; i++) {
         if (buffer[i] == '\n' || buffer[i] == '\r' ||
             buffer[i] == ' ' || buffer[i] == '\0') continue;
@@ -1691,6 +1692,7 @@ static uint64_t proc_memdetail_write(vfs_node_t *node, uint64_t offset,
     uint64_t reclaimed;
 
     (void)node;
+    if (!current_task || !creds_has_capability(current_task, 21)) return (uint64_t)-EPERM;
     if (offset || (size != 7 && (size != 8 || buffer[7] != '\n')) ||
         memcmp(buffer, "reclaim", 7) != 0) return (uint64_t)-EINVAL;
     task_reclaim_blocked_file_exec(64);

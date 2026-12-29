@@ -56,54 +56,6 @@ static void init_dl(void) {
     dl_next_base = DL_BASE_ADDR;
 }
 
-static void dl_call_init(dl_handle_t *h) {
-    uint64_t *arr;
-    uint64_t count;
-    uint64_t idx;
-    typedef void (*init_fn_t)(void);
-    init_fn_t fn;
-
-    if (h->init_func) {
-        fn = (init_fn_t)h->init_func;
-        fn();
-    }
-
-    if (h->init_array_vaddr && h->init_array_size > 0) {
-        arr = (uint64_t *)h->init_array_vaddr;
-        count = h->init_array_size / sizeof(uint64_t);
-        for (idx = 0; idx < count; idx++) {
-            if (arr[idx] && arr[idx] != (uint64_t)-1) {
-                fn = (init_fn_t)arr[idx];
-                fn();
-            }
-        }
-    }
-}
-
-static void dl_call_fini(dl_handle_t *h) {
-    uint64_t *arr;
-    uint64_t count;
-    uint64_t idx;
-    typedef void (*fini_fn_t)(void);
-    fini_fn_t fn;
-
-    if (h->fini_array_vaddr && h->fini_array_size > 0) {
-        arr = (uint64_t *)h->fini_array_vaddr;
-        count = h->fini_array_size / sizeof(uint64_t);
-        for (idx = count; idx > 0; idx--) {
-            if (arr[idx - 1] && arr[idx - 1] != (uint64_t)-1) {
-                fn = (fini_fn_t)arr[idx - 1];
-                fn();
-            }
-        }
-    }
-
-    if (h->fini_func) {
-        fn = (fini_fn_t)h->fini_func;
-        fn();
-    }
-}
-
 static int read_file_data(const char *path, uint8_t **out_data, uint64_t *out_size) {
     vfs_node_t *node;
     uint64_t size;
@@ -324,7 +276,6 @@ static int dl_open_by_name(const char *name, size_t name_len) {
         dl_open_by_name(dl_handles[slot].needed[d], nlen);
     }
 
-    dl_call_init(&dl_handles[slot]);
 
     return (int)(slot + 1);
 }
@@ -412,7 +363,6 @@ static int sys_dlclose(int handle, const char *unused1, int unused2) {
         return -1;
     }
 
-    dl_call_fini(&dl_handles[slot]);
     
     if (dl_handles[slot].symtab) {
         kfree(dl_handles[slot].symtab);

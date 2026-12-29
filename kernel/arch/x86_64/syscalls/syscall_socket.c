@@ -1,5 +1,6 @@
 #include "syscall_defs.h"
 #include <lebirun/task.h>
+#include <lebirun/creds.h>
 #include <stddef.h>
 #include <lebirun/ring_copy.h>
 #include <lebirun/pit.h>
@@ -1077,6 +1078,8 @@ static int sys_socket(int domain, const char *type_ptr, int protocol) {
     if (type != SOCK_STREAM && type != SOCK_DGRAM && type != SOCK_RAW && type != SOCK_SEQPACKET) {
         return -ESOCKTNOSUPPORT;
     }
+    if (type == SOCK_RAW && (!current_task || !creds_has_capability(current_task, 13)))
+        return -EPERM;
     if (domain == AF_UNIX && protocol) return -EPROTONOSUPPORT;
     if (domain == AF_INET || domain == AF_INET6) {
         if (type == SOCK_SEQPACKET) return -ESOCKTNOSUPPORT;

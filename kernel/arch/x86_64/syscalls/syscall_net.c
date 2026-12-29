@@ -1,5 +1,6 @@
 #include "syscall_defs.h"
 #include <lebirun/pit.h>
+#include <lebirun/creds.h>
 
 typedef struct {
     char name[16];
@@ -351,6 +352,7 @@ static int sys_net_dhcp(int cmd, const char *unused2, int unused3) {
 }
 
 static int sys_net_dns_set(uint64_t addrs_ptr, const char *unused, int count) {
+    if (!current_task || !creds_has_capability(current_task, 12)) return -EPERM;
     netif_t *netif;
     uint32_t *raw;
     ipv4_addr_t *servers;
@@ -427,6 +429,7 @@ static int sys_net_dns_get(uint64_t buf_ptr, const char *count_ptr, int max_entr
 }
 
 static int sys_net_dns6_set(uint64_t addrs_ptr, const char *unused, int count) {
+    if (!current_task || !creds_has_capability(current_task, 12)) return -EPERM;
     netif_t *netif;
     ipv6_addr_t *servers;
     uint64_t need;

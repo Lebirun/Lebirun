@@ -1,13 +1,21 @@
 #include "syscall_defs.h"
+#include <lebirun/creds.h>
+
+static int fb_admin_ok(void) {
+    return current_task && creds_has_capability(current_task, 21);
+}
 
 static int sys_fb_putpixel(int x, const char *y_ptr, int color) {
-    uint64_t y = (uint64_t)(uintptr_t)y_ptr;
+    uint64_t y;
+    if (!fb_admin_ok()) return -EPERM;
+    y = (uint64_t)(uintptr_t)y_ptr;
     fb_putpixel((uint64_t)x, y, (uint64_t)color);
     return 0;
 }
 
 static int sys_fb_setcolors(int fg, const char *bg_ptr, int unused) {
     (void)unused;
+    if (!fb_admin_ok()) return -EPERM;
     uint64_t bg = (uint64_t)(uintptr_t)bg_ptr;
     fb_set_colors((uint64_t)fg, bg);
     return 0;
@@ -32,6 +40,7 @@ static int sys_fb_getinfo(uint64_t info_ptr, const char *unused1, int unused2) {
 
 static int sys_fb_clear(int unused1, const char *unused2, int unused3) {
     (void)unused1; (void)unused2; (void)unused3;
+    if (!fb_admin_ok()) return -EPERM;
     fb_clear();
     return 0;
 }
@@ -44,6 +53,7 @@ static int sys_fb_set_mode_bpp(uint64_t width, uint64_t height, uint64_t refresh
     struct kernel_winsize size;
     int ci;
 
+    if (!fb_admin_ok()) return -EPERM;
     if (!width || !height) {
         return -EINVAL;
     }

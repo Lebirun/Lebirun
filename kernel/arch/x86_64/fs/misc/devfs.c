@@ -637,9 +637,9 @@ static const devfs_static_node_desc_t devfs_node_descs[DEVFS_NODE_COUNT] = {
     { "kmem", VFS_CHARDEVICE, 0640, DEVFS_OP_OPEN },
     { "port", VFS_CHARDEVICE, 0640, DEVFS_OP_OPEN },
     { "mice", VFS_CHARDEVICE, 0666, DEVFS_OP_MICE },
-    { "fb0", VFS_CHARDEVICE, 0666, DEVFS_OP_FB },
+    { "fb0", VFS_CHARDEVICE, 0660, DEVFS_OP_FB },
     { "shm", VFS_DIRECTORY, 01777, DEVFS_OP_NONE },
-    { "kmsg", VFS_CHARDEVICE, 0666, DEVFS_OP_KMSG },
+    { "kmsg", VFS_CHARDEVICE, 0600, DEVFS_OP_KMSG },
     { "hwrng", VFS_CHARDEVICE, 0666, DEVFS_OP_HWRNG }
 };
 

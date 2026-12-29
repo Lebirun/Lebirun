@@ -3119,6 +3119,17 @@ static int sys_pidfd_getfd(int pidfd, int targetfd, unsigned int flags) {
     if (pid < 0) return -EBADF;
     target = task_find_retain(pid);
     if (!target) return -EBADF;
+    if (target != current_task && !creds_has_capability(current_task, 19) &&
+        (current_task->uid != target->uid ||
+         current_task->uid != target->euid ||
+         current_task->uid != target->suid ||
+         current_task->gid != target->gid ||
+         current_task->gid != target->egid ||
+         current_task->gid != target->sgid ||
+         !creds_get_dumpable(target))) {
+        task_release_ref(target);
+        return -EPERM;
+    }
     locked = task_fd_lock_foreign(current_task);
     target_locked = task_fd_lock(target);
     result = -EBADF;

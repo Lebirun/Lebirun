@@ -927,6 +927,8 @@ static int sys_ioctl(int fd, const char *request_ptr, uint64_t arg, int native) 
         {
             target_vt = arg;
             if (target_vt < 1 || target_vt > tty_count) return -ENXIO;
+            if (!creds_has_capability(current_task, 21) &&
+                target_vt - 1 != tty_id) return -EPERM;
             console_switch(target_vt - 1);
             return 0;
         }

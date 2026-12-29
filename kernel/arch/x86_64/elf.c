@@ -1290,13 +1290,36 @@ int elf_load_so(uint64_t pd_phys, const uint8_t *data, uint64_t size, uint64_t b
             }
 
             pmm_zero_page_phys(phys);
-            vmm_map_page_in_pml4(pd_phys, page_vaddr, phys, flags);
+            if (vmm_map_page_in_pml4(pd_phys, page_vaddr, phys, flags) != 0) {
+                pfa_free(phys);
+                goto fail_map;
+            }
             handle->pages[handle->page_count++] = phys;
         }
 
         if (filesz > 0) {
             vmm_copy_to_pml4(pd_phys, vaddr, data + offset, filesz);
+            if (!vmm_get_phys_in_pml4(pd_phys, vaddr)) goto fail_map;
         }
+    }
+
+    if (0) {
+fail_map:
+        for (i = 0; i < ehdr->e_phnum; i++) {
+            uint64_t fphys;
+            if (phdr[i].p_type != PT_LOAD || phdr[i].p_memsz == 0) continue;
+            vaddr_start = (base_addr + phdr[i].p_vaddr) & ~0xFFFu;
+            vaddr_end = (base_addr + phdr[i].p_vaddr + phdr[i].p_memsz + 0xFFF) & ~0xFFFu;
+            for (page_vaddr = vaddr_start; page_vaddr < vaddr_end; page_vaddr += PAGE_SIZE) {
+                fphys = vmm_unmap_page_in_pml4(pd_phys, page_vaddr);
+                if (fphys) pfa_free(fphys);
+            }
+        }
+        kfree(handle->pages);
+        handle->pages = NULL;
+        handle->page_count = 0;
+        elf_free_needed(handle);
+        return -13;
     }
 
     handle->load_base = base_addr;

@@ -1,8 +1,18 @@
 #include "syscall_defs.h"
+#include <lebirun/creds.h>
+
+static int console_admin_ok(int console_num) {
+    int own;
+    if (!current_task) return 0;
+    if (creds_has_capability(current_task, 21)) return 1;
+    own = current_task->console_id >= 0 ? current_task->console_id : console_get_current();
+    return console_num == own;
+}
 
 static int sys_console_switch(int console_num, const char *unused1, int unused2) {
     (void)unused1; (void)unused2;
     if (console_num < 0 || console_num >= console_get_count()) return -EINVAL;
+    if (!console_admin_ok(console_num)) return -EPERM;
     console_switch(console_num);
     return 0;
 }
@@ -15,6 +25,7 @@ static int sys_console_getcur(int unused1, const char *unused2, int unused3) {
 static int sys_console_clear(int console_num, const char *unused1, int unused2) {
     (void)unused1; (void)unused2;
     if (console_num < 0 || console_num >= console_get_count()) return -EINVAL;
+    if (!console_admin_ok(console_num)) return -EPERM;
     console_clear(console_num);
     return 0;
 }
@@ -33,7 +44,7 @@ static int sys_console_setcursor(int x, const char *y_ptr, int unused) {
 static int sys_console_setid(int console_num, const char *unused1, int unused2) {
     (void)unused1; (void)unused2;
     if (console_num < 0 || console_num >= console_get_count()) return -EINVAL;
-    if (!current_task) return -EINVAL;
+    if (!current_task || !console_admin_ok(console_num)) return -EPERM;
     if (console_alloc(console_num) < 0) return -ENOMEM;
     current_task->console_id = console_num;
     return 0;

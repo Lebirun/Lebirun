@@ -58,6 +58,19 @@ static pid_t __attribute__((optimize("Oz"))) task_fork_locked(
         printf("task_fork: can only fork user tasks\n");
         return -1;
     }
+    if (parent->euid != 0) {
+        unsigned long nproc_limit = task_rlimit_get(parent, 6, 0);
+        if (nproc_limit != ~0UL) {
+            task_t *t;
+            unsigned long count = 0;
+            lock_scheduler();
+            for (t = all_tasks_head; t; t = t->all_next) {
+                if (t->is_user && t->state != TASK_DEAD && t->uid == parent->uid) count++;
+            }
+            unlock_scheduler();
+            if (count >= nproc_limit) return -KERR_EAGAIN;
+        }
+    }
     memcpy(&parent_frame, parent_regs, sizeof(parent_frame));
     if ((parent_frame.cs & 0x3) != 0x3 ||
         parent_frame.rip < 0x1000 || parent_frame.rip >= KERNEL_VMA) {
