@@ -18,11 +18,6 @@ typedef struct lke_module {
     int owned_capacity;
 } lke_module_t;
 
-typedef struct lke_ksym {
-    const char *name;
-    const void *addr;
-} lke_ksym_t;
-
 #ifdef __is_kernel
 void lke_init(void);
 int lke_load(const char *path);

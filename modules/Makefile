@@ -2,6 +2,8 @@ HOST = x86_64-elf
 
 CC = $(HOST)-gcc
 LD = $(HOST)-ld
+OBJCOPY = $(HOST)-objcopy
+NM = $(HOST)-nm
 
 SYSROOT = ../sysroot
 KERNEL_INCLUDE = ../kernel/include
@@ -11,30 +13,32 @@ OUTDIR = out
 CFLAGS = -Wall -Wextra -nostdlib -ffreestanding -fno-builtin \
          -fno-stack-protector -mcmodel=kernel -fno-pic -Os \
          -mno-red-zone -mno-mmx -mno-sse -mno-sse2 \
-         -ffunction-sections -fdata-sections
+         -ffunction-sections -fdata-sections \
+         -fno-asynchronous-unwind-tables -fno-unwind-tables
 
 CPPFLAGS = -nostdinc -isystem $(SYSROOT)/usr/include -I$(KERNEL_INCLUDE)
 
 include ../kernel/lebconfig.mk
 
 CONFIG_MODULE_LEBTLS := $(call read_bool,MODULE_LEBTLS)
+CONFIG_MODULE_I2C := $(if $(filter 1,$(CONFIG_DRIVER_DW_I2C_MODULE)),$(CONFIG_DRIVER_I2C_HID),0)
 
-IPV67_SRC = \
-	ipv67/state.c \
-	ipv67/crypto.c \
-	ipv67/context.c \
-	ipv67/address.c \
-	ipv67/peers.c \
-	ipv67/routing.c \
-	ipv67/asn.c \
-	ipv67/discovery.c \
-	ipv67/rx4.c \
-	ipv67/rx6.c \
-	ipv67/control.c \
-	ipv67/syscall.c \
-	ipv67/module.c
+modules-$(if $(filter 1,$(CONFIG_DRIVER_NET)),$(CONFIG_MODULE_IPV67),0) += ipv67
+modules-$(if $(filter 1,$(CONFIG_DRIVER_NET)),$(CONFIG_MODULE_LEBTLS),0) += lebtls
+modules-$(CONFIG_DRIVER_AHCI_MODULE) += ahci
+modules-$(CONFIG_DRIVER_NVME_MODULE) += nvme
+modules-$(CONFIG_DRIVER_XHCI_MODULE) += xhci
+modules-$(CONFIG_MODULE_I2C) += i2c
+modules-$(CONFIG_DRIVER_NET_E1000_MODULE) += e1000
+modules-$(CONFIG_DRIVER_NET_VIRTIO_MODULE) += virtio_net
 
-IPV67_OBJS = $(patsubst %.c,$(OUTDIR)/%.o,$(notdir $(IPV67_SRC)))
+ipv67_OBJS = $(addprefix $(OUTDIR)/ipv67/, \
+	state.o crypto.o context.o address.o peers.o routing.o asn.o \
+	discovery.o rx4.o rx6.o control.o syscall.o module.o)
+
+lebtls_OBJS = $(addprefix $(OUTDIR)/lebtls/, \
+	lebtls.o record.o hkdf.o handshake.o traffic.o aead.o x25519.o \
+	p256.o p384.o verify.o ca.o pqc/fips202.o pqc/mlkem.o pqc/mldsa.o)
 
 DRV = $(OUTDIR)/kernel
 ahci_OBJS = $(DRV)/drivers/sata/ahci.o
@@ -47,89 +51,52 @@ i2c_OBJS = $(DRV)/acpi_scan.o $(DRV)/drivers/i2c/dw-i2c.o $(DRV)/drivers/i2c/i2c
 e1000_OBJS = $(DRV)/drivers/net/e1000/e1000.o
 virtio_net_OBJS = $(DRV)/drivers/net/virtio_net/virtio_net.o
 
-DRIVER_MODULES = \
-	$(if $(filter 1,$(CONFIG_DRIVER_AHCI_MODULE)),ahci) \
-	$(if $(filter 1,$(CONFIG_DRIVER_NVME_MODULE)),nvme) \
-	$(if $(filter 1,$(CONFIG_DRIVER_XHCI_MODULE)),xhci) \
-	$(if $(filter 1,$(CONFIG_DRIVER_DW_I2C_MODULE)),$(if $(filter 1,$(CONFIG_DRIVER_I2C_HID)),i2c)) \
-	$(if $(filter 1,$(CONFIG_DRIVER_NET_E1000_MODULE)),e1000) \
-	$(if $(filter 1,$(CONFIG_DRIVER_NET_VIRTIO_MODULE)),virtio_net)
-DRIVER_LKES = $(patsubst %,$(OUTDIR)/%.lke,$(strip $(DRIVER_MODULES)))
-DRIVER_OBJS = $(foreach m,$(DRIVER_MODULES),$($(m)_OBJS))
-
-MODULES =
-ifeq ($(CONFIG_MODULE_IPV67),1)
-MODULES += $(OUTDIR)/ipv67.lke
-endif
-ifeq ($(CONFIG_MODULE_LEBTLS),1)
-MODULES += $(OUTDIR)/lebtls.lke
-endif
-MODULES += $(DRIVER_LKES)
-
-ALL_LKES = ipv67 lebtls ahci nvme xhci i2c e1000 virtio_net
-
+MODULES = $(if $(filter 1,$(CONFIG_KERNEL_LKE)),$(modules-1))
+ALL_MODULES = $(modules-0) $(modules-1)
+LKE_FILES = $(addprefix $(OUTDIR)/,$(addsuffix .lke,$(MODULES)))
+LKE_EXPORTS = $(OUTDIR)/lke-exports.S
 SYSROOT_LKE = ../root/lib/lke
 
-all: $(OUTDIR) $(MODULES)
+all: $(LKE_FILES)
 
-$(OUTDIR):
-	mkdir -p $(OUTDIR)
-
-$(OUTDIR)/%.lke: %.c
-	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
-
-$(OUTDIR)/%.o: ipv67/%.c
-	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
-
-$(OUTDIR)/ipv67.lke: $(IPV67_OBJS)
-	$(LD) -r -o $@ $(IPV67_OBJS)
-
-LEBTLS_SRC = \
-	lebtls/lebtls.c \
-	lebtls/record.c \
-	lebtls/hkdf.c \
-	lebtls/handshake.c \
-	lebtls/traffic.c \
-	lebtls/aead.c \
-	lebtls/x25519.c \
-	lebtls/p256.c \
-	lebtls/p384.c \
-	lebtls/verify.c \
-	lebtls/ca.c
-
-LEBTLS_OBJS = $(patsubst %.c,$(OUTDIR)/%.o,$(notdir $(LEBTLS_SRC)))
-
-$(OUTDIR)/%.o: lebtls/%.c
-	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
-
-LEBTLS_PQC_OBJS = $(addprefix $(OUTDIR)/lebtls-pqc-,fips202.o mlkem.o mldsa.o)
-
-$(OUTDIR)/lebtls-pqc-%.o: lebtls/pqc/%.c | $(OUTDIR)
-	$(CC) -MMD -MP $(CFLAGS) -fno-asynchronous-unwind-tables -fno-unwind-tables $(CPPFLAGS) -c $< -o $@
-
--include $(LEBTLS_PQC_OBJS:.o=.d)
-
-$(OUTDIR)/lebtls.lke: $(LEBTLS_OBJS) $(LEBTLS_PQC_OBJS)
-	$(LD) -r -o $@ $^
-
-$(DRV)/%.o: $(KERNEL_ARCH)/%.c $(CONFIG_FILE)
-	@mkdir -p $(dir $@)
-	$(CC) -MD $(CFLAGS) -Oz -fno-asynchronous-unwind-tables $(CPPFLAGS) -c $< -o $@
-
+.DELETE_ON_ERROR:
 .SECONDEXPANSION:
-$(DRIVER_LKES): $(OUTDIR)/%.lke: $$($$*_OBJS)
-	$(LD) -r -o $@ $^
+$(OUTDIR)/%.lke: $$(if $$($$*_OBJS),$$($$*_OBJS),$(OUTDIR)/$$*.o) Makefile
+	$(LD) -r -o $@ $(filter %.o,$^)
+	$(OBJCOPY) --set-section-flags .lke_info=readonly,contents $@
+
+$(DRV)/%.o: $(KERNEL_ARCH)/%.c $(CONFIG_FILE) Makefile ../kernel/lebconfig.mk
+	@mkdir -p $(@D)
+	$(CC) -MD -MP $(CFLAGS) -Oz $(CPPFLAGS) -c $< -o $@
+
+$(OUTDIR)/%.o: %.c $(CONFIG_FILE) Makefile ../kernel/lebconfig.mk
+	@mkdir -p $(@D)
+	$(CC) -MD -MP $(CFLAGS) $(CPPFLAGS) -c $< -o $@
+
+lke-exports: $(LKE_FILES)
+	@mkdir -p $(OUTDIR)
+	@set -e; \
+	imports="$(LKE_EXPORTS).nm.tmp"; \
+	source="$(LKE_EXPORTS).tmp"; \
+	trap 'rm -f "$$imports" "$$source"' EXIT; \
+	: > "$$imports"; \
+	if [ -n "$(strip $(LKE_FILES))" ]; then \
+		$(NM) --undefined-only --format=posix $(LKE_FILES) > "$$imports"; \
+	fi; \
+	LC_ALL=C awk -f lke-exports.awk "$$imports" > "$$source"; \
+	if ! cmp -s "$$source" "$(LKE_EXPORTS)"; then mv -f "$$source" "$(LKE_EXPORTS)"; fi
 
 stage: all
 	mkdir -p $(SYSROOT_LKE)
-	rm -f $(patsubst %,$(SYSROOT_LKE)/%.lke,$(ALL_LKES))
-ifneq ($(strip $(MODULES)),)
-	cp $(MODULES) $(SYSROOT_LKE)/
+	rm -f $(addprefix $(SYSROOT_LKE)/,$(addsuffix .lke,$(ALL_MODULES)))
+ifneq ($(strip $(LKE_FILES)),)
+	cp $(LKE_FILES) $(SYSROOT_LKE)/
 endif
 
 clean:
 	rm -rf $(OUTDIR)
 
--include $(DRIVER_OBJS:.o=.d)
+-include $(foreach module,$(ALL_MODULES),$($(module)_OBJS:.o=.d))
+-include $(wildcard $(OUTDIR)/*.d)
 
-.PHONY: all stage clean
+.PHONY: all lke-exports stage clean

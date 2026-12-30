@@ -83,6 +83,9 @@ SECTIONS
     } :runtime_text
 
     .rodata ALIGN(4K) : AT(ADDR(.rodata) - KERNEL_VMA) {
+        _lke_exports_start = .;
+        KEEP(*(.lke_exports))
+        _lke_exports_end = .;
         KEEP(*(.lke_info))
         KEEP(*(.rodata.font))
         *(.rodata .rodata.*)

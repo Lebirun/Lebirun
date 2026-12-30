@@ -4,39 +4,18 @@
 #include <lebirun/mem_map.h>
 #include <lebirun/tty.h>
 #include <lebirun/pit.h>
-#include <lebirun/rng.h>
-#include <lebirun/crypto.h>
-#include <lebirun/task.h>
-#include <lebirun/uaccess.h>
-#include <lebirun/drivers/net/net.h>
-#include <lebirun/drivers/net/netif.h>
-#include <lebirun/drivers/net/ipv4.h>
-#include <lebirun/drivers/net/dns.h>
-#include <lebirun/drivers/net/tcp.h>
-#include <lebirun/drivers/net/tls.h>
-#include <lebirun/rtc.h>
-#include <lebirun/drivers/net/udp.h>
 #include <lebirun/common.h>
-#if CONFIG_DRIVER_MODULES
-#include <lebirun/acpi.h>
-#include <lebirun/blkdev.h>
-#include <lebirun/pci.h>
-#include <lebirun/devfs.h>
-#include <lebirun/evdev.h>
-#include <lebirun/framebuffer.h>
-#include <lebirun/idt.h>
-#include <lebirun/keyboard.h>
-#include <lebirun/mouse.h>
-#include <lebirun/mutex.h>
-#include <lebirun/smp.h>
-#include <lebirun/timekeeping.h>
-#endif
 #include "syscalls/syscall_defs.h"
 #include <string.h>
 
 #define R_X86_64_32    10
 #define R_X86_64_32S   11
 #define R_X86_64_PLT32  4
+
+typedef struct {
+    int32_t name_offset;
+    int32_t addr_offset;
+} lke_ksym_t;
 
 static lke_module_t *modules;
 static size_t lke_count;
@@ -107,78 +86,26 @@ void lke_unregister_syscall(int num, void *fn) {
     }
 }
 
-#define KSYM(sym) { #sym, (const void *)&sym }
-
-#if CONFIG_DRIVER_MODULES
-extern int scheduler_initialized;
-#endif
-
-static const lke_ksym_t ksyms[] = {
-    KSYM(kmalloc), KSYM(kmalloc_aligned), KSYM(kfree_aligned), KSYM(kfree), KSYM(krealloc),
-    KSYM(printf), KSYM(snprintf), KSYM(memcpy), KSYM(memset),
-    KSYM(memcmp), KSYM(memmove), KSYM(strcmp), KSYM(strlen),
-    KSYM(strncpy), KSYM(vfs_namei), KSYM(vfs_read), KSYM(vfs_write),
-    KSYM(vfs_release), KSYM(copy_from_user), KSYM(copy_to_user),
-    KSYM(pit_get_ticks64), KSYM(pit_get_uptime_ms), KSYM(pit_get_ticks),
-    KSYM(pit_ms_to_ticks), KSYM(rtc_get_time), KSYM(rng_get_u64),
-    KSYM(sha256_init), KSYM(sha256_update), KSYM(sha256_final),
-    KSYM(sha256_hash), KSYM(hmac_sha256), KSYM(sha384_hash), KSYM(rng_fill),
-    KSYM(crypto_constant_compare), KSYM(vmm_get_phys_in_pml4),
-    KSYM(task_current), KSYM(schedule), KSYM(task_has_pending_signals),
-    KSYM(lke_register_syscall), KSYM(lke_unregister_syscall),
-#if CONFIG_DRIVER_NET
-    KSYM(netif_get_default), KSYM(netif_poll_all), KSYM(ipv4_is_local),
-    KSYM(udp_send), KSYM(udp_send6), KSYM(udp_register_port_hook),
-    KSYM(udp_unregister_port_hook), KSYM(dns_resolve_timeout),
-    KSYM(dns_resolve6), KSYM(net_get_ticks), KSYM(tcp_socket_create),
-    KSYM(tcp_socket_close), KSYM(tcp_connect), KSYM(tcp_send),
-    KSYM(tcp_recv), KSYM(tcp_disconnect), KSYM(tls_register_provider),
-    KSYM(tls_unregister_provider), KSYM(tls_get_provider),
-#endif
-#if CONFIG_DRIVER_MODULES
-    KSYM(kcalloc), KSYM(strcpy), KSYM(pfa_alloc), KSYM(pfa_free),
-    KSYM(pfa_alloc_contiguous), KSYM(pfa_free_contiguous),
-    KSYM(pmm_alloc_mapped_page), KSYM(pt_ensure_phys_mapped),
-    KSYM(vmm_map_page), KSYM(vmm_unmap_page), KSYM(vmm_get_kernel_cr3),
-    KSYM(mutex_init), KSYM(mutex_lock), KSYM(mutex_unlock),
-    KSYM(lock_scheduler), KSYM(unlock_scheduler), KSYM(add_task_to_runqueue),
-    KSYM(create_kernel_task), KSYM(wake_task), KSYM(sleep_ms),
-    KSYM(scheduler_initialized), KSYM(descriptor_ready_notify_irq),
-    KSYM(smp_this_cpu), KSYM(smp_tlb_flush_poll), KSYM(tick_count),
-    KSYM(pit_freq), KSYM(pit_register_callback),
-    KSYM(pit_set_callback_interval), KSYM(tsc_available), KSYM(tsc_get_ns),
-    KSYM(timekeeping_monotonic_ns), KSYM(irq_register_handler),
-    KSYM(irq_unregister_handler), KSYM(irq_mask), KSYM(irq_unmask),
-    KSYM(acpi_find_table), KSYM(acpi_read_phys), KSYM(blkdev_register),
-    KSYM(blkdev_unregister), KSYM(blkdev_phys), KSYM(devfs_add_blkdevs),
-    KSYM(devfs_remove_blkdevs), KSYM(keyboard_feed_ps2),
-    KSYM(keyboard_usb_recent), KSYM(mouse_inject_packet),
-    KSYM(mouse_get_packet_size), KSYM(mouse_usb_recent), KSYM(evdev_get_mouse),
-    KSYM(evdev_mouse_set_abs), KSYM(evdev_mouse_packet), KSYM(evdev_push_event), KSYM(evdev_push_sync),
-    KSYM(evdev_register_touchpad), KSYM(evdev_touchpad_frame),
-    KSYM(fb_get), KSYM(pci_get), KSYM(pci_msi_enable), KSYM(pci_msix_table),
-    KSYM(pci_msix_set), KSYM(pci_msix_enable), KSYM(irq_alloc_vector),
-    KSYM(irq_free_vector), KSYM(waitq_init), KSYM(waitq_wake_all),
-    KSYM(waitq_wait_cond),
-#if CONFIG_DRIVER_NET
-    KSYM(net_register_driver), KSYM(netif_alloc), KSYM(netif_register),
-    KSYM(netif_set_default), KSYM(netif_find), KSYM(eth_receive),
-#endif
-#endif
-};
-
 static int lke_enabled;
 static int lke_booted;
 
 static const void *ksym_lookup(const char *name) {
+    extern uint8_t _kernel_early_init_start[];
+    extern uint8_t _kernel_early_init_end[];
     extern uint8_t _kernel_init_start[];
     extern uint8_t _kernel_init_end[];
+    extern const lke_ksym_t _lke_exports_start[];
+    extern const lke_ksym_t _lke_exports_end[];
+    const lke_ksym_t *sym;
+    const char *export_name;
     const uint8_t *addr;
-    size_t i;
 
-    for (i = 0; i < sizeof(ksyms) / sizeof(ksyms[0]); i++) {
-        if (strcmp(ksyms[i].name, name) != 0) continue;
-        addr = (const uint8_t *)ksyms[i].addr;
+    for (sym = _lke_exports_start; sym < _lke_exports_end; sym++) {
+        export_name = (const char *)((uintptr_t)&sym->name_offset + sym->name_offset);
+        if (strcmp(export_name, name) != 0) continue;
+        addr = (const uint8_t *)((uintptr_t)&sym->addr_offset + sym->addr_offset);
+        if (addr >= _kernel_early_init_start && addr < _kernel_early_init_end)
+            return NULL;
         if (lke_booted && addr >= _kernel_init_start && addr < _kernel_init_end)
             return NULL;
         return addr;

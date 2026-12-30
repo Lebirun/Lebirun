@@ -166,6 +166,7 @@ $(UNIFONT_OBJ): $(UNIFONT_GLYPHS)
 
 KERNEL_OBJS=\
 $(KERNEL_ARCH_OBJS) \
+$(if $(filter 1,$(CONFIG_KERNEL_LKE)),$(ARCHDIR)/lke_exports.o) \
 $(UNIFONT_OBJ) \
 kernel/kernel.o \
 kernel/launch_user.o \
@@ -196,6 +197,19 @@ $(ARCHDIR)/crtn.o
 NM:=$(HOST)-nm
 
 all: lebirun.kernel
+
+ifeq ($(CONFIG_KERNEL_LKE),1)
+LKE_EXPORTS_SRC := ../modules/out/lke-exports.S
+
+.PHONY: lke-module-imports
+lke-module-imports:
+
+$(LKE_EXPORTS_SRC): lke-module-imports
+	$(MAKE) -C ../modules HOST=$(HOST) OUTDIR=out lke-exports
+
+$(ARCHDIR)/lke_exports.o: $(LKE_EXPORTS_SRC)
+	$(MSG_AS)$(CC) -c $< -o $@ $(CFLAGS) $(CPPFLAGS)
+endif
 
 $(VERSION_HEADER): $(VERSION_FILE)
 	$(Q)printf '#ifndef LEBIRUN_VERSION_H\n#define LEBIRUN_VERSION_H\n\n#define OS_VERSION "%s"\n\n#endif\n' "$(OS_VERSION)" > $@.tmp
