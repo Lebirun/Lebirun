@@ -59,9 +59,31 @@ static void test_rtc_binary_with_missing_century(void)
     assert(rtc_get_time() == 0);
 }
 
+static void test_rtc_invalid_hour_and_year(void)
+{
+    memset(cmos, 0, sizeof(cmos));
+    cmos[DAY] = 1;
+    cmos[MONTH] = 1;
+    cmos[YEAR] = 1;
+    cmos[STATUS_B] = 4;
+    cmos[HOURS] = 12;
+    assert(rtc_get_time() == 978307200);
+    cmos[HOURS] = 0;
+    assert(rtc_get_time() == 0);
+    cmos[HOURS] = 13;
+    assert(rtc_get_time() == 0);
+    cmos[STATUS_B] = 6;
+    cmos[HOURS] = 0x80;
+    assert(rtc_get_time() == 0);
+    cmos[HOURS] = 0;
+    cmos[YEAR] = 100;
+    assert(rtc_get_time() == 0);
+}
+
 int main(void)
 {
     RUN(test_rtc_bcd_leap_day_and_pm);
     RUN(test_rtc_binary_with_missing_century);
+    RUN(test_rtc_invalid_hour_and_year);
     return 0;
 }

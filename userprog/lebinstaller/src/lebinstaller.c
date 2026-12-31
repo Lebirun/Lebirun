@@ -3,7 +3,10 @@
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdint.h>
 #include <poll.h>
 #include <signal.h>
@@ -279,7 +282,7 @@ static int inst_scan_gpt(disk_info_t *disk)
     if (!entries) return -1;
     ret = inst_disk_read(disk->devpath, (uint32_t)entries_lba,
                          (uint32_t)entries_sectors, entries);
-    if ((uint64_t)ret < entries_sectors * SECTOR_SIZE) {
+    if (ret < 0 || (uint64_t)ret < entries_sectors * SECTOR_SIZE) {
         free(entries);
         return -1;
     }
@@ -325,6 +328,7 @@ static void inst_scan_disk(disk_info_t *disk)
     int i;
     int stat_fd;
     int devfd;
+    int protective_mbr;
     char name[64];
     unsigned int dtype;
     unsigned int didx;
@@ -352,10 +356,15 @@ static void inst_scan_disk(disk_info_t *disk)
     }
 
     ret = inst_disk_read(disk->devpath, 0, 1, sector0);
+    protective_mbr = 0;
     if (ret >= SECTOR_SIZE) {
         mbr = (mbr_t *)sector0;
         if (mbr->signature == MBR_SIG) {
             for (i = 0; i < 4; i++) {
+                if (mbr->parts[i].type == 0xEE) {
+                    protective_mbr = 1;
+                    continue;
+                }
                 if (mbr->parts[i].type == 0) continue;
                 if (mbr->parts[i].sector_count == 0) continue;
                 part = inst_add_part(disk);
@@ -370,7 +379,7 @@ static void inst_scan_disk(disk_info_t *disk)
         }
     }
 
-    if (disk->part_count == 1 && disk->parts[0].mbr_type == 0xEE)
+    if (protective_mbr)
         inst_scan_gpt(disk);
 
     if (disk->part_count > 0) return;
@@ -570,30 +579,31 @@ static int inst_pkg_skip(const char *path)
 
 static int inst_count_dir_entries(const char *path, const char *skip)
 {
-    int fd;
-    char name[256];
-    unsigned int type;
-    unsigned int idx;
+    DIR *dir;
+    struct dirent *entry;
+    const char *name;
     int count;
+    int len;
     char sub[MAX_PATH];
 
     count = 0;
-    fd = vfs_open(path, 0);
-    if (fd < 0) return 0;
-    for (idx = 0; ; idx++) {
-        if (vfs_readdir(fd, name, &type, idx) != 0) break;
+    dir = opendir(path);
+    if (!dir) return 0;
+    while ((entry = readdir(dir))) {
+        name = entry->d_name;
         if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
         if (strcmp(name, "lebinstaller") == 0) continue;
-        snprintf(sub, sizeof(sub), "%s/%s", path, name);
+        len = snprintf(sub, sizeof(sub), "%s/%s", path, name);
+        if (len < 0 || len >= (int)sizeof(sub)) continue;
         if (skip && strcmp(sub, skip) == 0) continue;
         if (inst_pkg_skip(sub)) continue;
-        if (type == 2) {
+        if (entry->d_type == DT_DIR) {
             count += inst_count_dir_entries(sub, skip);
         } else {
             count++;
         }
     }
-    vfs_close_fd(fd);
+    closedir(dir);
     return count;
 }
 
@@ -643,31 +653,13 @@ static void inst_copy_current(const char *path)
 
 static int inst_copy_symlink_vfs(const char *src, const char *dst)
 {
-    char link_target[MAX_PATH];
-    const char *fast_target;
-    int link_len;
+    char link_target[PATH_MAX];
+    ssize_t link_len;
 
-    fast_target = NULL;
-    if (strncmp(src, "/bin/", 5) == 0) {
-        if (strcmp(src + 5, "sh") == 0) {
-            fast_target = "lsh";
-        } else {
-            fast_target = "lebu";
-        }
-    } else if (strncmp(src, "/sbin/", 6) == 0) {
-        fast_target = "../bin/lebu";
-    }
-
-    if (fast_target) {
-        strncpy(link_target, fast_target, sizeof(link_target) - 1);
-        link_target[sizeof(link_target) - 1] = '\0';
-    } else {
-        link_len = (int)readlink(src, link_target, sizeof(link_target) - 1);
-        if (link_len <= 0) {
-            return -1;
-        }
-        link_target[link_len] = '\0';
-    }
+    link_len = readlink(src, link_target, sizeof(link_target));
+    if (link_len <= 0 || (size_t)link_len == sizeof(link_target))
+        return -1;
+    link_target[link_len] = '\0';
 
     if (copy_overwrite_existing) {
         vfs_unlink(dst);
@@ -681,10 +673,9 @@ static int inst_copy_symlink_vfs(const char *src, const char *dst)
 
 static int inst_copy_dir_recursive(const char *src, const char *dst, const char *skip)
 {
-    int fd;
-    char name[256];
-    unsigned int type;
-    unsigned int idx;
+    DIR *dir;
+    struct dirent *entry;
+    const char *name;
     char src_path[MAX_PATH];
     char dst_path[MAX_PATH];
     int errors;
@@ -693,20 +684,21 @@ static int inst_copy_dir_recursive(const char *src, const char *dst, const char 
 
     vfs_mkdir(dst, 0755);
 
-    fd = vfs_open(src, 0);
-    if (fd < 0) {
+    dir = opendir(src);
+    if (!dir) {
         if (copy_error[0] == '\0')
-            snprintf(copy_error, sizeof(copy_error), "Directory open failed (%d): %s", fd, src);
+            snprintf(copy_error, sizeof(copy_error), "Directory open failed (%d): %s", errno, src);
         return -1;
     }
 
     errors = 0;
-    for (idx = 0; ; idx++) {
-        if (vfs_readdir(fd, name, &type, idx) != 0) break;
+    while (errno = 0, (entry = readdir(dir))) {
+        name = entry->d_name;
         if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
 
         slen = snprintf(src_path, sizeof(src_path), "%s/%s", src, name);
         if (slen < 0 || slen >= (int)sizeof(src_path)) {
+            inst_set_copy_error("Path too long", src);
             errors++;
             continue;
         }
@@ -717,14 +709,15 @@ static int inst_copy_dir_recursive(const char *src, const char *dst, const char 
 
         dlen = snprintf(dst_path, sizeof(dst_path), "%s/%s", dst, name);
         if (dlen < 0 || dlen >= (int)sizeof(dst_path)) {
+            inst_set_copy_error("Path too long", dst);
             errors++;
             continue;
         }
 
-        if (type == 2) {
+        if (entry->d_type == DT_DIR) {
             if (inst_copy_dir_recursive(src_path, dst_path, skip) < 0)
                 errors++;
-        } else if (type == 6) {
+        } else if (entry->d_type == DT_LNK) {
             inst_copy_current(src_path);
             if (inst_copy_symlink_vfs(src_path, dst_path) < 0) {
                 inst_set_copy_error("Symlink failed", src_path);
@@ -742,7 +735,11 @@ static int inst_copy_dir_recursive(const char *src, const char *dst, const char 
             inst_copy_progress(src_path);
         }
     }
-    vfs_close_fd(fd);
+    if (errno) {
+        inst_set_copy_error("Directory read failed", src);
+        errors++;
+    }
+    closedir(dir);
     return (errors > 0) ? -1 : 0;
 }
 
@@ -862,8 +859,15 @@ static int inst_format_ext4(const char *devpath, char *error,
     line_len = 0;
 
     while (!child_done || pipe_open) {
-        wait_result = waitpid(pid, &status, WNOHANG);
-        if (wait_result == pid) child_done = 1;
+        if (!child_done) {
+            wait_result = waitpid(pid, &status, WNOHANG);
+            if (wait_result == pid) child_done = 1;
+            if (wait_result < 0 && errno != EINTR) {
+                if (pipe_open) close(pipefd[0]);
+                return -1;
+            }
+        }
+        if (child_done && !pipe_open) break;
 
         fds[0].fd = pipe_open ? pipefd[0] : -1;
         fds[0].events = POLLIN;
@@ -905,10 +909,6 @@ static int inst_format_ext4(const char *devpath, char *error,
         }
     }
 
-    if (!child_done) {
-        wait_result = waitpid(pid, &status, 0);
-        if (wait_result != pid) return -1;
-    }
     if (line_len > 0) {
         line[line_len] = '\0';
         inst_format_process_line(line, error, error_size);
@@ -1166,16 +1166,22 @@ static int inst_write_grub_config(const char *mountpoint, const char *part_dev);
 static int inst_is_gpt(const char *disk_dev)
 {
     uint8_t sector0[SECTOR_SIZE];
+    const mbr_t *mbr;
     int fd;
     int r;
+    int i;
 
     fd = vfs_open(disk_dev, 0);
     if (fd < 0) return 0;
     r = vfs_read_fd(fd, sector0, SECTOR_SIZE);
     vfs_close_fd(fd);
     if (r < SECTOR_SIZE) return 0;
-    if (sector0[510] != 0x55 || sector0[511] != 0xAA) return 0;
-    return sector0[446 + 4] == 0xEE;
+    mbr = (const mbr_t *)sector0;
+    if (mbr->signature != MBR_SIG) return 0;
+    for (i = 0; i < 4; i++) {
+        if (mbr->parts[i].type == 0xEE) return 1;
+    }
+    return 0;
 }
 
 static int inst_find_esp(const char *disk_dev, char *out, size_t out_size)
@@ -1499,6 +1505,13 @@ static int inst_iso_find(const char *cddev, const char *const *parts,
     static uint8_t sec[2048];
     uint32_t extent;
     uint32_t size;
+    uint64_t off;
+    uint64_t seclba;
+    uint64_t secoff;
+    uint64_t loaded_lba;
+    uint8_t rec_len;
+    uint8_t name_len;
+    int found;
     int level;
     int cdfd;
     int rc;
@@ -1512,16 +1525,16 @@ static int inst_iso_find(const char *cddev, const char *const *parts,
     size = inst_iso_le32(sec + 156 + 10);
     if (!extent || !size || size > 64 * 1024 * 1024) goto out;
     for (level = 0; level < nparts; level++) {
-        uint64_t off = 0;
-        uint64_t seclba;
-        uint64_t secoff;
-        int found = 0;
+        off = 0;
+        found = 0;
+        loaded_lba = UINT64_MAX;
         while (off < size) {
-            uint8_t rec_len;
-            uint8_t name_len;
-            if (inst_cd_pread(cdfd, (uint64_t)extent + off / 2048,
-                              sec) != 0) goto out;
             seclba = off / 2048;
+            if (seclba != loaded_lba) {
+                if (inst_cd_pread(cdfd, (uint64_t)extent + seclba, sec) != 0)
+                    goto out;
+                loaded_lba = seclba;
+            }
             secoff = off % 2048;
             if (secoff + 33 > 2048) {
                 off = (seclba + 1) * 2048;
@@ -1541,11 +1554,12 @@ static int inst_iso_find(const char *cddev, const char *const *parts,
                 off += rec_len;
                 continue;
             }
-            if (inst_iso_name_match(sec + secoff + 33, name_len,
+            if (!!(sec[secoff + 25] & 2) == (level + 1 < nparts) &&
+                inst_iso_name_match(sec + secoff + 33, name_len,
                                     parts[level])) {
                 extent = inst_iso_le32(sec + secoff + 2);
                 size = inst_iso_le32(sec + secoff + 10);
-                if (!extent || size > 64 * 1024 * 1024) goto out;
+                if (!extent || !size || size > 64 * 1024 * 1024) goto out;
                 found = 1;
                 break;
             }
@@ -1905,10 +1919,11 @@ static int inst_compare_versions(const char *left, const char *right)
 {
     const char *a;
     const char *b;
-    unsigned long na;
-    unsigned long nb;
-    int az;
-    int bz;
+    const char *a_digits;
+    const char *b_digits;
+    size_t az;
+    size_t bz;
+    int cmp;
     unsigned char ca;
     unsigned char cb;
 
@@ -1918,24 +1933,15 @@ static int inst_compare_versions(const char *left, const char *right)
         if (*a >= '0' && *a <= '9' && *b >= '0' && *b <= '9') {
             while (*a == '0') a++;
             while (*b == '0') b++;
-            na = 0;
-            nb = 0;
-            az = 0;
-            bz = 0;
-            while (*a >= '0' && *a <= '9') {
-                az++;
-                if (na < 1000000000UL)
-                    na = na * 10 + (unsigned long)(*a - '0');
-                a++;
-            }
-            while (*b >= '0' && *b <= '9') {
-                bz++;
-                if (nb < 1000000000UL)
-                    nb = nb * 10 + (unsigned long)(*b - '0');
-                b++;
-            }
+            a_digits = a;
+            b_digits = b;
+            while (*a >= '0' && *a <= '9') a++;
+            while (*b >= '0' && *b <= '9') b++;
+            az = a - a_digits;
+            bz = b - b_digits;
             if (az != bz) return (az > bz) ? 1 : -1;
-            if (na != nb) return (na > nb) ? 1 : -1;
+            cmp = memcmp(a_digits, b_digits, az);
+            if (cmp) return cmp > 0 ? 1 : -1;
             continue;
         }
         ca = (unsigned char)(*a ? *a : 0);
@@ -1952,13 +1958,16 @@ static int inst_copy_pkg_db_entry(const char *mountpoint, const char *pkgname)
     char src_path[MAX_PATH];
     char db_dir[MAX_PATH];
     char dst_path[MAX_PATH];
+    int len;
 
-    snprintf(src_path, sizeof(src_path), "%s/%s", LEBPKG_INSTALLED_DIR, pkgname);
+    len = snprintf(src_path, sizeof(src_path), "%s/%s", LEBPKG_INSTALLED_DIR, pkgname);
+    if (len < 0 || len >= (int)sizeof(src_path)) return -1;
+    len = snprintf(dst_path, sizeof(dst_path), "%s%s/%s", mountpoint, LEBPKG_INSTALLED_DIR, pkgname);
+    if (len < 0 || len >= (int)sizeof(dst_path)) return -1;
     snprintf(db_dir, sizeof(db_dir), "%s/etc/lebpkg", mountpoint);
     vfs_mkdir(db_dir, 0755);
     snprintf(db_dir, sizeof(db_dir), "%s%s", mountpoint, LEBPKG_INSTALLED_DIR);
     vfs_mkdir(db_dir, 0755);
-    snprintf(dst_path, sizeof(dst_path), "%s%s/%s", mountpoint, LEBPKG_INSTALLED_DIR, pkgname);
     return inst_copy_file_vfs(src_path, dst_path);
 }
 
@@ -1986,31 +1995,37 @@ static int inst_seed_pkg_db_from_iso(const char *mountpoint)
 
 static int inst_upgrade_pkg_db_from_iso(const char *mountpoint, int *kept)
 {
-    char inst_dir[MAX_PATH];
+    DIR *dir;
+    struct dirent *entry;
+    const char *name;
     char live_path[MAX_PATH];
     char target_path[MAX_PATH];
-    char name[256];
-    unsigned int dtype;
-    unsigned int idx;
-    int fd;
+    int live_len;
+    int target_len;
     int upgraded;
     char installed_ver[32];
     char live_ver[32];
 
     *kept = 0;
-    snprintf(inst_dir, sizeof(inst_dir), "%s%s", mountpoint, LEBPKG_INSTALLED_DIR);
-    fd = vfs_open(inst_dir, 0);
-    if (fd < 0) {
-        inst_set_copy_error("Package database open failed", inst_dir);
+    dir = opendir(LEBPKG_INSTALLED_DIR);
+    if (!dir) {
+        if (errno == ENOENT) return 0;
+        inst_set_copy_error("Package database open failed", LEBPKG_INSTALLED_DIR);
         return -1;
     }
     upgraded = 0;
-    for (idx = 0; ; idx++) {
-        if (vfs_readdir(fd, name, &dtype, idx) != 0) break;
-        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
-        if (dtype != 1) continue;
-        snprintf(live_path, sizeof(live_path), "%s/%s", LEBPKG_INSTALLED_DIR, name);
-        snprintf(target_path, sizeof(target_path), "%s%s/%s", mountpoint, LEBPKG_INSTALLED_DIR, name);
+    while (errno = 0, (entry = readdir(dir))) {
+        if (entry->d_type != DT_REG) continue;
+        name = entry->d_name;
+        live_len = snprintf(live_path, sizeof(live_path), "%s/%s", LEBPKG_INSTALLED_DIR, name);
+        target_len = snprintf(target_path, sizeof(target_path), "%s%s/%s",
+                              mountpoint, LEBPKG_INSTALLED_DIR, name);
+        if (live_len < 0 || live_len >= (int)sizeof(live_path) ||
+            target_len < 0 || target_len >= (int)sizeof(target_path)) {
+            inst_set_copy_error("Package record path too long", name);
+            upgraded = -1;
+            break;
+        }
         if (inst_read_pkg_version_file(live_path, live_ver, sizeof(live_ver)) < 0)
             continue;
         if (inst_read_pkg_version_file(target_path, installed_ver, sizeof(installed_ver)) < 0)
@@ -2018,15 +2033,19 @@ static int inst_upgrade_pkg_db_from_iso(const char *mountpoint, int *kept)
         if (installed_ver[0] == '\0' || inst_compare_versions(live_ver, installed_ver) > 0) {
             if (inst_copy_pkg_db_entry(mountpoint, name) != 0) {
                 inst_set_copy_error("Package record failed", target_path);
-                vfs_close_fd(fd);
-                return -1;
+                upgraded = -1;
+                break;
             }
             upgraded++;
         } else {
             (*kept)++;
         }
     }
-    vfs_close_fd(fd);
+    if (!entry && errno) {
+        inst_set_copy_error("Package database read failed", LEBPKG_INSTALLED_DIR);
+        upgraded = -1;
+    }
+    closedir(dir);
     return upgraded;
 }
 
@@ -2493,10 +2512,9 @@ static int upd_path_is_preserved(const char *dst_path, const char *mountpoint)
 
 static int inst_update_dir_recursive(const char *src, const char *dst, const char *mountpoint)
 {
-    int fd;
-    char name[256];
-    unsigned int type;
-    unsigned int idx;
+    DIR *dir;
+    struct dirent *entry;
+    const char *name;
     char src_path[MAX_PATH];
     char dst_path[MAX_PATH];
     int errors;
@@ -2505,15 +2523,15 @@ static int inst_update_dir_recursive(const char *src, const char *dst, const cha
 
     vfs_mkdir(dst, 0755);
 
-    fd = vfs_open(src, 0);
-    if (fd < 0) {
+    dir = opendir(src);
+    if (!dir) {
         inst_set_copy_error("Directory open failed", src);
         return -1;
     }
 
     errors = 0;
-    for (idx = 0; ; idx++) {
-        if (vfs_readdir(fd, name, &type, idx) != 0) break;
+    while (errno = 0, (entry = readdir(dir))) {
+        name = entry->d_name;
         if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
 
         slen = snprintf(src_path, sizeof(src_path), "%s/%s", src, name);
@@ -2533,10 +2551,10 @@ static int inst_update_dir_recursive(const char *src, const char *dst, const cha
 
         if (upd_path_is_preserved(dst_path, mountpoint)) continue;
 
-        if (type == 2) {
+        if (entry->d_type == DT_DIR) {
             if (inst_update_dir_recursive(src_path, dst_path, mountpoint) < 0)
                 errors++;
-        } else if (type == 6) {
+        } else if (entry->d_type == DT_LNK) {
             inst_copy_current(src_path);
             if (inst_copy_symlink_vfs(src_path, dst_path) < 0) {
                 inst_set_copy_error("Symlink failed", dst_path);
@@ -2554,7 +2572,11 @@ static int inst_update_dir_recursive(const char *src, const char *dst, const cha
             inst_copy_progress(src_path);
         }
     }
-    vfs_close_fd(fd);
+    if (errno) {
+        inst_set_copy_error("Directory read failed", src);
+        errors++;
+    }
+    closedir(dir);
     return (errors > 0) ? -1 : 0;
 }
 

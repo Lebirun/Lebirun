@@ -27,11 +27,15 @@ static void test_invalid_names(void)
 {
     uint16_t encoded[FSNAME_MAX];
 
+    assert(fsname_to_utf16("", encoded) == -1);
     assert(fsname_to_utf16(".", encoded) == -1);
     assert(fsname_to_utf16("..", encoded) == -1);
     assert(fsname_to_utf16("dir/file", encoded) == -1);
     assert(fsname_to_utf16("name\n", encoded) == -1);
     assert(fsname_to_utf16("\x80", encoded) == -1);
+    assert(fsname_to_utf16("\xc0\xae", encoded) == -1);
+    assert(fsname_to_utf16("\xe0\x81\xae", encoded) == -1);
+    assert(fsname_to_utf16("\xf0\x80\x82\xae", encoded) == -1);
     assert(fsname_to_utf16("\xe2\x82", encoded) == -1);
     assert(fsname_to_utf16("\xed\xa0\x80", encoded) == -1);
     assert(fsname_to_utf16("\xf4\x90\x80\x80", encoded) == -1);

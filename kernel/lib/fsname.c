@@ -4,20 +4,23 @@
 int fsname_to_utf16(const char *s, uint16_t *o) {
     const uint8_t *p = (const uint8_t *)s;
     uint32_t c;
+    uint32_t minimum;
     int n = 0;
     int k;
 
-    if (!strcmp(s, ".") || !strcmp(s, "..")) return -1;
+    if (!*p || !strcmp(s, ".") || !strcmp(s, "..")) return -1;
     while (*p) {
         c = *p++;
         k = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
-        if ((c >= 0x80 && !k) || c >= 0xF8) return -1;
+        if ((c >= 0x80 && c < 0xC2) || c > 0xF4) return -1;
+        minimum = k == 3 ? 0x10000 : k == 2 ? 0x800 : k == 1 ? 0x80 : 0;
         if (k) c &= 0x3F >> k;
         while (k--) {
             if ((*p & 0xC0) != 0x80) return -1;
             c = c << 6 | (*p++ & 0x3F);
         }
-        if (c < 0x20 || c == 0x7F || (c < 0x80 && strchr("\"*/:<>?\\|", (int)c)) ||
+        if (c < minimum || c < 0x20 || c == 0x7F ||
+            (c < 0x80 && strchr("\"*/:<>?\\|", (int)c)) ||
             (c >= 0xD800 && c < 0xE000) || c > 0x10FFFF)
             return -1;
         if (n + (c >= 0x10000) >= FSNAME_MAX) return -1;

@@ -15,23 +15,34 @@ static int read_line(int fd, char *buf, int max)
     int i;
     char c;
     int r;
+    size_t overflow;
 
     i = 0;
-    while (i < max - 1) {
+    overflow = 0;
+    for (;;) {
         r = read(fd, &c, 1);
-        if (r <= 0)
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r < 0)
             return -1;
+        if (r == 0)
+            return -2;
         if (c == '\n' || c == '\r')
             break;
         if (c == 127 || c == '\b') {
-            if (i > 0)
+            if (overflow > 0)
+                overflow--;
+            else if (i > 0)
                 i--;
             continue;
         }
-        buf[i++] = c;
+        if (i < max - 1)
+            buf[i++] = c;
+        else
+            overflow++;
     }
     buf[i] = '\0';
-    return i;
+    return overflow ? 0 : i;
 }
 
 static void write_tty_num(int n)
@@ -49,6 +60,8 @@ static void write_tty_num(int n)
 int __attribute__((section(".text.hot.user"))) main(int argc, char **argv)
 {
     int console_num;
+    long parsed_console;
+    char *end;
     char username[MAX_USERNAME];
     char *login_argv[3];
     char *login_envp[2];
@@ -61,11 +74,12 @@ int __attribute__((section(".text.hot.user"))) main(int argc, char **argv)
         return 1;
     }
 
-    console_num = atoi(argv[1]);
-    if (console_num < 0 || console_num > 63) {
+    parsed_console = strtol(argv[1], &end, 10);
+    if (end == argv[1] || *end || parsed_console < 0 || parsed_console > 63) {
         WRITE_LIT(2, "getty: invalid console number\n");
         return 1;
     }
+    console_num = (int)parsed_console;
 
     setsid();
 
@@ -98,9 +112,11 @@ int __attribute__((section(".text.hot.user"))) main(int argc, char **argv)
         WRITE_LIT(1, "\n\nlogin: ");
 
         r = read_line(0, username, sizeof(username));
+        if (r == -2)
+            return 0;
         if (r < 0)
-            continue;
-        if (username[0] == '\0')
+            return 1;
+        if (r == 0 || !username[0])
             continue;
 
         login_argv[0] = "/bin/login";

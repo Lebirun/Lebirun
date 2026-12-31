@@ -75,8 +75,14 @@ static int read_rtc(uint8_t *second, uint8_t *minute, uint8_t *hour,
         century = bcd_to_binary(century);
     }
 
-    if (!(status_b & 0x02)) *hour = *hour % 12 + (pm ? 12 : 0);
+    if (status_b & 0x02) {
+        if (pm) return -1;
+    } else {
+        if (!*hour || *hour > 12) return -1;
+        *hour = *hour % 12 + (pm ? 12 : 0);
+    }
 
+    if (*year > 99) return -1;
     if (!century) century = *year < 70 ? 20 : 19;
     *year = *year + (century * 100);
     return 0;
@@ -84,18 +90,14 @@ static int read_rtc(uint8_t *second, uint8_t *minute, uint8_t *hour,
 
 static uint64_t days_since_epoch(uint16_t year, uint8_t month, uint8_t day) {
     uint64_t days;
-    uint16_t y;
+    unsigned int last_year;
     uint8_t m;
 
-    days = 0;
-
-    for (y = 1970; y < year; y++) {
-        if ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)) {
-            days += 366;
-        } else {
-            days += 365;
-        }
-    }
+    last_year = year - 1;
+    days = (year - 1970) * 365ULL +
+           (last_year / 4 - 1969 / 4) -
+           (last_year / 100 - 1969 / 100) +
+           (last_year / 400 - 1969 / 400);
 
     for (m = 1; m < month; m++) days += rtc_month_days(year, m);
 
