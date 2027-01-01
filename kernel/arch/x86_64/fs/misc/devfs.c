@@ -193,13 +193,15 @@ static uint64_t dev_mice_read(vfs_node_t *node, uint64_t offset, uint64_t size, 
 
     (void)node;
     (void)offset;
-    while (!mouse_has_data()) {
+    if (!size) return 0;
+    if (size > INT32_MAX) size = INT32_MAX;
+    for (;;) {
         generation = descriptor_ready_generation();
-        if (mouse_has_data()) break;
+        nread = mouse_read(buffer, (uint32_t)size);
+        if (nread) return (uint64_t)nread;
+        if (task_has_pending_signals()) return (uint64_t)-EINTR;
         descriptor_ready_wait(generation, UINT64_MAX);
     }
-    nread = mouse_read(buffer, (uint32_t)size);
-    return (uint64_t)nread;
 }
 
 static uint64_t dev_mice_write(vfs_node_t *node, uint64_t offset, uint64_t size, uint8_t *buffer) {
@@ -328,6 +330,10 @@ static uint64_t dev_fb0_write(vfs_node_t *node, uint64_t offset, uint64_t size, 
     }
 #endif
     return size;
+}
+
+int devfs_is_mice(const vfs_node_t *node) {
+    return node && node->read == dev_mice_read;
 }
 
 int devfs_is_fb(vfs_node_t *node) {

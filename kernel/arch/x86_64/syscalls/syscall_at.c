@@ -378,6 +378,11 @@ static int renameat_flags(int olddirfd, const char *oldpath, int newdirfd,
     kfree(old_parent_path);
     kfree(new_parent_path);
     if (!old_parent || !new_parent) goto out;
+    if (VFS_GET_TYPE(old_parent->flags) != VFS_DIRECTORY ||
+        VFS_GET_TYPE(new_parent->flags) != VFS_DIRECTORY) {
+        result = -ENOTDIR;
+        goto out;
+    }
     if ((vfs_get_mount_flags_for_node(old_parent) |
                 vfs_get_mount_flags_for_node(new_parent)) & VFS_MS_RDONLY) {
         result = -EROFS;

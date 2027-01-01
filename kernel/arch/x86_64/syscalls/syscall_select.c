@@ -1,6 +1,7 @@
 #include "syscall_defs.h"
 #include <lebirun/pit.h>
 #include <lebirun/mouse.h>
+#include <lebirun/devfs.h>
 #include <lebirun/evdev.h>
 
 typedef unsigned long fd_mask;
@@ -65,7 +66,7 @@ static int check_fd_readable(int fd) {
     }
     if (current_task->fds[fd].type == FD_TYPE_FILE) {
         node = (vfs_node_t *)current_task->fds[fd].node;
-        if (node && strcmp(vfs_node_name(node), "mice") == 0)
+        if (devfs_is_mice(node))
             return mouse_has_data() ? 1 : 0;
         if (evdev_is_node(node))
             return evdev_fd_has_data(&current_task->fds[fd]);

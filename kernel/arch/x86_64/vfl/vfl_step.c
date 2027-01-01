@@ -260,6 +260,8 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
     int lm;
     int prot;
     int osz;
+    int stack_size;
+    int immediate_size;
     int asz;
     uint8_t op;
     uint8_t m;
@@ -327,6 +329,7 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
 
     if (pos >= 15) return vfl_exit_internal(v, run);
     op = buf[pos++];
+    stack_size = lm ? (p66 ? 2 : 8) : osz;
     vfl_hot_fill(vm, v, buf, ip, lm, prot, osz, asz);
 
     switch (op) {
@@ -415,13 +418,14 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
             int aluop = (op >> 3) & 7;
 
             sz = (op & 1) ? osz : 1;
-            if (pos + sz > 15) return vfl_exit_internal(v, run);
+            immediate_size = sz == 8 ? 4 : sz;
+            if (pos + immediate_size > 15) return vfl_exit_internal(v, run);
             b = 0;
             if (sz == 1) b = buf[pos];
             else if (sz == 2) b = vfl_get16(buf + pos);
             else if (sz == 4) b = vfl_get32(buf + pos);
-            else b = vfl_get64(buf + pos);
-            pos += sz;
+            else b = (uint64_t)(int64_t)(int32_t)vfl_get32(buf + pos);
+            pos += immediate_size;
             n = pos;
             a = vfl_read_reg(v, 0, rex, sz);
             r = vfl_do_alu(v, aluop, a, b, sz);
@@ -450,13 +454,14 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
                 b = (uint64_t)(int64_t)(int8_t)buf[pos] & vfl_mask(osz);
                 pos += 1;
             } else {
-                if (pos + sz > 15) return vfl_exit_internal(v, run);
+                immediate_size = sz == 8 ? 4 : sz;
+                if (pos + immediate_size > 15) return vfl_exit_internal(v, run);
                 b = 0;
                 if (sz == 1) b = buf[pos];
                 else if (sz == 2) b = vfl_get16(buf + pos);
                 else if (sz == 4) b = vfl_get32(buf + pos);
-                else b = vfl_get64(buf + pos);
-                pos += sz;
+                else b = (uint64_t)(int64_t)(int32_t)vfl_get32(buf + pos);
+                pos += immediate_size;
             }
             n = pos;
             if (!ea.is_reg && ea.rip_rel)
@@ -492,13 +497,14 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
         case 0xA8:
         case 0xA9:
             sz = (op & 1) ? osz : 1;
-            if (pos + sz > 15) return vfl_exit_internal(v, run);
+            immediate_size = sz == 8 ? 4 : sz;
+            if (pos + immediate_size > 15) return vfl_exit_internal(v, run);
             b = 0;
             if (sz == 1) b = buf[pos];
             else if (sz == 2) b = vfl_get16(buf + pos);
             else if (sz == 4) b = vfl_get32(buf + pos);
-            else b = vfl_get64(buf + pos);
-            pos += sz;
+            else b = (uint64_t)(int64_t)(int32_t)vfl_get32(buf + pos);
+            pos += immediate_size;
             n = pos;
             a = vfl_read_reg(v, 0, rex, sz);
             vfl_flag_logic(v, (a & b) & vfl_mask(sz), sz);
@@ -562,10 +568,6 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
         }
 
         case 0x90:
-            n = pos;
-            vfl_adv(v, n, ripmask);
-            return 0;
-
         case 0x91:
         case 0x92:
         case 0x93:
@@ -575,6 +577,10 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
         case 0x97: {
             int q = (op & 7) | (rex_b << 3);
 
+            if (!q) {
+                vfl_adv(v, pos, ripmask);
+                return 0;
+            }
             a = vfl_read_reg(v, 0, rex, osz);
             b = vfl_read_reg(v, q, rex, osz);
             vfl_write_reg(v, 0, rex, osz, b);
@@ -628,9 +634,9 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
 
             sz = (op & 1) ? osz : 1;
             if (asz == 8) {
-                if (pos + 4 > 15) return vfl_exit_internal(v, run);
-                off = vfl_get32(buf + pos);
-                pos += 4;
+                if (pos + 8 > 15) return vfl_exit_internal(v, run);
+                off = vfl_get64(buf + pos);
+                pos += 8;
             } else if (asz == 4) {
                 if (pos + 4 > 15) return vfl_exit_internal(v, run);
                 off = vfl_get32(buf + pos);
@@ -671,13 +677,14 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
             rm = (m & 7) | (rex_b << 3);
             if (vfl_decode_ea(v, buf, &pos, mod, rm, asz, seg, rex_b, rex_x, &ea) < 0)
                 return vfl_exit_internal(v, run);
-            if (pos + sz > 15) return vfl_exit_internal(v, run);
+            immediate_size = sz == 8 ? 4 : sz;
+            if (pos + immediate_size > 15) return vfl_exit_internal(v, run);
             b = 0;
             if (sz == 1) b = buf[pos];
             else if (sz == 2) b = vfl_get16(buf + pos);
             else if (sz == 4) b = vfl_get32(buf + pos);
-            else b = vfl_get64(buf + pos);
-            pos += sz;
+            else b = (uint64_t)(int64_t)(int32_t)vfl_get32(buf + pos);
+            pos += immediate_size;
             n = pos;
             if (!ea.is_reg && ea.rip_rel)
                 ea.addr = (v->regs.rip + (uint64_t)n + (uint64_t)(int64_t)ea.disp) & ripmask;
@@ -690,7 +697,7 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
             reg = ((m >> 3) & 7) | (rex_r << 3);
             rm = (m & 7) | (rex_b << 3);
             if (mod == 3) return vfl_exit_exception(v, run, 6, 0);
-            if (vfl_decode_ea(v, buf, &pos, mod, rm, asz, seg, rex_b, rex_x, &ea) < 0)
+            if (vfl_decode_ea(v, buf, &pos, mod, rm, asz, VFL_SEG_NONE, rex_b, rex_x, &ea) < 0)
                 return vfl_exit_internal(v, run);
             n = pos;
             if (ea.rip_rel)
@@ -710,7 +717,7 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
             mod = (m >> 6) & 3;
             reg = (m >> 3) & 7;
             rm = (m & 7) | (rex_b << 3);
-            if (reg > 5 || reg == 1) return vfl_exit_exception(v, run, 6, 0);
+            if (reg > 5 || (reg == 1 && op == 0x8E)) return vfl_exit_exception(v, run, 6, 0);
             if (vfl_decode_ea(v, buf, &pos, mod, rm, asz, seg, rex_b, rex_x, &ea) < 0)
                 return vfl_exit_internal(v, run);
             n = pos;
@@ -718,7 +725,7 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
                 ea.addr = (v->regs.rip + (uint64_t)n + (uint64_t)(int64_t)ea.disp) & ripmask;
             vfl_seg_ptr(v, reg, &s);
             if (op == 0x8C)
-                return vfl_exec_store(vm, v, run, &ea, (uint64_t)s->selector, 2, rex, n, ripmask);
+                return vfl_exec_store(vm, v, run, &ea, (uint64_t)s->selector, ea.is_reg ? osz : 2, rex, n, ripmask);
             b = 0;
             rr = vfl_ea_read(vm, v, &ea, 2, rex, &b);
             if (rr == -2) return vfl_mem_fault(v, run);
@@ -744,8 +751,8 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
             n = pos;
             if (!ea.is_reg && ea.rip_rel)
                 ea.addr = (v->regs.rip + (uint64_t)n + (uint64_t)(int64_t)ea.disp) & ripmask;
-            if (vfl_pop(vm, v, run, osz, &a)) return 1;
-            return vfl_exec_store(vm, v, run, &ea, a, osz, rex, n, ripmask);
+            if (vfl_pop(vm, v, run, stack_size, &a)) return 1;
+            return vfl_exec_store(vm, v, run, &ea, a, stack_size, rex, n, ripmask);
 
         case 0x50:
         case 0x51:
@@ -755,8 +762,8 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
         case 0x55:
         case 0x56:
         case 0x57:
-            a = vfl_read_reg(v, (op & 7) | (rex_b << 3), rex, osz);
-            if (vfl_push(vm, v, run, a, osz)) return 1;
+            a = vfl_read_reg(v, (op & 7) | (rex_b << 3), rex, stack_size);
+            if (vfl_push(vm, v, run, a, stack_size)) return 1;
             n = pos;
             vfl_adv(v, n, ripmask);
             return 0;
@@ -769,8 +776,8 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
         case 0x5D:
         case 0x5E:
         case 0x5F:
-            if (vfl_pop(vm, v, run, osz, &a)) return 1;
-            vfl_write_reg(v, (op & 7) | (rex_b << 3), rex, osz, a);
+            if (vfl_pop(vm, v, run, stack_size, &a)) return 1;
+            vfl_write_reg(v, (op & 7) | (rex_b << 3), rex, stack_size, a);
             n = pos;
             vfl_adv(v, n, ripmask);
             return 0;
@@ -867,40 +874,40 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
             return 0;
 
         case 0x68:
-            if (pos + osz > 15) return vfl_exit_internal(v, run);
+            immediate_size = stack_size == 8 ? 4 : stack_size;
+            if (pos + immediate_size > 15) return vfl_exit_internal(v, run);
             b = 0;
-            if (osz == 2) b = vfl_get16(buf + pos);
-            else if (osz == 4) b = vfl_get32(buf + pos);
-            else b = vfl_get64(buf + pos);
-            pos += osz;
-            if (vfl_push(vm, v, run, b, osz)) return 1;
+            if (stack_size == 2) b = vfl_get16(buf + pos);
+            else b = (uint64_t)(int64_t)(int32_t)vfl_get32(buf + pos);
+            pos += immediate_size;
+            if (vfl_push(vm, v, run, b, stack_size)) return 1;
             n = pos;
             vfl_adv(v, n, ripmask);
             return 0;
 
         case 0x6A:
             if (pos + 1 > 15) return vfl_exit_internal(v, run);
-            b = (uint64_t)(int64_t)(int8_t)buf[pos] & vfl_mask(osz);
+            b = (uint64_t)(int64_t)(int8_t)buf[pos] & vfl_mask(stack_size);
             pos += 1;
-            if (vfl_push(vm, v, run, b, osz)) return 1;
+            if (vfl_push(vm, v, run, b, stack_size)) return 1;
             n = pos;
             vfl_adv(v, n, ripmask);
             return 0;
 
         case 0x9C:
-            if (vfl_push(vm, v, run, v->regs.rflags, osz)) return 1;
+            if (vfl_push(vm, v, run, v->regs.rflags, stack_size)) return 1;
             n = pos;
             vfl_adv(v, n, ripmask);
             return 0;
 
         case 0x9D:
-            if (vfl_pop(vm, v, run, osz, &a)) return 1;
-            v->regs.rflags = (a & vfl_mask(osz)) | 0x2ULL;
+            if (vfl_pop(vm, v, run, stack_size, &a)) return 1;
+            v->regs.rflags = (a & vfl_mask(stack_size)) | 0x2ULL;
             n = pos;
             vfl_adv(v, n, ripmask);
             return 0;
 
-        case 0x9E:
+        case 0x9F:
             v->regs.rax = (v->regs.rax & ~0xFF00ULL) |
                 (((v->regs.rflags & (1ULL << 7)) ? 0x80ULL : 0) |
                  ((v->regs.rflags & (1ULL << 6)) ? 0x40ULL : 0) |
@@ -912,7 +919,7 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
             vfl_adv(v, n, ripmask);
             return 0;
 
-        case 0x9F: {
+        case 0x9E: {
             uint64_t ah = (v->regs.rax >> 8) & 0xFFULL;
 
             if (ah & 0x80) v->regs.rflags |= (1ULL << 7);
@@ -938,7 +945,7 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
             } else if (osz == 4) {
                 int16_t ax = (int16_t)(v->regs.rax & 0xFFFFULL);
 
-                v->regs.rax = (v->regs.rax & ~0xFFFFFFFFULL) | (uint64_t)(uint32_t)(int32_t)ax;
+                vfl_write_reg(v, 0, rex, 4, (uint32_t)(int32_t)ax);
             } else {
                 int32_t eax = (int32_t)(v->regs.rax & 0xFFFFFFFFULL);
 
@@ -953,8 +960,7 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
                 if (v->regs.rax & 0x8000ULL) v->regs.rdx |= 0xFFFFULL;
                 else v->regs.rdx &= ~0xFFFFULL;
             } else if (osz == 4) {
-                if (v->regs.rax & 0x80000000ULL) v->regs.rdx |= 0xFFFFFFFFULL;
-                else v->regs.rdx &= ~0xFFFFFFFFULL;
+                vfl_write_reg(v, 2, rex, 4, (v->regs.rax & 0x80000000ULL) ? UINT32_MAX : 0);
             } else {
                 if (v->regs.rax & 0x8000000000000000ULL) v->regs.rdx = ~0ULL;
                 else v->regs.rdx = 0;
@@ -1021,22 +1027,18 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
                 ((v->regs.rip + (uint64_t)n + (uint64_t)(int64_t)(int8_t)buf[pos]) & ripmask);
             return 0;
 
-        case 0xE9:
-            if (pos + 4 > 15) return vfl_exit_internal(v, run);
-            if (osz == 2) {
-                int16_t rel = (int16_t)vfl_get16(buf + pos);
+        case 0xE9: {
+            int64_t rel;
 
-                n = pos + 2;
-                v->regs.rip = (v->regs.rip & ~ripmask) |
-                    ((v->regs.rip + (uint64_t)n + (uint64_t)(int64_t)rel) & ripmask);
-            } else {
-                int32_t rel = (int32_t)vfl_get32(buf + pos);
-
-                n = pos + 4;
-                v->regs.rip = (v->regs.rip & ~ripmask) |
-                    ((v->regs.rip + (uint64_t)n + (uint64_t)(int64_t)rel) & ripmask);
-            }
+            immediate_size = !lm && osz == 2 ? 2 : 4;
+            if (pos + immediate_size > 15) return vfl_exit_internal(v, run);
+            rel = immediate_size == 2 ? (int16_t)vfl_get16(buf + pos) :
+                  (int32_t)vfl_get32(buf + pos);
+            n = pos + immediate_size;
+            v->regs.rip = (v->regs.rip & ~ripmask) |
+                ((v->regs.rip + (uint64_t)n + (uint64_t)rel) & ripmask);
             return 0;
+        }
 
         case 0x70:
         case 0x71:
@@ -1092,7 +1094,7 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
             uint64_t ret;
             int64_t rel;
 
-            if (osz == 2) {
+            if (!lm && osz == 2) {
                 if (pos + 2 > 15) return vfl_exit_internal(v, run);
                 rel = (int16_t)vfl_get16(buf + pos);
                 n = pos + 2;
@@ -1102,13 +1104,13 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
                 n = pos + 4;
             }
             ret = (v->regs.rip + (uint64_t)n) & ripmask;
-            if (vfl_push(vm, v, run, ret, osz)) return 1;
+            if (vfl_push(vm, v, run, ret, lm ? 8 : osz)) return 1;
             v->regs.rip = (v->regs.rip & ~ripmask) | ((ret + (uint64_t)rel) & ripmask);
             return 0;
         }
 
         case 0xC3:
-            if (vfl_pop(vm, v, run, osz, &a)) return 1;
+            if (vfl_pop(vm, v, run, lm ? 8 : osz, &a)) return 1;
             v->regs.rip = (v->regs.rip & ~ripmask) | (a & ripmask);
             return 0;
 
@@ -1118,21 +1120,22 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
             if (pos + 2 > 15) return vfl_exit_internal(v, run);
             val = vfl_get16(buf + pos);
             n = pos + 2;
-            if (vfl_pop(vm, v, run, osz, &a)) return 1;
+            if (vfl_pop(vm, v, run, lm ? 8 : osz, &a)) return 1;
             v->regs.rip = (v->regs.rip & ~ripmask) | (a & ripmask);
             vfl_set_sp(v, (vfl_sp(v) + val) & vfl_stack_mask(v));
             return 0;
         }
 
         case 0xC9: {
-            uint64_t bp;
+            uint64_t sp;
 
-            if (osz == 2) bp = v->regs.rbp & 0xFFFFULL;
-            else if (osz == 4) bp = v->regs.rbp & 0xFFFFFFFFULL;
-            else bp = v->regs.rbp;
-            vfl_set_sp(v, bp);
-            if (vfl_pop(vm, v, run, osz, &a)) return 1;
-            vfl_write_reg(v, 5, rex, osz, a);
+            sp = vfl_sp(v);
+            vfl_set_sp(v, v->regs.rbp);
+            if (vfl_pop(vm, v, run, stack_size, &a)) {
+                vfl_set_sp(v, sp);
+                return 1;
+            }
+            vfl_write_reg(v, 5, rex, stack_size, a);
             n = pos;
             vfl_adv(v, n, ripmask);
             return 0;
@@ -1142,26 +1145,29 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
             uint64_t iw;
             uint64_t level;
             uint64_t frame;
+            uint64_t bp;
+            uint64_t entry;
             uint64_t i;
 
             if (pos + 3 > 15) return vfl_exit_internal(v, run);
             iw = vfl_get16(buf + pos);
             level = buf[pos + 2] & 31;
             n = pos + 3;
-            if (vfl_push(vm, v, run, vfl_read_reg(v, 5, rex, osz), osz)) return 1;
+            if (vfl_push(vm, v, run, vfl_read_reg(v, 5, rex, stack_size), stack_size)) return 1;
             frame = vfl_sp(v);
             if (level > 0) {
+                bp = v->regs.rbp;
                 for (i = 1; i < level; i++) {
-                    uint64_t t = 0;
-
-                    rr = vfl_mem_read(vm, v, vfl_seg_base(v, 2) + frame - i * (uint64_t)osz,
-                                      (uint64_t)osz, (uint8_t *)&t);
+                    bp = (bp - (uint64_t)stack_size) & vfl_stack_mask(v);
+                    entry = 0;
+                    rr = vfl_mem_read(vm, v, vfl_seg_base(v, 2) + bp,
+                                      (uint64_t)stack_size, (uint8_t *)&entry);
                     if (rr) return vfl_memerr(v, run, rr);
-                    if (vfl_push(vm, v, run, t & vfl_mask(osz), osz)) return 1;
+                    if (vfl_push(vm, v, run, entry, stack_size)) return 1;
                 }
-                if (vfl_push(vm, v, run, frame, osz)) return 1;
+                if (vfl_push(vm, v, run, frame, stack_size)) return 1;
             }
-            vfl_write_reg(v, 5, rex, osz, frame);
+            vfl_write_reg(v, 5, rex, stack_size, frame);
             vfl_set_sp(v, (vfl_sp(v) - iw) & vfl_stack_mask(v));
             vfl_adv(v, n, ripmask);
             return 0;
@@ -1333,17 +1339,18 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
                     uint64_t tgt = 0;
                     uint64_t ret;
 
-                    rr = vfl_ea_read(vm, v, &ea, osz, rex, &tgt);
+                    sz = lm ? 8 : osz;
+                    rr = vfl_ea_read(vm, v, &ea, sz, rex, &tgt);
                     if (rr == -2) return vfl_mem_fault(v, run);
                     if (rr == 1 && !ea.is_reg)
-                        return vfl_mmio_or_fault(vm, v, run, ea.addr, osz, VFL_P_MMIO_CALL,
+                        return vfl_mmio_or_fault(vm, v, run, ea.addr, sz, VFL_P_MMIO_CALL,
                                                  0, 0, 0, 0, n, ripmask);
                     if (rr != 0) {
                         if (ea.is_reg) return vfl_exit_internal(v, run);
                         return vfl_memerr(v, run, rr);
                     }
                     ret = (v->regs.rip + (uint64_t)n) & ripmask;
-                    if (vfl_push(vm, v, run, ret, osz)) return 1;
+                    if (vfl_push(vm, v, run, ret, sz)) return 1;
                     v->regs.rip = (v->regs.rip & ~ripmask) | (tgt & ripmask);
                     return 0;
                 }
@@ -1376,10 +1383,11 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
                 case 4: {
                     uint64_t tgt = 0;
 
-                    rr = vfl_ea_read(vm, v, &ea, osz, rex, &tgt);
+                    sz = lm ? 8 : osz;
+                    rr = vfl_ea_read(vm, v, &ea, sz, rex, &tgt);
                     if (rr == -2) return vfl_mem_fault(v, run);
                     if (rr == 1 && !ea.is_reg)
-                        return vfl_mmio_or_fault(vm, v, run, ea.addr, osz, VFL_P_MMIO_JMP,
+                        return vfl_mmio_or_fault(vm, v, run, ea.addr, sz, VFL_P_MMIO_JMP,
                                                  0, 0, 0, 0, n, ripmask);
                     if (rr != 0) {
                         if (ea.is_reg) return vfl_exit_internal(v, run);
@@ -1415,16 +1423,16 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
                 case 6: {
                     uint64_t val = 0;
 
-                    rr = vfl_ea_read(vm, v, &ea, osz, rex, &val);
+                    rr = vfl_ea_read(vm, v, &ea, stack_size, rex, &val);
                     if (rr == -2) return vfl_mem_fault(v, run);
                     if (rr == 1 && !ea.is_reg)
-                        return vfl_mmio_or_fault(vm, v, run, ea.addr, osz, VFL_P_MMIO_PUSH,
+                        return vfl_mmio_or_fault(vm, v, run, ea.addr, stack_size, VFL_P_MMIO_PUSH,
                                                  0, 0, 0, 0, n, ripmask);
                     if (rr != 0) {
                         if (ea.is_reg) return vfl_exit_internal(v, run);
                         return vfl_memerr(v, run, rr);
                     }
-                    if (vfl_push(vm, v, run, val & vfl_mask(osz), osz)) return 1;
+                    if (vfl_push(vm, v, run, val & vfl_mask(stack_size), stack_size)) return 1;
                     vfl_adv(v, n, ripmask);
                     return 0;
                 }
@@ -1473,12 +1481,13 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
                     b = buf[pos];
                     pos += 1;
                 } else {
-                    if (pos + sz > 15) return vfl_exit_internal(v, run);
+                    immediate_size = sz == 8 ? 4 : sz;
+                    if (pos + immediate_size > 15) return vfl_exit_internal(v, run);
                     b = 0;
                     if (sz == 2) b = vfl_get16(buf + pos);
                     else if (sz == 4) b = vfl_get32(buf + pos);
-                    else b = vfl_get64(buf + pos);
-                    pos += sz;
+                    else b = (uint64_t)(int64_t)(int32_t)vfl_get32(buf + pos);
+                    pos += immediate_size;
                 }
             }
             n = pos;
@@ -1979,7 +1988,7 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
             if (asz == 2) base = (uint64_t)(uint16_t)v->regs.rbx;
             else if (asz == 4) base = (uint64_t)(uint32_t)v->regs.rbx;
             else base = v->regs.rbx;
-            addr = vfl_seg_base(v, s) + base + (v->regs.rax & 0xFFULL);
+            addr = vfl_seg_base(v, s) + ((base + (v->regs.rax & 0xFFULL)) & vfl_mask(asz));
             n = pos;
             rr = vfl_mem_read(vm, v, addr, 1, &val);
             if (rr == -2) return vfl_mem_fault(v, run);
@@ -2373,7 +2382,7 @@ int vfl_step(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run) {
                 case 0x8F: {
                     int64_t rel;
 
-                    if (osz == 2) {
+                    if (!lm && osz == 2) {
                         if (pos + 2 > 15) return vfl_exit_internal(v, run);
                         rel = (int16_t)vfl_get16(buf + pos);
                         n = pos + 2;

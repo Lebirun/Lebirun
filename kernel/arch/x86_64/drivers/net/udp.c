@@ -47,6 +47,7 @@ void udp_unregister_port_hook(const udp_port_hook_t *hook) {
 
 int udp_send(netif_t *netif, ipv4_addr_t dest, uint16_t src_port, uint16_t dest_port, uint8_t *data, uint64_t len) {
     if (!netif) return -1;
+    if (!netif) return -1;
     return udp_send_from(netif, netif->ipv4, dest, src_port, dest_port, data, len, 64);
 }
 
@@ -92,7 +93,9 @@ int udp_send6(netif_t *netif, ipv6_addr_t dest, uint16_t src_port, uint16_t dest
     int result;
 
     if (!netif || (!data && len != 0)) return -1;
-    if (len > UINT16_MAX - sizeof(udp_header_t)) return -1;
+    if (len > UINT16_MAX - sizeof(udp_header_t) ||
+        len + sizeof(ipv6_header_t) + sizeof(udp_header_t) >
+        (netif->mtu ? netif->mtu : ETH_MTU)) return -90;
 
     udp_len = sizeof(udp_header_t) + len;
     packet = (uint8_t *)kmalloc(udp_len);

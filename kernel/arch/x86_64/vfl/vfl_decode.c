@@ -78,8 +78,8 @@ void vfl_write_reg(vfl_vcpu_t *v, int r, int rex, int size, uint64_t val) {
         *p = (*p & ~0xFFULL) | (val & 0xFFULL);
         return;
     }
-    if (size == 8) {
-        *p = val;
+    if (size == 8 || (size == 4 && vfl_long_mode(v))) {
+        *p = val & vfl_mask(size);
         return;
     }
     *p = (*p & ~vfl_mask(size)) | (val & vfl_mask(size));
@@ -99,6 +99,7 @@ void vfl_seg_ptr(vfl_vcpu_t *v, int seg, vfl_segment_t **out) {
 uint64_t vfl_seg_base(vfl_vcpu_t *v, int seg) {
     vfl_segment_t *s;
 
+    if (seg == VFL_SEG_NONE) return 0;
     vfl_seg_ptr(v, seg, &s);
     if (v->sregs.cr0 & 1ULL) {
         if (vfl_long_mode(v) && seg != 4 && seg != 5) return 0;

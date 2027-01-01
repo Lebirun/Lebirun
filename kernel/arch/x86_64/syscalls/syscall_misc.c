@@ -282,7 +282,6 @@ static int sys_sysinfo(struct sysinfo *info) {
     struct sysinfo value;
     uint64_t total_kb;
     uint64_t free_pages;
-    uint64_t frequency;
     int proc_count;
     
     if (!info) return -EFAULT;
@@ -297,8 +296,7 @@ static int sys_sysinfo(struct sysinfo *info) {
     }
     if (proc_count < 1) proc_count = 1;
     
-    frequency = pit_freq ? pit_freq : 1;
-    value.uptime = tick_count / frequency;
+    value.uptime = timekeeping_monotonic_ns() / 1000000000ULL;
     value.totalram = (unsigned long)total_kb * 1024;
     value.freeram = (unsigned long)(free_pages * 4) * 1024;
     value.procs = proc_count > UINT16_MAX ? UINT16_MAX : (unsigned short)proc_count;
@@ -1044,6 +1042,10 @@ static int sys_setenv(const char *name, const char *value, int overwrite) {
     if (!name || !value) return -EFAULT;
     kname = copy_string_from_user_alloc(name);
     if (!kname) return -EFAULT;
+    if (!*kname || strchr(kname, '=')) {
+        kfree(kname);
+        return -EINVAL;
+    }
     kvalue = copy_string_from_user_alloc(value);
     if (!kvalue) { kfree(kname); return -EFAULT; }
     init_default_environ();
@@ -1075,6 +1077,11 @@ static int sys_unsetenv(const char *name) {
     kname = copy_string_from_user_alloc(name);
     if (!kname) return -EFAULT;
 
+    if (!*kname || strchr(kname, '=')) {
+        kfree(kname);
+        return -EINVAL;
+    }
+    init_default_environ();
     idx = find_env(kname);
     kfree(kname);
     if (idx < 0) return 0;

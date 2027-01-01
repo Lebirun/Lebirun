@@ -221,7 +221,8 @@ static int dns_cache_lookup(const char *name, ipv4_addr_t *out_ipv4) {
     for (i = 0; i < dns_cache_capacity; i++) {
         if (dns_cache[i].has_ipv4 && strcmp(dns_cache[i].name, name) == 0) {
             age = net_get_ticks() - dns_cache[i].timestamp;
-            if (age < dns_cache[i].ttl * 1000 && age < DNS_CACHE_TTL) {
+            if (age < pit_ms_to_ticks(dns_cache[i].ttl * 1000) &&
+                age < pit_ms_to_ticks(DNS_CACHE_TTL)) {
                 *out_ipv4 = dns_cache[i].ipv4;
                 return 0;
             }
@@ -234,26 +235,31 @@ static int dns_cache_lookup(const char *name, ipv4_addr_t *out_ipv4) {
 void dns_cache_add(const char *name, ipv4_addr_t ip, uint64_t ttl) {
     int oldest_idx;
     uint64_t oldest_time;
+    uint64_t now;
     int i;
     int len;
     int selected_idx;
+    int free_idx;
     int old_capacity;
 
-    if (dns_ensure_cache() < 0)
-        return;
+    if (ttl > DNS_CACHE_TTL / 1000) ttl = DNS_CACHE_TTL / 1000;
+    if ((!ttl && !dns_cache) || dns_ensure_cache() < 0) return;
 
+    now = net_get_ticks();
     oldest_idx = 0;
     oldest_time = UINT64_MAX;
     selected_idx = -1;
+    free_idx = -1;
 
     for (i = 0; i < dns_cache_capacity; i++) {
         if (dns_cache[i].has_ipv4 && strcmp(dns_cache[i].name, name) == 0) {
             selected_idx = i;
             break;
         }
-        if (!dns_cache[i].has_ipv4) {
-            selected_idx = i;
-            break;
+        if (!dns_cache[i].has_ipv4 ||
+            now - dns_cache[i].timestamp >= pit_ms_to_ticks(dns_cache[i].ttl * 1000)) {
+            if (free_idx < 0) free_idx = i;
+            continue;
         }
         if (dns_cache[i].timestamp < oldest_time) {
             oldest_time = dns_cache[i].timestamp;
@@ -261,6 +267,11 @@ void dns_cache_add(const char *name, ipv4_addr_t ip, uint64_t ttl) {
         }
     }
 
+    if (!ttl) {
+        if (selected_idx >= 0) dns_cache[selected_idx].has_ipv4 = 0;
+        return;
+    }
+    if (selected_idx < 0) selected_idx = free_idx;
     if (selected_idx < 0) {
         old_capacity = dns_cache_capacity;
         if (dns_grow_cache() == 0)
@@ -270,14 +281,14 @@ void dns_cache_add(const char *name, ipv4_addr_t ip, uint64_t ttl) {
     }
 
     len = 0;
-    while (name[len] && len < 255) {
+    while (len < 255 && name[len]) {
         dns_cache[selected_idx].name[len] = name[len];
         len++;
     }
     dns_cache[selected_idx].name[len] = 0;
     dns_cache[selected_idx].ipv4 = ip;
     dns_cache[selected_idx].has_ipv4 = 1;
-    dns_cache[selected_idx].timestamp = net_get_ticks();
+    dns_cache[selected_idx].timestamp = now;
     dns_cache[selected_idx].ttl = ttl;
 }
 

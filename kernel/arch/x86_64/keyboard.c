@@ -178,6 +178,7 @@ static uint8_t ctrl_pressed;
 static uint8_t alt_pressed;
 static unsigned int pause_prefix;
 static bool caps_lock = false;
+static bool caps_pressed;
 static bool e0_prefix = false;
 
 static keyboard_observer_t kbd_observer = NULL;
@@ -504,6 +505,7 @@ void keyboard_feed_ps2(uint8_t scancode) {
     if (is_release) {
         if (code == SCANCODE_LSHIFT) left_shift_pressed = false;
         else if (code == SCANCODE_RSHIFT) right_shift_pressed = false;
+        else if (code == SCANCODE_CAPS) caps_pressed = false;
         else if (code == SCANCODE_CTRL) ctrl_pressed &= ~1u;
         else if (code == SCANCODE_ALT) {
             alt_pressed &= ~1u;
@@ -516,7 +518,11 @@ void keyboard_feed_ps2(uint8_t scancode) {
     if (code == SCANCODE_RSHIFT) { right_shift_pressed = true; return; }
     if (code == SCANCODE_CTRL) { ctrl_pressed |= 1u; return; }
     if (code == SCANCODE_ALT) { alt_pressed |= 1u; return; }
-    if (code == SCANCODE_CAPS) { caps_lock = !caps_lock; return; }
+    if (code == SCANCODE_CAPS) {
+        if (!caps_pressed) caps_lock = !caps_lock;
+        caps_pressed = true;
+        return;
+    }
 
     if (ctrl_pressed && alt_pressed &&
         (!console_is_initialized() ||

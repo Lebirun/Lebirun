@@ -141,9 +141,6 @@ void copy_file_range_release_mount(vfs_node_t *root) {
     mutex_unlock(&copy_transfer_lock);
 }
 
-#define posix_user_range_mapped(addr, size) \
-    syscall_user_range_mapped((addr), (size), 0)
-
 static int posix_user_read_u64(uint64_t addr, uint64_t *out) {
     if (!out) return -EFAULT;
     if (copy_from_user(out, (const void *)(uintptr_t)addr,
@@ -1143,7 +1140,7 @@ static int sys_clock_nanosleep(int clock_id, const char *flags_ptr,
             descriptor_ready_wait_borrowed_keys(generation, ticks, NULL, 0);
         }
     }
-    start_ns = now_ns;
+    start_ns = flags & 1 ? now_ns : timekeeping_monotonic_ns();
     sleep_ns = requested_ns;
     if (flags & 1) {
         if (requested_ns <= now_ns) return 0;
@@ -2711,7 +2708,6 @@ static int sys_copy_file_range(int fd_in, uint64_t off_in_ptr, int fd_out,
 
 static int sys_readv(int fd, const struct iovec *iov, int iovcnt) {
     task_fd_io_t io __attribute__((cleanup(task_fd_io_end))) = {0};
-    uint64_t iov_addr;
     uint64_t iov_len;
     uint64_t base;
     uint64_t len;
@@ -2726,16 +2722,15 @@ static int sys_readv(int fd, const struct iovec *iov, int iovcnt) {
     if (!current_task) return -ESRCH;
     if (fd < 0 || fd >= current_task->fds_capacity) return -EBADF;
     entry = task_fd_get(current_task, fd);
-    if (!entry || entry->type == FD_TYPE_PIPE_W ||
+    if (!entry || entry->type == FD_TYPE_PATH || entry->type == FD_TYPE_STDOUT ||
+        entry->type == FD_TYPE_STDERR || entry->type == FD_TYPE_PIPE_W ||
         (entry->type == FD_TYPE_FILE &&
          (task_fd_status_flags(entry) & 3) == VFS_O_WRONLY)) return -EBADF;
     if (iovcnt < 0) return -EINVAL;
     if (!iovcnt) return 0;
-    iov_addr = (uint64_t)iov;
     iov_len = (uint64_t)iovcnt * sizeof(struct iovec);
-    if (iov_addr >= KERNEL_VMA || iov_addr < 0x1000) return -EFAULT;
-    if (iov_addr + iov_len < iov_addr || iov_addr + iov_len >= KERNEL_VMA) return -EFAULT;
-    if (!posix_user_range_mapped(iov_addr, iov_len)) return -EFAULT;
+    if (!user_access_ok(iov, iov_len, UACCESS_READ)) return -EFAULT;
+    user_access_end();
 
     if (FD_TYPE_IS_PIPE(entry->type) || entry->type == FD_TYPE_SOCKET) {
         if (entry->type == FD_TYPE_PIPE_W) return -EBADF;
@@ -2753,9 +2748,7 @@ static int sys_readv(int fd, const struct iovec *iov, int iovcnt) {
     task_fd_io_begin(&io, entry, NULL);
     total = 0;
     for (i = 0; i < iovcnt; i++) {
-        if (copy_from_user(&local_iov,
-                (const void *)(uintptr_t)(iov_addr +
-                (uint64_t)i * sizeof(struct iovec)), sizeof(local_iov)) < 0)
+        if (copy_from_user(&local_iov, &iov[i], sizeof(local_iov)) < 0)
             return total > 0 ? total : -EFAULT;
         if (local_iov.iov_len == 0) continue;
         base = (uint64_t)local_iov.iov_base;
@@ -2765,7 +2758,7 @@ static int sys_readv(int fd, const struct iovec *iov, int iovcnt) {
             return total > 0 ? total : -EINVAL;
         if (!base || base >= KERNEL_VMA || base < 0x1000)
             return total > 0 ? total : -EFAULT;
-        if (base + len < base || base + len >= KERNEL_VMA)
+        if (base + len < base || base + len > KERNEL_VMA)
             return total > 0 ? total : -EFAULT;
         if (len > (uint64_t)(0x7FFFFFFF - total))
             len = (uint64_t)(0x7FFFFFFF - total);

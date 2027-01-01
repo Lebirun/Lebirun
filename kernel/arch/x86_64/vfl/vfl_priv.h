@@ -230,6 +230,8 @@ uint64_t *vfl_reg64(vfl_vcpu_t *v, int r);
 uint64_t vfl_read_reg(vfl_vcpu_t *v, int r, int rex, int size);
 void vfl_write_reg(vfl_vcpu_t *v, int r, int rex, int size, uint64_t val);
 void vfl_seg_ptr(vfl_vcpu_t *v, int seg, vfl_segment_t **out);
+#define VFL_SEG_NONE 6
+
 uint64_t vfl_seg_base(vfl_vcpu_t *v, int seg);
 void vfl_adv(vfl_vcpu_t *v, int n, uint64_t ripmask);
 int vfl_cond(vfl_vcpu_t *v, int cc);

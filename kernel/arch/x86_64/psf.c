@@ -18,6 +18,7 @@ static int KERNEL_EARLY_INIT psf1_load(const void *data, size_t size, psf_font_t
         return -1;
     }
     
+    if (!hdr->charsize) return -1;
     font->version = 1;
     font->width = 8;
     font->height = hdr->charsize;
@@ -66,7 +67,9 @@ static int KERNEL_EARLY_INIT psf2_load(const void *data, size_t size, psf_font_t
     font->bytesperglyph = hdr->bytesperglyph;
     font->numglyph = hdr->numglyph;
     
-    if (hdr->headersize < sizeof(*hdr) || hdr->headersize > size || !font->bytesperglyph ||
+    if (hdr->version || !font->width || !font->height ||
+        (font->width + 7) / 8 > font->bytesperglyph / font->height ||
+        hdr->headersize < sizeof(*hdr) || hdr->headersize > size || !font->bytesperglyph ||
         !font->numglyph || font->numglyph > (size - hdr->headersize) / font->bytesperglyph)
         return -1;
     glyph_data_size = font->numglyph * font->bytesperglyph;
@@ -92,6 +95,7 @@ static uint32_t psf_next_unicode(psf_font_t *font, size_t *at) {
     const uint8_t *table = (const uint8_t *)font->unicode_table;
     uint32_t value, byte;
     unsigned int length;
+    uint32_t minimum;
 
     if (*at >= font->unicode_table_size) return UINT32_MAX;
     byte = table[(*at)++];
@@ -106,22 +110,27 @@ static uint32_t psf_next_unicode(psf_font_t *font, size_t *at) {
     if (byte == 0xff) return UINT32_MAX - 1;
     if (byte == 0xfe) return UINT32_MAX - 2;
     if (byte >= 0xc2 && byte <= 0xdf) {
+        minimum = 0x80;
         length = 1;
         value = byte & 31;
     } else if (byte >= 0xe0 && byte <= 0xef) {
+        minimum = 0x800;
         length = 2;
         value = byte & 15;
     } else if (byte >= 0xf0 && byte <= 0xf4) {
+        minimum = 0x10000;
         length = 3;
         value = byte & 7;
     } else {
-        return UINT32_MAX - 2;
+        return UINT32_MAX - 3;
     }
     while (length--) {
         if (*at >= font->unicode_table_size || (table[*at] & 0xc0) != 0x80)
-            return UINT32_MAX - 2;
+            return UINT32_MAX - 3;
         value = (value << 6) | (table[(*at)++] & 63);
     }
+    if (value < minimum || (value >= 0xd800 && value <= 0xdfff) || value > 0x10ffff)
+        return UINT32_MAX - 3;
     return value;
 }
 
@@ -143,7 +152,7 @@ static uint32_t psf_unicode_glyph(psf_font_t *font, uint64_t codepoint,
             sequence = 0;
         } else if (value == UINT32_MAX - 2) {
             sequence = 1;
-        } else if (!sequence) {
+        } else if (!sequence && value != UINT32_MAX - 3) {
             if (value == codepoint) return glyph;
             if (value == '?') fallback = glyph;
             if (cache && value < 256 && cache[value] == UINT32_MAX) cache[value] = glyph;

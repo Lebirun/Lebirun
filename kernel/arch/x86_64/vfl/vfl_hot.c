@@ -267,14 +267,15 @@ static int vfl_hot_ret(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run, vfl_hot_op_t
 }
 
 static int vfl_hot_leave(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run, vfl_hot_op_t *h) {
-    uint64_t bp;
+    uint64_t sp;
     uint64_t a = 0;
 
-    if (h->size == 2) bp = v->regs.rbp & 0xFFFFULL;
-    else if (h->size == 4) bp = v->regs.rbp & 0xFFFFFFFFULL;
-    else bp = v->regs.rbp;
-    vfl_set_sp(v, bp);
-    if (vfl_pop(vm, v, run, h->size, &a)) return 1;
+    sp = vfl_sp(v);
+    vfl_set_sp(v, v->regs.rbp);
+    if (vfl_pop(vm, v, run, h->size, &a)) {
+        vfl_set_sp(v, sp);
+        return 1;
+    }
     vfl_write_reg(v, 5, h->rex, h->size, a);
     vfl_adv(v, h->len, h->ripmask);
     return 0;
@@ -333,7 +334,8 @@ static int vfl_hot_fficall(vfl_vm_t *vm, vfl_vcpu_t *v, vfl_run_t *run, vfl_hot_
     rr = vfl_ea_read(vm, v, &ea, h->size, h->rex, &tgt);
     if (rr == -2) return vfl_mem_fault(v, run);
     if (rr == 1 && !ea.is_reg)
-        return vfl_mmio_or_fault(vm, v, run, ea.addr, h->size, VFL_P_MMIO_CALL,
+        return vfl_mmio_or_fault(vm, v, run, ea.addr, h->size,
+                                 h->sub == 2 ? VFL_P_MMIO_CALL : VFL_P_MMIO_JMP,
                                  0, 0, 0, 0, h->len, h->ripmask);
     if (rr != 0) {
         if (ea.is_reg) return vfl_exit_internal(v, run);
@@ -591,6 +593,8 @@ void vfl_hot_fill(vfl_vm_t *vm, vfl_vcpu_t *v, uint8_t *buf, uint64_t ip,
     int pos = 0;
     int p66 = 0;
     int p67 = 0;
+    int stack_size;
+    int immediate_size;
     int seg = -1;
     int rex = 0;
     int rex_w = 0;
@@ -650,6 +654,7 @@ void vfl_hot_fill(vfl_vm_t *vm, vfl_vcpu_t *v, uint8_t *buf, uint64_t ip,
     if (pos >= 15) return;
     op = buf[pos++];
     memset(&h, 0, sizeof(h));
+    stack_size = lm ? (p66 ? 2 : 8) : osz;
     h.size = (uint8_t)osz;
     h.asz = (uint8_t)asz;
     h.rex = (uint8_t)rex;
@@ -668,8 +673,8 @@ void vfl_hot_fill(vfl_vm_t *vm, vfl_vcpu_t *v, uint8_t *buf, uint64_t ip,
             break;
         case 0x90: case 0x91: case 0x92: case 0x93:
         case 0x94: case 0x95: case 0x96: case 0x97:
-            h.fn = vfl_hot_xchg_ax;
             h.reg = (uint8_t)((op & 7) | (rex_b << 3));
+            h.fn = h.reg ? vfl_hot_xchg_ax : vfl_hot_nop;
             break;
         case 0xB0: case 0xB1: case 0xB2: case 0xB3:
         case 0xB4: case 0xB5: case 0xB6: case 0xB7:
@@ -707,7 +712,8 @@ void vfl_hot_fill(vfl_vm_t *vm, vfl_vcpu_t *v, uint8_t *buf, uint64_t ip,
                 sz = (op & 1) ? osz : 1;
                 nowrite = ((op & 0x38) == 0x38) ? 1 : 0;
             }
-            if (pos + sz > 15) return;
+            immediate_size = sz == 8 ? 4 : sz;
+            if (pos + immediate_size > 15) return;
             h.fn = vfl_hot_alu_r_imm;
             h.sub = (uint8_t)aluop;
             h.sub2 = (uint8_t)nowrite;
@@ -716,39 +722,45 @@ void vfl_hot_fill(vfl_vm_t *vm, vfl_vcpu_t *v, uint8_t *buf, uint64_t ip,
             if (sz == 1) h.imm = buf[pos];
             else if (sz == 2) h.imm = vfl_get16(buf + pos);
             else if (sz == 4) h.imm = vfl_get32(buf + pos);
-            else h.imm = vfl_get64(buf + pos);
-            pos += sz;
+            else h.imm = (uint64_t)(int64_t)(int32_t)vfl_get32(buf + pos);
+            pos += immediate_size;
             break;
         }
         case 0x50: case 0x51: case 0x52: case 0x53:
         case 0x54: case 0x55: case 0x56: case 0x57:
+            h.size = (uint8_t)stack_size;
             h.fn = vfl_hot_push_r;
             h.reg = (uint8_t)((op & 7) | (rex_b << 3));
             break;
         case 0x58: case 0x59: case 0x5A: case 0x5B:
         case 0x5C: case 0x5D: case 0x5E: case 0x5F:
+            h.size = (uint8_t)stack_size;
             h.fn = vfl_hot_pop_r;
             h.reg = (uint8_t)((op & 7) | (rex_b << 3));
             break;
         case 0x68:
-            if (pos + osz > 15) return;
+            immediate_size = stack_size == 8 ? 4 : stack_size;
+            if (pos + immediate_size > 15) return;
+            h.size = (uint8_t)stack_size;
             h.fn = vfl_hot_push_imm;
             h.imm = 0;
-            if (osz == 2) h.imm = vfl_get16(buf + pos);
-            else if (osz == 4) h.imm = vfl_get32(buf + pos);
-            else h.imm = vfl_get64(buf + pos);
-            pos += osz;
+            if (immediate_size == 2) h.imm = vfl_get16(buf + pos);
+            else h.imm = (uint64_t)(int64_t)(int32_t)vfl_get32(buf + pos);
+            pos += immediate_size;
             break;
         case 0x6A:
             if (pos + 1 > 15) return;
+            h.size = (uint8_t)stack_size;
             h.fn = vfl_hot_push_imm;
-            h.imm = (uint64_t)(int64_t)(int8_t)buf[pos] & vfl_mask(osz);
+            h.imm = (uint64_t)(int64_t)(int8_t)buf[pos] & vfl_mask(stack_size);
             pos += 1;
             break;
         case 0x9C:
+            h.size = (uint8_t)stack_size;
             h.fn = vfl_hot_pushf;
             break;
         case 0x9D:
+            h.size = (uint8_t)stack_size;
             h.fn = vfl_hot_popf;
             break;
         case 0x88: case 0x89: case 0x8A: case 0x8B:
@@ -780,8 +792,7 @@ void vfl_hot_fill(vfl_vm_t *vm, vfl_vcpu_t *v, uint8_t *buf, uint64_t ip,
             int aluop;
             int sz;
 
-            if (op == 0x82 && lm) return;
-            if (vfl_hot_modrm(&h, buf, &pos, rex_r, rex_b, &mod, &reg, &rm)) return;
+            if (vfl_hot_modrm(&h, buf, &pos, 0, rex_b, &mod, &reg, &rm)) return;
             aluop = reg;
             if (vfl_hot_parse_ea(buf, &pos, mod, rm, asz, rex_b, rex_x, seg, lm, &h))
                 return;
@@ -791,13 +802,14 @@ void vfl_hot_fill(vfl_vm_t *vm, vfl_vcpu_t *v, uint8_t *buf, uint64_t ip,
                 h.imm = (uint64_t)(int64_t)(int8_t)buf[pos] & vfl_mask(osz);
                 pos += 1;
             } else {
-                if (pos + sz > 15) return;
+                immediate_size = sz == 8 ? 4 : sz;
+                if (pos + immediate_size > 15) return;
                 h.imm = 0;
                 if (sz == 1) h.imm = buf[pos];
                 else if (sz == 2) h.imm = vfl_get16(buf + pos);
                 else if (sz == 4) h.imm = vfl_get32(buf + pos);
-                else h.imm = vfl_get64(buf + pos);
-                pos += sz;
+                else h.imm = (uint64_t)(int64_t)(int32_t)vfl_get32(buf + pos);
+                pos += immediate_size;
             }
             h.fn = vfl_hot_alu_rm_imm;
             h.sub = (uint8_t)aluop;
@@ -817,6 +829,7 @@ void vfl_hot_fill(vfl_vm_t *vm, vfl_vcpu_t *v, uint8_t *buf, uint64_t ip,
             if (mod == 3) return;
             if (vfl_hot_parse_ea(buf, &pos, mod, rm, asz, rex_b, rex_x, seg, lm, &h))
                 return;
+            h.seg = VFL_SEG_NONE;
             h.fn = vfl_hot_lea;
             if (asz == 2) h.imm = 0xFFFFULL;
             else if (asz == 4 || !lm) h.imm = 0xFFFFFFFFULL;
@@ -826,23 +839,24 @@ void vfl_hot_fill(vfl_vm_t *vm, vfl_vcpu_t *v, uint8_t *buf, uint64_t ip,
         case 0xC7: {
             int sz = (op & 1) ? osz : 1;
 
-            if (vfl_hot_modrm(&h, buf, &pos, rex_r, rex_b, &mod, &reg, &rm)) return;
+            if (vfl_hot_modrm(&h, buf, &pos, 0, rex_b, &mod, &reg, &rm)) return;
             if (reg != 0) return;
             if (vfl_hot_parse_ea(buf, &pos, mod, rm, asz, rex_b, rex_x, seg, lm, &h))
                 return;
-            if (pos + sz > 15) return;
+            immediate_size = sz == 8 ? 4 : sz;
+            if (pos + immediate_size > 15) return;
             h.imm = 0;
             if (sz == 1) h.imm = buf[pos];
             else if (sz == 2) h.imm = vfl_get16(buf + pos);
             else if (sz == 4) h.imm = vfl_get32(buf + pos);
-            else h.imm = vfl_get64(buf + pos);
-            pos += sz;
+            else h.imm = (uint64_t)(int64_t)(int32_t)vfl_get32(buf + pos);
+            pos += immediate_size;
             h.fn = vfl_hot_mov_rm_imm;
             h.size = (uint8_t)sz;
             break;
         }
         case 0xFE:
-            if (vfl_hot_modrm(&h, buf, &pos, rex_r, rex_b, &mod, &reg, &rm)) return;
+            if (vfl_hot_modrm(&h, buf, &pos, 0, rex_b, &mod, &reg, &rm)) return;
             if (reg > 1) return;
             if (vfl_hot_parse_ea(buf, &pos, mod, rm, asz, rex_b, rex_x, seg, lm, &h))
                 return;
@@ -851,13 +865,13 @@ void vfl_hot_fill(vfl_vm_t *vm, vfl_vcpu_t *v, uint8_t *buf, uint64_t ip,
             h.size = 1;
             break;
         case 0xFF:
-            if (vfl_hot_modrm(&h, buf, &pos, rex_r, rex_b, &mod, &reg, &rm)) return;
+            if (vfl_hot_modrm(&h, buf, &pos, 0, rex_b, &mod, &reg, &rm)) return;
             if (reg != 0 && reg != 1 && reg != 2 && reg != 4) return;
             if (vfl_hot_parse_ea(buf, &pos, mod, rm, asz, rex_b, rex_x, seg, lm, &h))
                 return;
             h.fn = reg <= 1 ? vfl_hot_incdec : vfl_hot_fficall;
             h.sub = (uint8_t)reg;
-            h.size = (uint8_t)osz;
+            h.size = (uint8_t)(lm && reg >= 2 ? 8 : osz);
             break;
         case 0xEB:
             if (pos + 1 > 15) return;
@@ -866,7 +880,7 @@ void vfl_hot_fill(vfl_vm_t *vm, vfl_vcpu_t *v, uint8_t *buf, uint64_t ip,
             pos += 1;
             break;
         case 0xE9:
-            if (osz == 2) {
+            if (!lm && osz == 2) {
                 if (pos + 2 > 15) return;
                 h.imm = (uint64_t)(int64_t)(int16_t)vfl_get16(buf + pos);
                 pos += 2;
@@ -878,7 +892,7 @@ void vfl_hot_fill(vfl_vm_t *vm, vfl_vcpu_t *v, uint8_t *buf, uint64_t ip,
             h.fn = vfl_hot_jmp;
             break;
         case 0xE8:
-            if (osz == 2) {
+            if (!lm && osz == 2) {
                 if (pos + 2 > 15) return;
                 h.imm = (uint64_t)(int64_t)(int16_t)vfl_get16(buf + pos);
                 pos += 2;
@@ -887,12 +901,15 @@ void vfl_hot_fill(vfl_vm_t *vm, vfl_vcpu_t *v, uint8_t *buf, uint64_t ip,
                 h.imm = (uint64_t)(int64_t)(int32_t)vfl_get32(buf + pos);
                 pos += 4;
             }
+            h.size = (uint8_t)(lm ? 8 : osz);
             h.fn = vfl_hot_call;
             break;
         case 0xC3:
+            h.size = (uint8_t)(lm ? 8 : osz);
             h.fn = vfl_hot_ret;
             break;
         case 0xC9:
+            h.size = (uint8_t)stack_size;
             h.fn = vfl_hot_leave;
             break;
         case 0xE0:
@@ -920,7 +937,7 @@ void vfl_hot_fill(vfl_vm_t *vm, vfl_vcpu_t *v, uint8_t *buf, uint64_t ip,
             if (pos >= 15) return;
             op2 = buf[pos++];
             if (op2 >= 0x80 && op2 <= 0x8F) {
-                if (osz == 2) {
+                if (!lm && osz == 2) {
                     if (pos + 2 > 15) return;
                     h.imm = (uint64_t)(int64_t)(int16_t)vfl_get16(buf + pos);
                     pos += 2;

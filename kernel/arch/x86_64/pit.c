@@ -29,7 +29,7 @@
 
 #define PIT_CMD_READBACK    0xC2
 
-#define PIT_CMD_INIT        (PIT_CMD_CHANNEL0 | PIT_CMD_LOHI | PIT_CMD_MODE3 | PIT_CMD_BINARY)
+#define PIT_CMD_INIT        (PIT_CMD_CHANNEL0 | PIT_CMD_LOHI | PIT_CMD_MODE2 | PIT_CMD_BINARY)
 #define PIT_CMD_CH2_INIT    (PIT_CMD_CHANNEL2 | PIT_CMD_LOHI | PIT_CMD_MODE3 | PIT_CMD_BINARY)
 #define PIT_CMD_ONESHOT     (PIT_CMD_CHANNEL0 | PIT_CMD_LOHI | PIT_CMD_MODE0 | PIT_CMD_BINARY)
 
@@ -125,7 +125,7 @@ static uint64_t pit_get_subtick_us(void) {
 
     if (current_divisor == 0) return 0;
     count = pit_read_count();
-    elapsed = current_divisor - count;
+    elapsed = count <= current_divisor ? current_divisor - count : 0;
     return (elapsed * 1000000UL) / PIT_BASE_FREQ;
 }
 
@@ -150,7 +150,7 @@ void KERNEL_INIT pit_init(uint64_t freq) {
     
     divisor = PIT_BASE_FREQ / freq;
     if (divisor > 65535) divisor = 65535;
-    if (divisor < 1) divisor = 1;
+    if (divisor < 2) divisor = 2;
     
     pit_set_divisor((uint16_t)divisor);
 
@@ -183,7 +183,7 @@ void pit_set_frequency(uint64_t freq) {
 
     divisor = PIT_BASE_FREQ / freq;
     if (divisor > 65535) divisor = 65535;
-    if (divisor < 1) divisor = 1;
+    if (divisor < 2) divisor = 2;
 
     actual_freq = PIT_BASE_FREQ / divisor;
     pit_freq = actual_freq;
@@ -234,8 +234,8 @@ void delay_us(uint64_t us) {
         
         if (current_subtick >= start_subtick) {
             elapsed_us += current_subtick - start_subtick;
-        } else {
-            elapsed_us += us_per_tick - start_subtick + current_subtick;
+        } else if (elapsed_ticks) {
+            elapsed_us -= start_subtick - current_subtick;
         }
         
         if (elapsed_us >= us) break;
@@ -253,7 +253,7 @@ void delay(uint64_t ms) {
     if (ms == 0) return;
     
     ticks_needed = (ms * calibrated_freq) / 1000;
-    remainder_us = ((ms * 1000) % (1000000 / calibrated_freq));
+    remainder_us = (ms % 1000 * calibrated_freq % 1000) * 1000 / calibrated_freq;
     
     if (ticks_needed > 0) {
         delay_ticks(ticks_needed);
@@ -552,7 +552,7 @@ void speaker_play(uint64_t freq) {
     
     divisor = PIT_BASE_FREQ / freq;
     if (divisor > 65535) divisor = 65535;
-    if (divisor < 1) divisor = 1;
+    if (divisor < 2) divisor = 2;
     
     flags = save_flags_cli();
     

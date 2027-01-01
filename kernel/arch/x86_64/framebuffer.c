@@ -338,6 +338,7 @@ static void fb_render_cursor_rows(uint64_t cx, uint64_t cy, int underline) {
     uint64_t px;
     uint64_t py;
     uint64_t row;
+    uint64_t first_row;
     uint64_t col;
     uint64_t bytes_per_pixel;
     uint64_t bytes_per_line;
@@ -351,17 +352,17 @@ static void fb_render_cursor_rows(uint64_t cx, uint64_t cy, int underline) {
     if (!glyph) return;
     bytes_per_pixel = fb_pixel_bytes(fb.bpp);
     if (bytes_per_pixel == 0) return;
-    bytes_per_line = fb.font->bytesperglyph / fb.font->height;
-    if (bytes_per_line == 0) bytes_per_line = (fb.font->width + 7) / 8;
+    bytes_per_line = (fb.font->width + 7) / 8;
     px = cx * fb.font->width;
-    py = cy * fb.font->height + fb.font->height - 2;
+    first_row = fb.font->height > 2 ? fb.font->height - 2 : 0;
+    py = cy * fb.font->height + first_row;
     fg = fb_encode_color(cursor_fg);
     bg = fb_encode_color(cursor_bg);
     if (fb.palette_bits == 1 && fg == bg && ((cursor_fg ^ cursor_bg) & 0xFFFFFFu)) fg ^= 1u;
-    for (row = 0; row < 2; row++) {
+    for (row = 0; row < fb.font->height - first_row; row++) {
         for (col = 0; col < fb.font->width; col++) {
             if (px + col >= hw_width || py + row >= hw_height) continue;
-            byte_idx = (fb.font->height - 2 + row) * bytes_per_line + col / 8;
+            byte_idx = (first_row + row) * bytes_per_line + col / 8;
             bit = 7 - (col % 8);
             color = underline || (glyph[byte_idx] & (1u << bit)) ? fg : bg;
             pixel = (uint8_t *)fb.addr + (py + row) * hw_pitch +
@@ -370,7 +371,7 @@ static void fb_render_cursor_rows(uint64_t cx, uint64_t cy, int underline) {
         }
     }
 #if CONFIG_DRIVER_VIRTIO_VGA || CONFIG_DRIVER_VIRTIO_GPU_PCI
-    virtio_gpu_mark_dirty(px, py, fb.font->width, 2);
+    virtio_gpu_mark_dirty(px, py, fb.font->width, fb.font->height - first_row);
 #endif
 }
 
@@ -958,8 +959,7 @@ void fb_putchar(char c, uint64_t cx, uint64_t cy) {
     bytes_per_pixel = fb_pixel_bytes(fb.bpp);
     if (bytes_per_pixel == 0) return;
 
-    bytes_per_line = fb.font->bytesperglyph / fb.font->height;
-    if (bytes_per_line == 0) bytes_per_line = (fb.font->width + 7) / 8;
+    bytes_per_line = (fb.font->width + 7) / 8;
 
     if (fb.bpp == 32 && fb.font->width == 8 && bytes_per_line == 1) {
         base = (uint8_t *)fb.addr;
